@@ -1,0 +1,74 @@
+package main
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestValidateStartupFlags(t *testing.T) {
+	if err := validateStartupFlags("deepseek/deepseek-v4.1-flash", "high", "openai/gpt-5-mini", "low", nil); err != nil {
+		t.Fatalf("expected valid flags, got %v", err)
+	}
+	if err := validateStartupFlags("m", "high", "r", "low", []string{"./extra-dir"}); err == nil {
+		t.Fatal("expected error for unexpected positional arguments")
+	}
+	if err := validateStartupFlags("", "high", "openai/gpt-5-mini", "low", nil); err == nil {
+		t.Fatal("expected error for missing --model")
+	}
+	if err := validateStartupFlags("m", "ultra", "r", "low", nil); err == nil {
+		t.Fatal("expected error for invalid --effort")
+	}
+	if err := validateStartupFlags("m", "high", "", "low", nil); err == nil {
+		t.Fatal("expected error for missing --reviewer-model")
+	}
+	if err := validateStartupFlags("m", "high", "r", "", nil); err == nil {
+		t.Fatal("expected error for missing --reviewer-effort")
+	}
+}
+
+func TestResolveWorkspaceDirRejectsHarnessDirAndNonDirectories(t *testing.T) {
+	harnessDir := t.TempDir()
+	workDir := t.TempDir()
+
+	got, err := resolveWorkspaceDir(workDir, harnessDir)
+	if err != nil || got != filepath.Clean(workDir) {
+		t.Fatalf("expected valid workDir %q, got %q err=%v", workDir, got, err)
+	}
+
+	if _, err := resolveWorkspaceDir("", harnessDir); err != nil {
+		t.Fatalf("expected empty rawDir to resolve current working directory, got %v", err)
+	}
+
+	// Non-existent path and regular file must fail.
+	if _, err := resolveWorkspaceDir(filepath.Join(workDir, "does-not-exist"), harnessDir); err == nil {
+		t.Fatal("expected non-existent --dir to be rejected")
+	}
+	filePath := filepath.Join(workDir, "file.txt")
+	if err := os.WriteFile(filePath, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := resolveWorkspaceDir(filePath, harnessDir); err == nil {
+		t.Fatal("expected regular file --dir to be rejected")
+	}
+
+	// harnessDir itself and subdirectories inside harnessDir must be rejected before creating any session.
+	if _, err := resolveWorkspaceDir(harnessDir, harnessDir); err == nil {
+		t.Fatal("expected harnessDir itself to be rejected as workspace")
+	}
+	subHarness := filepath.Join(harnessDir, "sessions")
+	if err := os.MkdirAll(subHarness, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := resolveWorkspaceDir(subHarness, harnessDir); err == nil {
+		t.Fatal("expected subdirectory inside harnessDir to be rejected as workspace")
+	}
+
+	// Symlink outside harnessDir pointing inside harnessDir must also be rejected when symlinks are available.
+	symDir := filepath.Join(t.TempDir(), "linked-ws")
+	if err := os.Symlink(subHarness, symDir); err == nil {
+		if _, err := resolveWorkspaceDir(symDir, harnessDir); err == nil {
+			t.Fatal("expected symlink pointing inside harnessDir to be rejected as workspace")
+		}
+	}
+}
