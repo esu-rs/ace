@@ -28,7 +28,7 @@ type JSONSchemaFormat struct {
 // Request represents one stateless Responses API generation call.
 type Request struct {
 	Model                     string
-	Effort                    string // "none", "minimal", "low", "medium", "high", "xhigh"
+	Effort                    string // "none", "minimal", "low", "medium", "high", "xhigh", "max"
 	Input                     []session.Item
 	Tools                     []ToolDefinition
 	ToolChoice                string // optional: defaults to "auto" when tools enabled (e.g. "none" for cache-preserving compaction)

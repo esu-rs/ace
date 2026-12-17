@@ -1152,3 +1152,26 @@ func TestContextCancelReliablyDeliversEventFailed(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildResponsesPayloadEncodesMaxReasoningEffort(t *testing.T) {
+	raw, _, err := buildResponsesPayload(Request{
+		Model:  "anthropic/claude-opus-4.6",
+		Effort: "max",
+		Input: []session.Item{{
+			Kind:  session.KindMessage,
+			Role:  session.RoleUser,
+			Parts: []session.ContentPart{{Kind: session.PartText, Text: "ping"}},
+		}},
+	}, true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	reasoning, _ := decoded["reasoning"].(map[string]any)
+	if reasoning["effort"] != "max" || reasoning["summary"] != "auto" {
+		t.Fatalf("expected reasoning={effort:max, summary:auto}, got %#v", decoded["reasoning"])
+	}
+}

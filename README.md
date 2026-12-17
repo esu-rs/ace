@@ -106,9 +106,9 @@ go build -o ace ./cmd/ace        # Windows: go build -o ace.exe ./cmd/ace
 ```text
 ace \
 	--model <openrouter-main-model-slug> \
-	--effort <none|minimal|low|medium|high|xhigh> \
+	--effort <none|minimal|low|medium|high|xhigh|max> \
 	--reviewer-model <openrouter-reviewer-model-slug> \
-	--reviewer-effort <none|minimal|low|medium|high|xhigh> \
+	--reviewer-effort <none|minimal|low|medium|high|xhigh|max> \
 	[--dir <workspace-directory>]
 ```
 

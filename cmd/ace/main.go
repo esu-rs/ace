@@ -31,9 +31,9 @@ func main() {
 	)
 
 	flag.StringVar(&modelSlug, "model", "", "Main OpenRouter model slug (required)")
-	flag.StringVar(&effort, "effort", "", "Main reasoning effort: none, minimal, low, medium, high, xhigh (required)")
+	flag.StringVar(&effort, "effort", "", "Main reasoning effort: none, minimal, low, medium, high, xhigh, max (required)")
 	flag.StringVar(&reviewerModel, "reviewer-model", "", "Automated reviewer OpenRouter model slug (required)")
-	flag.StringVar(&reviewerEffort, "reviewer-effort", "", "Reviewer reasoning effort: none, minimal, low, medium, high, xhigh (required)")
+	flag.StringVar(&reviewerEffort, "reviewer-effort", "", "Reviewer reasoning effort: none, minimal, low, medium, high, xhigh, max (required)")
 	flag.StringVar(&workDir, "dir", "", "Workspace directory (defaults to current working directory)")
 	flag.Parse()
 
@@ -189,11 +189,11 @@ func resolveWorkspaceDir(rawDir, harnessDir string) (string, error) {
 
 func validateEffort(flagName, val string) error {
 	switch strings.ToLower(strings.TrimSpace(val)) {
-	case "none", "minimal", "low", "medium", "high", "xhigh":
+	case "none", "minimal", "low", "medium", "high", "xhigh", "max":
 		return nil
 	case "":
 		return fmt.Errorf("%s is required", flagName)
 	default:
-		return fmt.Errorf("invalid %s %q (expected none, minimal, low, medium, high, or xhigh)", flagName, val)
+		return fmt.Errorf("invalid %s %q (expected none, minimal, low, medium, high, xhigh, or max)", flagName, val)
 	}
 }

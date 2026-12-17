@@ -7,8 +7,10 @@ import (
 )
 
 func TestValidateStartupFlags(t *testing.T) {
-	if err := validateStartupFlags("deepseek/deepseek-v4.1-flash", "high", "openai/gpt-5-mini", "low", nil); err != nil {
-		t.Fatalf("expected valid flags, got %v", err)
+	for _, eff := range []string{"none", "minimal", "low", "medium", "high", "xhigh", "max", "MAX"} {
+		if err := validateStartupFlags("anthropic/claude-opus-4.6", eff, "openai/gpt-5-mini", eff, nil); err != nil {
+			t.Fatalf("expected valid effort %q, got %v", eff, err)
+		}
 	}
 	if err := validateStartupFlags("m", "high", "r", "low", []string{"./extra-dir"}); err == nil {
 		t.Fatal("expected error for unexpected positional arguments")
