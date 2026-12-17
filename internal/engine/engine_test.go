@@ -847,4 +847,34 @@ func TestEngineShellHarnessCWDGuardManualCompactSteeringAndPreDecisionWatermark(
 	if stDecide := board.Step(1, "decide"); stDecide == nil || len(stDecide.Decisions) != 1 || !stDecide.Decisions[0].Submitted {
 		t.Fatalf("expected submitted DecisionCard on decide step, got %+v", stDecide)
 	}
+
+	// Verify ValidateAttachmentFile and sniffMIME magic-byte + charset stripping behavior.
+	cfgPath := filepath.Join(harnessDir, config.ConfigFileName)
+	if err := os.WriteFile(cfgPath, []byte(`{"api_key":"secret"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfgInfo, err := os.Stat(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.ValidateAttachmentFile(cfgPath, cfgInfo); err == nil {
+		t.Fatal("expected ValidateAttachmentFile to reject file inside HarnessDir")
+	}
+	regPath := filepath.Join(workDir, "note.txt")
+	if err := os.WriteFile(regPath, []byte("hello"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	regInfo, err := os.Stat(regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.ValidateAttachmentFile(regPath, regInfo); err != nil {
+		t.Fatalf("expected ValidateAttachmentFile to accept regular workspace file, got %v", err)
+	}
+	if got := sniffMIME("misnamed.png", []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F'}); got != "image/jpeg" {
+		t.Fatalf("expected JPEG magic bytes to win over .png extension, got %q", got)
+	}
+	if got := sniffMIME("plain.txt", []byte("hello world")); got != "text/plain" {
+		t.Fatalf("expected stripped MIME without charset suffix, got %q", got)
+	}
 }

@@ -526,6 +526,30 @@ func (e *Engine) ReadSpillPage(callID string, startLine, maxLines int) (session.
 	})
 }
 
+// ValidateAttachmentFile enforces the protected ~/.ace_harness boundary (paths,
+// symlinks, junctions, and hardlinks) and regular-file checks for user-picked
+// composer attachments in the GUI.
+func (e *Engine) ValidateAttachmentFile(rawPath string, info os.FileInfo) error {
+	if p := strings.TrimSpace(rawPath); p != "" {
+		canonical, realTarget, err := resolveWorkspacePath(e.cfg.WorkspaceDir, p)
+		if err != nil {
+			return err
+		}
+		if e.isHarnessProtectedPath(p, canonical, realTarget) {
+			return errors.New("access to protected ~/.ace_harness directory is prohibited")
+		}
+	}
+	if info != nil {
+		if config.ReferencesHarnessFile(e.cfg.HarnessDir, info) {
+			return errors.New("access to protected ~/.ace_harness file is prohibited")
+		}
+		if info.IsDir() || !info.Mode().IsRegular() {
+			return errors.New("selected attachment must be a regular file")
+		}
+	}
+	return nil
+}
+
 // Cancel aborts the active model stream, reviewer call, running shell tree, or
 // pending human gate cleanly while keeping the session transcript valid.
 func (e *Engine) Cancel() {
@@ -2634,6 +2658,17 @@ func oneLine(s string, max int) string {
 }
 
 func sniffMIME(path string, raw []byte) string {
+	detected := ""
+	if len(raw) > 0 {
+		detected = http.DetectContentType(raw)
+		if semi := strings.IndexByte(detected, ';'); semi >= 0 {
+			detected = strings.TrimSpace(detected[:semi])
+		}
+		switch detected {
+		case "image/png", "image/jpeg", "image/gif", "image/webp", "application/pdf":
+			return detected
+		}
+	}
 	switch strings.ToLower(filepath.Ext(path)) {
 	case ".png":
 		return "image/png"
@@ -2648,8 +2683,8 @@ func sniffMIME(path string, raw []byte) string {
 	case ".svg":
 		return "image/svg+xml"
 	}
-	if len(raw) > 0 {
-		return http.DetectContentType(raw)
+	if detected != "" {
+		return detected
 	}
 	return "application/octet-stream"
 }

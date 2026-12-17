@@ -492,7 +492,10 @@ func encodeMessageItem(it session.Item) (json.RawMessage, error) {
 }
 
 func encodeAttachmentPart(p session.ContentPart) map[string]any {
-	mime := p.MIMEType
+	mime := strings.TrimSpace(p.MIMEType)
+	if semi := strings.IndexByte(mime, ';'); semi >= 0 {
+		mime = strings.TrimSpace(mime[:semi])
+	}
 	if mime == "" {
 		if p.Kind == session.PartImage {
 			mime = "image/png"
