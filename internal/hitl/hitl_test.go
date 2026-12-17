@@ -319,4 +319,16 @@ func TestExprPrecedenceEqualityValidationAndBoardAtomicity(t *testing.T) {
 	if nested["arr"].([]any)[0].(map[string]any)["k"] != "orig" {
 		t.Fatal("CloneAnyMap failed to deep-clone nested map inside []any")
 	}
+
+	// Reject invalid task/thought enum values atomically without mutating Board.
+	if _, err := b.ApplyUpdate(BoardUpdate{
+		Tasks: []TaskItem{{ID: "step-2", Title: "Bad status", Status: "in_progress"}},
+	}); err == nil {
+		t.Fatal("expected invalid task status 'in_progress' to be rejected")
+	}
+	if _, err := b.ApplyUpdate(BoardUpdate{
+		UpsertThoughts: []CarriedThought{{ID: "th-bad", Kind: "note", Text: "Bad kind", Status: ThoughtOpen}},
+	}); err == nil {
+		t.Fatal("expected invalid thought kind 'note' to be rejected")
+	}
 }

@@ -228,8 +228,39 @@ func (b *Board) ApplyUpdate(upd BoardUpdate) (stepFlipped bool, err error) {
 		return false, fmt.Errorf("no active turn to update")
 	}
 
-	// Pre-validate quiz and active_step_id BEFORE mutating any board state so a
-	// rejected update leaves Board completely untouched.
+	// Pre-validate tasks, carried thoughts, quiz, and active_step_id BEFORE
+	// mutating any board state so a rejected update leaves Board untouched.
+	for i, t := range upd.Tasks {
+		id := strings.TrimSpace(t.ID)
+		if id == "" {
+			return false, fmt.Errorf("tasks[%d].id must not be empty", i)
+		}
+		if !strings.EqualFold(id, FinishedStepID) && strings.TrimSpace(t.Title) == "" {
+			return false, fmt.Errorf("tasks[%d] (%q) title must not be empty", i, id)
+		}
+		switch t.Status {
+		case "", TaskPending, TaskActive, TaskDone, TaskSkipped:
+		default:
+			return false, fmt.Errorf("tasks[%d] (%q) has invalid status %q (expected pending, active, done, or skipped)", i, id, t.Status)
+		}
+	}
+	for i, th := range upd.UpsertThoughts {
+		id := strings.TrimSpace(th.ID)
+		if id == "" || strings.TrimSpace(th.Text) == "" {
+			return false, fmt.Errorf("upsert_thoughts[%d] requires non-empty id and text", i)
+		}
+		switch th.Kind {
+		case "", ThoughtQuestion, ThoughtAssumption, ThoughtLead, ThoughtIdea, ThoughtRisk:
+		default:
+			return false, fmt.Errorf("upsert_thoughts[%d] (%q) has invalid kind %q (expected question, assumption, lead, idea, or risk)", i, id, th.Kind)
+		}
+		switch th.Status {
+		case "", ThoughtOpen, ThoughtResolved, ThoughtDropped:
+		default:
+			return false, fmt.Errorf("upsert_thoughts[%d] (%q) has invalid status %q (expected open, resolved, or dropped)", i, id, th.Status)
+		}
+	}
+
 	var validatedQuiz *QuizSpec
 	if upd.FinishedQuiz != nil {
 		qCopy := cloneQuizSpec(*upd.FinishedQuiz)
