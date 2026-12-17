@@ -58,8 +58,9 @@ type CarriedThought struct {
 // NarrationEntry captures one transparent update or collapsible reasoning block
 // inside a step's Middle pane.
 type NarrationEntry struct {
-	Kind string `json:"kind"` // "narration" | "reasoning" | "notice" | "compaction"
-	Text string `json:"text"`
+	Kind  string `json:"kind"` // "narration" | "reasoning" | "notice" | "compaction"
+	Text  string `json:"text"`
+	Order int    `json:"order,omitempty"`
 }
 
 // ToolCard summarizes a tool invocation inside a step's Middle pane.
@@ -77,6 +78,10 @@ type ToolCard struct {
 	Truncated            bool   `json:"truncated,omitempty"`
 	HasSpill             bool   `json:"has_spill,omitempty"`
 	Output               string `json:"output,omitempty"`
+	Order                int    `json:"order,omitempty"`
+	ImageMIME            string `json:"-"`
+	ImageBytes           []byte `json:"-"`
+	ImageFilename        string `json:"-"`
 }
 
 // QAPair records one pre-decision clarifying question and answer inside a decision card.
@@ -94,6 +99,7 @@ type DecisionCard struct {
 	Submitted bool           `json:"submitted"`
 	Answers   map[string]any `json:"answers,omitempty"`
 	Note      string         `json:"note,omitempty"`
+	Order     int            `json:"order,omitempty"`
 }
 
 // StepSnapshot holds all Middle-pane and Right-pane state bound to one step
@@ -104,6 +110,7 @@ type StepSnapshot struct {
 	Title            string           `json:"title"`
 	Description      string           `json:"description,omitempty"`
 	Status           TaskStatus       `json:"status"`
+	NextOrder        int              `json:"next_order,omitempty"`
 	Narrations       []NarrationEntry `json:"narrations,omitempty"`
 	Tools            []ToolCard       `json:"tools,omitempty"`
 	Visuals          []VisualPanel    `json:"visuals,omitempty"`
@@ -113,12 +120,166 @@ type StepSnapshot struct {
 	ThoughtsSnapshot []CarriedThought `json:"thoughts_snapshot,omitempty"`
 }
 
+// AllocOrder returns the next strictly increasing 1-based chronological sequence
+// number within this step across narrations, visuals, tools, and decisions.
+func (s *StepSnapshot) AllocOrder() int {
+	if max := s.maxItemOrder(); s.NextOrder < max {
+		s.NextOrder = max
+	}
+	s.NextOrder++
+	return s.NextOrder
+}
+
+// AppendNarration appends n with a fresh chronological Order and returns its index in s.Narrations.
+func (s *StepSnapshot) AppendNarration(n NarrationEntry) int {
+	n.Order = s.AllocOrder()
+	s.Narrations = append(s.Narrations, n)
+	return len(s.Narrations) - 1
+}
+
+// AppendTool appends card with a fresh chronological Order.
+func (s *StepSnapshot) AppendTool(card ToolCard) {
+	card.Order = s.AllocOrder()
+	s.Tools = append(s.Tools, card)
+}
+
+// UpsertVisual updates an existing VisualPanel with the same ID in place (preserving
+// its chronological Order) or appends a new VisualPanel at the end of the timeline.
+func (s *StepSnapshot) UpsertVisual(panel VisualPanel) {
+	for i := range s.Visuals {
+		if s.Visuals[i].ID == panel.ID {
+			if s.Visuals[i].Order > 0 {
+				panel.Order = s.Visuals[i].Order
+			} else {
+				panel.Order = s.AllocOrder()
+			}
+			s.Visuals[i] = panel
+			return
+		}
+	}
+	panel.Order = s.AllocOrder()
+	s.Visuals = append(s.Visuals, panel)
+}
+
+func (s *StepSnapshot) maxItemOrder() int {
+	max := 0
+	for _, n := range s.Narrations {
+		if n.Order > max {
+			max = n.Order
+		}
+	}
+	for _, v := range s.Visuals {
+		if v.Order > max {
+			max = v.Order
+		}
+	}
+	for _, tc := range s.Tools {
+		if tc.Order > max {
+			max = tc.Order
+		}
+	}
+	for _, dc := range s.Decisions {
+		if dc.Order > max {
+			max = dc.Order
+		}
+	}
+	return max
+}
+
+func ensurePositiveOrders(s *StepSnapshot) int {
+	cur := s.maxItemOrder()
+	assign := func(ord *int) {
+		if *ord <= 0 {
+			cur++
+			*ord = cur
+		}
+	}
+	for i := range s.Narrations {
+		assign(&s.Narrations[i].Order)
+	}
+	for i := range s.Visuals {
+		assign(&s.Visuals[i].Order)
+	}
+	for i := range s.Tools {
+		assign(&s.Tools[i].Order)
+	}
+	for i := range s.Decisions {
+		assign(&s.Decisions[i].Order)
+	}
+	if s.NextOrder < cur {
+		s.NextOrder = cur
+	}
+	return s.NextOrder
+}
+
+func prependMigratedStep(dst, src *StepSnapshot) {
+	if dst == nil || src == nil {
+		return
+	}
+	hasSrcItems := len(src.Narrations) > 0 || len(src.Tools) > 0 || len(src.Visuals) > 0 || len(src.Decisions) > 0
+	if hasSrcItems {
+		srcCopy := *src
+		srcCopy.Narrations = append([]NarrationEntry(nil), src.Narrations...)
+		srcCopy.Tools = append([]ToolCard(nil), src.Tools...)
+		if len(src.Visuals) > 0 {
+			srcCopy.Visuals = make([]VisualPanel, len(src.Visuals))
+			for vi, vp := range src.Visuals {
+				srcCopy.Visuals[vi] = cloneVisualPanel(vp)
+			}
+		}
+		if len(src.Decisions) > 0 {
+			srcCopy.Decisions = make([]DecisionCard, len(src.Decisions))
+			for di, dc := range src.Decisions {
+				srcCopy.Decisions[di] = cloneDecisionCard(dc)
+			}
+		}
+		srcMax := ensurePositiveOrders(&srcCopy)
+
+		hasDstItems := len(dst.Narrations) > 0 || len(dst.Tools) > 0 || len(dst.Visuals) > 0 || len(dst.Decisions) > 0
+		if hasDstItems && srcMax > 0 {
+			_ = ensurePositiveOrders(dst)
+			for i := range dst.Narrations {
+				dst.Narrations[i].Order += srcMax
+			}
+			for i := range dst.Visuals {
+				dst.Visuals[i].Order += srcMax
+			}
+			for i := range dst.Tools {
+				dst.Tools[i].Order += srcMax
+			}
+			for i := range dst.Decisions {
+				dst.Decisions[i].Order += srcMax
+			}
+		}
+
+		if len(srcCopy.Narrations) > 0 {
+			dst.Narrations = append(srcCopy.Narrations, dst.Narrations...)
+		}
+		if len(srcCopy.Tools) > 0 {
+			dst.Tools = append(srcCopy.Tools, dst.Tools...)
+		}
+		if len(srcCopy.Visuals) > 0 {
+			dst.Visuals = append(srcCopy.Visuals, dst.Visuals...)
+		}
+		if len(srcCopy.Decisions) > 0 {
+			dst.Decisions = append(srcCopy.Decisions, dst.Decisions...)
+		}
+		if max := dst.maxItemOrder(); dst.NextOrder < max {
+			dst.NextOrder = max
+		}
+	}
+	if len(dst.ThoughtsSnapshot) == 0 && len(src.ThoughtsSnapshot) > 0 {
+		dst.ThoughtsSnapshot = cloneThoughts(src.ThoughtsSnapshot)
+	}
+}
+
 // TurnBoard groups all tasks and step snapshots belonging to one user request.
 type TurnBoard struct {
-	TurnID      int                      `json:"turn_id"`
-	UserRequest string                   `json:"user_request"`
-	Tasks       []TaskItem               `json:"tasks"`
-	Steps       map[string]*StepSnapshot `json:"steps"`
+	TurnID          int                      `json:"turn_id"`
+	UserRequest     string                   `json:"user_request"`
+	Tasks           []TaskItem               `json:"tasks"`
+	Steps           map[string]*StepSnapshot `json:"steps"`
+	FinishedAliasID string                   `json:"finished_alias_id,omitempty"`
 }
 
 // BoardUpdate is the payload accepted by the update_board tool.
@@ -228,20 +389,65 @@ func (b *Board) ApplyUpdate(upd BoardUpdate) (stepFlipped bool, err error) {
 		return false, fmt.Errorf("no active turn to update")
 	}
 
+	// Work on a local copy of upd.Tasks so canonicalizing a trailing "finished"
+	// task never mutates the caller's slice.
+	var tasks []TaskItem
+	var newFinishedAlias string
+	if len(upd.Tasks) > 0 {
+		tasks = make([]TaskItem, len(upd.Tasks))
+		copy(tasks, upd.Tasks)
+	}
+
 	// Pre-validate tasks, carried thoughts, quiz, and active_step_id BEFORE
 	// mutating any board state so a rejected update leaves Board untouched.
-	for i, t := range upd.Tasks {
-		id := strings.TrimSpace(t.ID)
+	hasExplicitFinishedID := false
+	for i := range tasks {
+		id := strings.TrimSpace(tasks[i].ID)
 		if id == "" {
 			return false, fmt.Errorf("tasks[%d].id must not be empty", i)
 		}
-		if !strings.EqualFold(id, FinishedStepID) && strings.TrimSpace(t.Title) == "" {
+		if !strings.EqualFold(id, FinishedStepID) && strings.TrimSpace(tasks[i].Title) == "" {
 			return false, fmt.Errorf("tasks[%d] (%q) title must not be empty", i, id)
 		}
-		switch t.Status {
+		switch tasks[i].Status {
 		case "", TaskPending, TaskActive, TaskDone, TaskSkipped:
 		default:
-			return false, fmt.Errorf("tasks[%d] (%q) has invalid status %q (expected pending, active, done, or skipped)", i, id, t.Status)
+			return false, fmt.Errorf("tasks[%d] (%q) has invalid status %q (expected pending, active, done, or skipped)", i, id, tasks[i].Status)
+		}
+		if strings.EqualFold(id, FinishedStepID) {
+			hasExplicitFinishedID = true
+			tasks[i].ID = FinishedStepID
+			if strings.TrimSpace(tasks[i].Title) == "" || strings.EqualFold(strings.TrimSpace(tasks[i].Title), FinishedStepID) {
+				tasks[i].Title = "Finished"
+			}
+		}
+	}
+
+	// Canonicalize a trailing task titled/identified as "finished" or "finish"
+	// (e.g., {id: "t6", title: "finished"} or {id: "finish", title: "Finish"})
+	// into FinishedStepID ("finished", title "Finished") so models that assign a
+	// numbered ID or "finish" to the terminal row do not produce duplicate rows.
+	if len(tasks) > 0 && !hasExplicitFinishedID {
+		last := &tasks[len(tasks)-1]
+		candID := strings.TrimSpace(last.ID)
+		candTitle := strings.TrimSpace(last.Title)
+		if strings.EqualFold(candTitle, FinishedStepID) ||
+			strings.EqualFold(candTitle, "finish") ||
+			strings.EqualFold(candID, "finish") {
+			lockedNonFinished := false
+			for _, existing := range tb.Tasks {
+				exTitle := strings.TrimSpace(existing.Title)
+				if existing.ID == candID && existing.ID != FinishedStepID && existing.Status == TaskDone &&
+					!strings.EqualFold(exTitle, FinishedStepID) && !strings.EqualFold(exTitle, "finish") {
+					lockedNonFinished = true
+					break
+				}
+			}
+			if !lockedNonFinished {
+				newFinishedAlias = candID
+				last.ID = FinishedStepID
+				last.Title = "Finished"
+			}
 		}
 	}
 	for i, th := range upd.UpsertThoughts {
@@ -270,18 +476,31 @@ func (b *Board) ApplyUpdate(upd BoardUpdate) (stepFlipped bool, err error) {
 		validatedQuiz = &qCopy
 	}
 
+	reusedOldAlias := false
+	if tb.FinishedAliasID != "" {
+		for _, t := range tasks {
+			tid := strings.TrimSpace(t.ID)
+			if tid == tb.FinishedAliasID && !strings.EqualFold(tid, FinishedStepID) {
+				reusedOldAlias = true
+				break
+			}
+		}
+	}
+
 	requestedActive := strings.TrimSpace(upd.ActiveStepID)
-	if strings.EqualFold(requestedActive, FinishedStepID) {
+	if strings.EqualFold(requestedActive, FinishedStepID) ||
+		(newFinishedAlias != "" && requestedActive == newFinishedAlias) ||
+		(!reusedOldAlias && tb.FinishedAliasID != "" && requestedActive == tb.FinishedAliasID) {
 		requestedActive = FinishedStepID
 	}
 	if requestedActive != "" && requestedActive != FinishedStepID {
-		if len(upd.Tasks) == 0 {
+		if len(tasks) == 0 {
 			if _, ok := tb.Steps[requestedActive]; !ok {
 				return false, fmt.Errorf("unknown active_step_id %q", upd.ActiveStepID)
 			}
 		} else {
 			found := false
-			for _, t := range upd.Tasks {
+			for _, t := range tasks {
 				if strings.TrimSpace(t.ID) == requestedActive {
 					found = true
 					break
@@ -347,7 +566,12 @@ func (b *Board) ApplyUpdate(upd BoardUpdate) (stepFlipped bool, err error) {
 	}
 
 	// Update task list while keeping completed steps immutable and Finished at the end.
-	if len(upd.Tasks) > 0 {
+	if len(tasks) > 0 {
+		if newFinishedAlias != "" {
+			tb.FinishedAliasID = newFinishedAlias
+		} else if reusedOldAlias {
+			tb.FinishedAliasID = ""
+		}
 		doneLocked := make(map[string]TaskItem)
 		for _, existing := range tb.Tasks {
 			if existing.Status == TaskDone && existing.ID != FinishedStepID {
@@ -363,8 +587,8 @@ func (b *Board) ApplyUpdate(upd BoardUpdate) (stepFlipped bool, err error) {
 		for _, existing := range tb.Tasks {
 			if existing.Status == TaskDone && existing.ID != FinishedStepID {
 				found := false
-				for _, cand := range upd.Tasks {
-					if cand.ID == existing.ID {
+				for _, cand := range tasks {
+					if strings.TrimSpace(cand.ID) == existing.ID {
 						found = true
 						break
 					}
@@ -376,7 +600,7 @@ func (b *Board) ApplyUpdate(upd BoardUpdate) (stepFlipped bool, err error) {
 			}
 		}
 
-		for _, t := range upd.Tasks {
+		for _, t := range tasks {
 			t.ID = strings.TrimSpace(t.ID)
 			if t.ID == "" || seen[t.ID] {
 				continue
@@ -386,7 +610,7 @@ func (b *Board) ApplyUpdate(upd BoardUpdate) (stepFlipped bool, err error) {
 			}
 			if strings.EqualFold(t.ID, FinishedStepID) {
 				t.ID = FinishedStepID
-				if t.Title == "" {
+				if strings.TrimSpace(t.Title) == "" || strings.EqualFold(strings.TrimSpace(t.Title), FinishedStepID) {
 					t.Title = "Finished"
 				}
 				cp := t
@@ -449,45 +673,48 @@ func (b *Board) ApplyUpdate(upd BoardUpdate) (stepFlipped bool, err error) {
 					break
 				}
 			}
-			if !foundExplicitActive && !inTasks[targetActive] {
+			targetInactive := !inTasks[targetActive]
+			if !targetInactive {
+				if st := tb.Steps[targetActive]; st != nil && (st.Status == TaskDone || st.Status == TaskSkipped) {
+					targetInactive = true
+				}
+			}
+			if !foundExplicitActive && targetInactive {
 				for _, t := range tb.Tasks {
 					if t.Status != TaskDone && t.Status != TaskSkipped {
 						targetActive = t.ID
 						break
 					}
 				}
-				if !inTasks[targetActive] && len(tb.Tasks) > 0 {
-					targetActive = tb.Tasks[len(tb.Tasks)-1].ID
+				if st := tb.Steps[targetActive]; !inTasks[targetActive] || (st != nil && (st.Status == TaskDone || st.Status == TaskSkipped)) {
+					if len(tb.Tasks) > 0 {
+						targetActive = tb.Tasks[len(tb.Tasks)-1].ID
+					}
 				}
 			}
 		}
 		b.ActiveStepID = targetActive
 
-		if !inTasks[prevActive] && prevActive != targetActive {
+		if !inTasks[prevActive] {
 			// Migrate any narrations, tool cards, visuals, or decisions recorded on an
 			// outgoing placeholder step (such as initial "step-1") before it was replaced
-			// by custom task IDs so zero user-visible work vanishes.
-			if oldSnap := tb.Steps[prevActive]; oldSnap != nil {
-				if targetSnap := tb.Steps[targetActive]; targetSnap != nil {
-					if len(oldSnap.Narrations) > 0 {
-						targetSnap.Narrations = append(append([]NarrationEntry(nil), oldSnap.Narrations...), targetSnap.Narrations...)
+			// by custom task IDs so zero user-visible work vanishes. If the update marks
+			// a newly introduced step as TaskDone (e.g., t1="done", t2="active"), attach
+			// that pre-update work to the newly completed step rather than t2 so t1 retains
+			// the work that completed it instead of appearing empty.
+			migrateTarget := targetActive
+			for _, t := range tb.Tasks {
+				if t.ID != FinishedStepID && t.Status == TaskDone {
+					if _, wasLocked := doneLocked[t.ID]; !wasLocked {
+						migrateTarget = t.ID
+						break
 					}
-					if len(oldSnap.Tools) > 0 {
-						targetSnap.Tools = append(append([]ToolCard(nil), oldSnap.Tools...), targetSnap.Tools...)
-					}
-					if len(oldSnap.Visuals) > 0 {
-						migratedVis := make([]VisualPanel, len(oldSnap.Visuals))
-						for vi, vp := range oldSnap.Visuals {
-							migratedVis[vi] = cloneVisualPanel(vp)
-						}
-						targetSnap.Visuals = append(migratedVis, targetSnap.Visuals...)
-					}
-					if len(oldSnap.Decisions) > 0 {
-						migratedDec := make([]DecisionCard, len(oldSnap.Decisions))
-						for di, dc := range oldSnap.Decisions {
-							migratedDec[di] = cloneDecisionCard(dc)
-						}
-						targetSnap.Decisions = append(migratedDec, targetSnap.Decisions...)
+				}
+			}
+			if migrateTarget != prevActive {
+				if oldSnap := tb.Steps[prevActive]; oldSnap != nil {
+					if targetSnap := tb.Steps[migrateTarget]; targetSnap != nil {
+						prependMigratedStep(targetSnap, oldSnap)
 					}
 				}
 			}
@@ -613,10 +840,11 @@ func (b *Board) Clone() *Board {
 				continue
 			}
 			tCopy := &TurnBoard{
-				TurnID:      tb.TurnID,
-				UserRequest: tb.UserRequest,
-				Tasks:       append([]TaskItem(nil), tb.Tasks...),
-				Steps:       make(map[string]*StepSnapshot, len(tb.Steps)),
+				TurnID:          tb.TurnID,
+				UserRequest:     tb.UserRequest,
+				Tasks:           append([]TaskItem(nil), tb.Tasks...),
+				Steps:           make(map[string]*StepSnapshot, len(tb.Steps)),
+				FinishedAliasID: tb.FinishedAliasID,
 			}
 			for k, st := range tb.Steps {
 				if st == nil {

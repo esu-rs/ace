@@ -20,6 +20,7 @@ type Telemetry struct {
 	CachedTokens         int                `json:"cached_tokens"`
 	TotalOutputTokens    int                `json:"total_output_tokens"`
 	TotalReasoningTokens int                `json:"total_reasoning_tokens"`
+	TokensPerSec         float64            `json:"tokens_per_sec"`
 	TotalCostUSD         float64            `json:"total_cost_usd"`
 	TLSStatus            provider.TLSStatus `json:"tls_status"`
 	MainModelTime        time.Duration      `json:"main_model_time"`

@@ -1,15 +1,22 @@
 package ui
 
 import (
+	"bytes"
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"image"
 	"image/color"
+	_ "image/gif"
+	_ "image/jpeg"
+	_ "image/png"
 	"io"
 	"math"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -17,23 +24,41 @@ import (
 
 	"gioui.org/app"
 	"gioui.org/font"
+	"gioui.org/io/event"
 	"gioui.org/io/key"
+	"gioui.org/io/pointer"
+	"gioui.org/io/transfer"
 	"gioui.org/layout"
 	"gioui.org/op"
+	"gioui.org/op/clip"
+	"gioui.org/op/paint"
 	"gioui.org/unit"
 	"gioui.org/widget"
 	"gioui.org/widget/material"
-	"gioui.org/x/explorer"
+	_ "golang.org/x/image/webp"
 
 	"github.com/esu-rs/ace/internal/engine"
 	"github.com/esu-rs/ace/internal/hitl"
 	"github.com/esu-rs/ace/internal/session"
+	"github.com/esu-rs/ace/internal/ui/fonts"
 )
 
 const (
 	spillPageLines        = 200
 	maxComposerAttachByte = 20 * 1000 * 1000 // 20 MB
+	maxInlineImageDim     = 8192
+	maxInlineImagePixels  = 25_000_000 // 25 MP decompression-bomb guard (~100 MB RGBA max)
+	maxInlinePreviewDp    = 300
 )
+
+type cachedToolImage struct {
+	byteLen int
+	ready   bool
+	op      paint.ImageOp
+	width   int
+	height  int
+	errMsg  string
+}
 
 type spillViewState struct {
 	active     bool
@@ -52,10 +77,10 @@ type spillViewState struct {
 
 // App renders ace's 4-panel HITL Gio interface strictly decoupled from core logic.
 type App struct {
-	eng  *engine.Engine
-	th   *material.Theme
-	win  *app.Window
-	expl *explorer.Explorer
+	eng    *engine.Engine
+	th     *material.Theme
+	win    *app.Window
+	picker *filePicker
 
 	mu                   sync.Mutex
 	board                *hitl.Board
@@ -70,13 +95,18 @@ type App struct {
 	attachErr            string
 	lastErr              string
 
-	// Live-follow vs. time-travel snapshot navigation.
+	// Live-follow vs. time-travel snapshot navigation & Middle-pane smooth auto-scroll.
 	followLive         bool
 	selectedTurnID     int
 	selectedStepID     string
 	lastRenderedTurnID int
 	lastRenderedStepID string
 	collapsedTurns     map[int]bool
+	middlePinnedBottom bool
+	middleWheelTag     struct{}
+	middleWheelRemPx   float64
+	lastMiddleScrollAt time.Time
+	scrollBottomBtn    widget.Clickable
 
 	// Interactive widget state caches (UI thread only).
 	leftList        widget.List
@@ -95,28 +125,32 @@ type App struct {
 	toolExpanded    map[string]bool
 	toolToggleClick map[string]*widget.Clickable
 	toolSpillViews  map[string]*spillViewState
+	toolImages      map[string]*cachedToolImage
 	reasonExpanded  map[string]bool
 	reasonClick     map[string]*widget.Clickable
 	copyClicks      map[string]*widget.Clickable
 	selectables     map[string]*widget.Selectable
+	mdCache         map[string]cachedMarkdown
+	composerDropTag struct{}
 
 	// Blocking card controls.
-	approveBtn           widget.Clickable
-	denyBtn              widget.Clickable
-	approvalNoteEd       widget.Editor
-	tlsApproveBtn        widget.Clickable
-	tlsAbortBtn          widget.Clickable
-	decisionAskEd        widget.Editor
-	decisionAskBtn       widget.Clickable
-	decisionNoteEd       widget.Editor
-	decisionSubBtn       widget.Clickable
-	decisionAnswers      map[string]any
-	decisionClicks       map[string]*widget.Clickable
-	decisionSliders      map[string]*widget.Float
-	decisionEditors      map[string]*widget.Editor
-	activeApprovalCallID string
-	activeDecCallID      string
-	activeDecTitle       string
+	approveBtn            widget.Clickable
+	denyBtn               widget.Clickable
+	approvalNoteEd        widget.Editor
+	tlsApproveBtn         widget.Clickable
+	tlsAbortBtn           widget.Clickable
+	decisionAskEd         widget.Editor
+	decisionAskBtn        widget.Clickable
+	decisionNoteEd        widget.Editor
+	decisionSubBtn        widget.Clickable
+	decisionAnswers       map[string]any
+	decisionClicks        map[string]*widget.Clickable
+	decisionSliders       map[string]*widget.Float
+	decisionEditors       map[string]*widget.Editor
+	activeApprovalCallID  string
+	activeDecCallID       string
+	activeDecTitle        string
+	lastScrolledPromptKey string
 
 	// Optional Finished comprehension quiz state.
 	quizExpanded  map[int]bool
@@ -130,45 +164,49 @@ type App struct {
 func NewApp(eng *engine.Engine) *App {
 	b, tel, appP, decP, tlsP := eng.Snapshot()
 	return &App{
-		eng:             eng,
-		th:              newAceTheme(),
-		board:           b,
-		telemetry:       tel,
-		pendingApproval: appP,
-		pendingDecision: decP,
-		pendingTLS:      tlsP,
-		followLive:      true,
-		collapsedTurns:  make(map[int]bool),
-		leftList:        widget.List{List: layout.List{Axis: layout.Vertical}},
-		middleList:      widget.List{List: layout.List{Axis: layout.Vertical}},
-		rightList:       widget.List{List: layout.List{Axis: layout.Vertical}},
-		attachChipsList: widget.List{List: layout.List{Axis: layout.Horizontal}},
-		attachDelClicks: make(map[uint64]*widget.Clickable),
-		stepClicks:      make(map[string]*widget.Clickable),
-		turnClicks:      make(map[int]*widget.Clickable),
-		toolExpanded:    make(map[string]bool),
-		toolToggleClick: make(map[string]*widget.Clickable),
-		toolSpillViews:  make(map[string]*spillViewState),
-		reasonExpanded:  make(map[string]bool),
-		reasonClick:     make(map[string]*widget.Clickable),
-		copyClicks:      make(map[string]*widget.Clickable),
-		selectables:     make(map[string]*widget.Selectable),
-		decisionAnswers: make(map[string]any),
-		decisionClicks:  make(map[string]*widget.Clickable),
-		decisionSliders: make(map[string]*widget.Float),
-		decisionEditors: make(map[string]*widget.Editor),
-		quizExpanded:    make(map[int]bool),
-		quizToggleBtn:   make(map[int]*widget.Clickable),
-		quizPicked:      make(map[string]string),
-		quizOptClicks:   make(map[string]*widget.Clickable),
-		panelRuntimes:   make(map[string]*panelRuntime),
+		eng:                eng,
+		th:                 newAceTheme(),
+		board:              b,
+		telemetry:          tel,
+		pendingApproval:    appP,
+		pendingDecision:    decP,
+		pendingTLS:         tlsP,
+		followLive:         true,
+		middlePinnedBottom: true,
+		collapsedTurns:     make(map[int]bool),
+		leftList:           widget.List{List: layout.List{Axis: layout.Vertical}},
+		middleList:         widget.List{List: layout.List{Axis: layout.Vertical}},
+		rightList:          widget.List{List: layout.List{Axis: layout.Vertical}},
+		attachChipsList:    widget.List{List: layout.List{Axis: layout.Horizontal}},
+		composer:           widget.Editor{Submit: true},
+		attachDelClicks:    make(map[uint64]*widget.Clickable),
+		stepClicks:         make(map[string]*widget.Clickable),
+		turnClicks:         make(map[int]*widget.Clickable),
+		toolExpanded:       make(map[string]bool),
+		toolToggleClick:    make(map[string]*widget.Clickable),
+		toolSpillViews:     make(map[string]*spillViewState),
+		toolImages:         make(map[string]*cachedToolImage),
+		reasonExpanded:     make(map[string]bool),
+		reasonClick:        make(map[string]*widget.Clickable),
+		copyClicks:         make(map[string]*widget.Clickable),
+		selectables:        make(map[string]*widget.Selectable),
+		mdCache:            make(map[string]cachedMarkdown),
+		decisionAnswers:    make(map[string]any),
+		decisionClicks:     make(map[string]*widget.Clickable),
+		decisionSliders:    make(map[string]*widget.Float),
+		decisionEditors:    make(map[string]*widget.Editor),
+		quizExpanded:       make(map[int]bool),
+		quizToggleBtn:      make(map[int]*widget.Clickable),
+		quizPicked:         make(map[string]string),
+		quizOptClicks:      make(map[string]*widget.Clickable),
+		panelRuntimes:      make(map[string]*panelRuntime),
 	}
 }
 
 // Run opens the foreground Gio window and pumps engine events until closed.
 func (a *App) Run(w *app.Window) error {
 	a.win = w
-	a.expl = explorer.NewExplorer(w)
+	a.picker = newFilePicker()
 
 	w.Option(
 		app.Title("ace — Human-in-the-Loop Coding Harness"),
@@ -206,7 +244,7 @@ func (a *App) Run(w *app.Window) error {
 	var ops op.Ops
 	for {
 		evt := w.Event()
-		a.expl.ListenEvents(evt)
+		a.picker.listenEvents(evt)
 		switch e := evt.(type) {
 		case app.DestroyEvent:
 			a.eng.Cancel()
@@ -258,7 +296,7 @@ func (a *App) handleEngineEvent(ev engine.Event) {
 
 func (a *App) layoutRoot(gtx layout.Context) layout.Dimensions {
 	// Background fill.
-	fillRect(gtx, gtx.Constraints.Max, darkPalette.Bg)
+	fillRect(gtx, gtx.Constraints.Max, uiPalette.Bg)
 
 	// Snapshot shared state cleanly for this frame.
 	a.mu.Lock()
@@ -273,6 +311,8 @@ func (a *App) layoutRoot(gtx layout.Context) layout.Dimensions {
 	// three panes update consistently on the exact same frame.
 	if a.jumpLiveBtn.Clicked(gtx) && board != nil {
 		a.followLive = true
+		a.middlePinnedBottom = true
+		a.middleWheelRemPx = 0
 		a.selectedTurnID = board.ActiveTurnID
 		a.selectedStepID = board.ActiveStepID
 		gtx.Execute(op.InvalidateCmd{})
@@ -285,6 +325,8 @@ func (a *App) layoutRoot(gtx layout.Context) layout.Dimensions {
 		// If a previously clicked placeholder/pending step was replaced in ApplyUpdate,
 		// snap cleanly back to the active live step rather than showing a blank state.
 		a.followLive = true
+		a.middlePinnedBottom = true
+		a.middleWheelRemPx = 0
 		a.selectedTurnID = board.ActiveTurnID
 		a.selectedStepID = board.ActiveStepID
 	}
@@ -293,6 +335,9 @@ func (a *App) layoutRoot(gtx layout.Context) layout.Dimensions {
 		if a.lastRenderedStepID != "" {
 			a.middleList.Position = layout.Position{}
 			a.rightList.Position = layout.Position{}
+			a.middleWheelRemPx = 0
+			a.lastMiddleScrollAt = time.Time{}
+			a.middlePinnedBottom = a.followLive
 		}
 		a.lastRenderedTurnID = a.selectedTurnID
 		a.lastRenderedStepID = a.selectedStepID
@@ -335,10 +380,12 @@ func (a *App) layoutRoot(gtx layout.Context) layout.Dimensions {
 			}
 		}
 
-		if visRaw, ok := decP.Answers["_visual_state"].(map[string]any); ok && len(visRaw) > 0 && decP.Spec.Visual != nil && scopeKey != "" {
+		if decP.Spec.Visual != nil && scopeKey != "" {
 			rt := a.runtimeForPanel(scopeKey, *decP.Spec.Visual)
-			for vk, vv := range hitl.CloneAnyMap(visRaw) {
-				rt.state[vk] = vv
+			if visRaw, ok := decP.Answers["_visual_state"].(map[string]any); ok && len(visRaw) > 0 {
+				for vk, vv := range hitl.CloneAnyMap(visRaw) {
+					rt.state[vk] = vv
+				}
 			}
 		}
 
@@ -429,31 +476,35 @@ func (a *App) layoutRoot(gtx layout.Context) layout.Dimensions {
 func (a *App) layoutLeftPane(gtx layout.Context, board *hitl.Board) layout.Dimensions {
 	return layout.Stack{}.Layout(gtx,
 		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
-			fillRect(gtx, gtx.Constraints.Max, darkPalette.Surface)
+			fillRect(gtx, gtx.Constraints.Max, uiPalette.Surface)
 			return layout.Dimensions{Size: gtx.Constraints.Max}
 		}),
 		layout.Stacked(func(gtx layout.Context) layout.Dimensions {
-			return layout.UniformInset(unit.Dp(10)).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-				return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						lbl := material.Caption(a.th, "TASK MAP")
-						lbl.Font.Weight = font.Bold
-						lbl.Color = darkPalette.TextMuted
-						return layout.Inset{Bottom: unit.Dp(8)}.Layout(gtx, lbl.Layout)
-					}),
-					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-						if board == nil || len(board.Turns) == 0 {
-							lbl := material.Body2(a.th, "Submit a request below to start a task map.")
-							lbl.Color = darkPalette.TextMuted
-							return lbl.Layout(gtx)
+			return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					lbl := material.Caption(a.th, "TASK MAP")
+					lbl.Font.Weight = font.Bold
+					lbl.Color = uiPalette.TextMuted
+					return layout.Inset{Top: unit.Dp(12), Left: unit.Dp(12), Right: unit.Dp(12), Bottom: unit.Dp(8)}.Layout(gtx, lbl.Layout)
+				}),
+				layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+					if board == nil || len(board.Turns) == 0 {
+						lbl := material.Body2(a.th, "Submit a request below to start a task map.")
+						lbl.Color = uiPalette.TextMuted
+						return layout.Inset{Left: unit.Dp(12), Right: unit.Dp(12)}.Layout(gtx, lbl.Layout)
+					}
+					return material.List(a.th, &a.leftList).Layout(gtx, len(board.Turns), func(gtx layout.Context, idx int) layout.Dimensions {
+						tb := board.Turns[idx]
+						bot := unit.Dp(6)
+						if idx == len(board.Turns)-1 {
+							bot = unit.Dp(14)
 						}
-						return material.List(a.th, &a.leftList).Layout(gtx, len(board.Turns), func(gtx layout.Context, idx int) layout.Dimensions {
-							tb := board.Turns[idx]
+						return layout.Inset{Left: unit.Dp(12), Right: unit.Dp(12), Bottom: bot}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 							return a.layoutTurnGroup(gtx, board, tb)
 						})
-					}),
-				)
-			})
+					})
+				}),
+			)
 		}),
 	)
 }
@@ -464,19 +515,25 @@ func (a *App) layoutTurnGroup(gtx layout.Context, board *hitl.Board, tb *hitl.Tu
 		a.collapsedTurns[tb.TurnID] = !a.collapsedTurns[tb.TurnID]
 	}
 	collapsed := a.collapsedTurns[tb.TurnID]
-	caret := "▾"
-	if collapsed {
-		caret = "▸"
-	}
 
 	var rows []layout.FlexChild
 	rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 		return tClk.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-			title := fmt.Sprintf("%s Request #%d: %s", caret, tb.TurnID, truncateRunes(tb.UserRequest, 36))
-			lbl := material.Caption(a.th, title)
-			lbl.Font.Weight = font.Bold
-			lbl.Color = darkPalette.Text
-			return layout.Inset{Top: unit.Dp(4), Bottom: unit.Dp(4)}.Layout(gtx, lbl.Layout)
+			return layout.Inset{Top: unit.Dp(4), Bottom: unit.Dp(4)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return drawChevron(gtx, !collapsed, uiPalette.TextMuted)
+					}),
+					layout.Rigid(layout.Spacer{Width: unit.Dp(5)}.Layout),
+					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+						title := fmt.Sprintf("Request #%d: %s", tb.TurnID, truncateRunes(tb.UserRequest, 36))
+						lbl := material.Caption(a.th, title)
+						lbl.Font.Weight = font.Bold
+						lbl.Color = uiPalette.Text
+						return lbl.Layout(gtx)
+					}),
+				)
+			})
 		})
 	}))
 
@@ -502,26 +559,24 @@ func (a *App) layoutTurnGroup(gtx layout.Context, board *hitl.Board, tb *hitl.Tu
 						bg := color.NRGBA{}
 						border := color.NRGBA{}
 						if isSelected {
-							bg = darkPalette.AccentSoft
-							border = darkPalette.Accent
+							bg = uiPalette.AccentSoft
+							border = uiPalette.Accent
 						} else if clk.Hovered() {
-							bg = darkPalette.Card
+							bg = uiPalette.Card
 						}
 						return fillRoundedCard(gtx, bg, border, unit.Dp(6), unit.Dp(6), func(gtx layout.Context) layout.Dimensions {
-							icon, iconCol := taskIcon(t.Status)
 							return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									lbl := material.Caption(a.th, icon)
-									lbl.Color = iconCol
-									lbl.Font.Weight = font.Bold
-									return layout.Inset{Right: unit.Dp(6)}.Layout(gtx, lbl.Layout)
+									return layout.Inset{Right: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+										return drawTaskStatusIcon(gtx, a.th, t.Status)
+									})
 								}),
 								layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 									lbl := material.Body2(a.th, t.Title)
-									lbl.TextSize = unit.Sp(12)
-									lbl.Color = darkPalette.Text
+									lbl.TextSize = unit.Sp(14)
+									lbl.Color = uiPalette.Text
 									if t.Status == hitl.TaskPending && !isSelected {
-										lbl.Color = darkPalette.TextMuted
+										lbl.Color = uiPalette.TextMuted
 									}
 									lbl.MaxLines = 2
 									return lbl.Layout(gtx)
@@ -530,7 +585,7 @@ func (a *App) layoutTurnGroup(gtx layout.Context, board *hitl.Board, tb *hitl.Tu
 									if !isLive {
 										return layout.Dimensions{}
 									}
-									return drawPill(gtx, a.th, "LIVE", darkPalette.Good, darkPalette.GoodBg)
+									return drawPill(gtx, a.th, "LIVE", uiPalette.Good, uiPalette.GoodBg)
 								}),
 							)
 						})
@@ -540,22 +595,9 @@ func (a *App) layoutTurnGroup(gtx layout.Context, board *hitl.Board, tb *hitl.Tu
 		}
 	}
 
-	return layout.Inset{Bottom: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+	return layout.Inset{Bottom: unit.Dp(4)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx, rows...)
 	})
-}
-
-func taskIcon(st hitl.TaskStatus) (string, color.NRGBA) {
-	switch st {
-	case hitl.TaskDone:
-		return "✓", darkPalette.Good
-	case hitl.TaskActive:
-		return "●", darkPalette.Accent
-	case hitl.TaskSkipped:
-		return "–", darkPalette.TextMuted
-	default:
-		return "○", darkPalette.TextMuted
-	}
 }
 
 // --- MIDDLE PANE: Largest — Bound to Selected Step + Blocking Cards + Composer ---
@@ -581,10 +623,10 @@ func (a *App) layoutMiddlePane(
 			if !viewingSnapshot {
 				return layout.Dimensions{}
 			}
-			bg, fg := darkPalette.AccentSoft, darkPalette.Accent
+			bg, fg := uiPalette.AccentSoft, uiPalette.Accent
 			msg := fmt.Sprintf("Viewing snapshot (Turn #%d • %s)", a.selectedTurnID, a.selectedStepID)
 			if needsInput {
-				bg, fg = darkPalette.WarnBg, darkPalette.Warn
+				bg, fg = uiPalette.WarnBg, uiPalette.Warn
 				msg = "Live step is blocked waiting for your input!"
 			}
 			return layout.Inset{Top: unit.Dp(8), Left: unit.Dp(12), Right: unit.Dp(12)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
@@ -598,7 +640,7 @@ func (a *App) layoutMiddlePane(
 						}),
 						layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
 						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							return drawActionButton(gtx, a.th, &a.jumpLiveBtn, "Jump to live", darkPalette.Bg, fg)
+							return drawActionButton(gtx, a.th, &a.jumpLiveBtn, "Jump to live", uiPalette.OnSolid, fg)
 						}),
 					)
 				})
@@ -607,10 +649,10 @@ func (a *App) layoutMiddlePane(
 
 		// Step header (Title + Description).
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			return layout.Inset{Top: unit.Dp(12), Bottom: unit.Dp(8), Left: unit.Dp(16), Right: unit.Dp(16)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			return layout.Inset{Top: unit.Dp(14), Bottom: unit.Dp(10), Left: unit.Dp(18), Right: unit.Dp(18)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 				if step == nil {
 					lbl := material.H6(a.th, "ace")
-					lbl.Color = darkPalette.Text
+					lbl.Color = uiPalette.Text
 					lbl.Font.Weight = font.Bold
 					return lbl.Layout(gtx)
 				}
@@ -620,7 +662,7 @@ func (a *App) layoutMiddlePane(
 						return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 							layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 								lbl := material.H6(a.th, step.Title)
-								lbl.Color = darkPalette.Text
+								lbl.Color = uiPalette.Text
 								lbl.Font.Weight = font.Bold
 								return lbl.Layout(gtx)
 							}),
@@ -634,7 +676,7 @@ func (a *App) layoutMiddlePane(
 							return layout.Dimensions{}
 						}
 						lbl := material.Body2(a.th, step.Description)
-						lbl.Color = darkPalette.TextMuted
+						lbl.Color = uiPalette.TextMuted
 						return layout.Inset{Top: unit.Dp(3)}.Layout(gtx, lbl.Layout)
 					}),
 				)
@@ -642,30 +684,10 @@ func (a *App) layoutMiddlePane(
 		}),
 		layout.Rigid(drawDividerH),
 
-		// Main scrollable step body (narrations, visuals, tool chips, blocking cards, finished quiz).
+		// Main scrollable step body (chronological top-to-bottom stream of reasoning,
+		// narrations, visuals, tool chips, decisions, finished quiz, and active blocking gates).
 		layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 			var blocks []layout.Widget
-
-			if !viewingSnapshot {
-				if tlsP != nil {
-					p := *tlsP
-					blocks = append(blocks, func(gtx layout.Context) layout.Dimensions {
-						return a.layoutTLSDowngradeCard(gtx, p)
-					})
-				}
-				if appP != nil {
-					p := *appP
-					blocks = append(blocks, func(gtx layout.Context) layout.Dimensions {
-						return a.layoutApprovalCard(gtx, p)
-					})
-				}
-				if decP != nil {
-					d := *decP
-					blocks = append(blocks, func(gtx layout.Context) layout.Dimensions {
-						return a.layoutDecisionCard(gtx, d)
-					})
-				}
-			}
 
 			if step == nil {
 				a.mu.Lock()
@@ -673,53 +695,26 @@ func (a *App) layoutMiddlePane(
 				a.mu.Unlock()
 				if startupErr != "" {
 					blocks = append(blocks, func(gtx layout.Context) layout.Dimensions {
-						return fillRoundedCard(gtx, darkPalette.DangerBg, darkPalette.Danger, unit.Dp(6), unit.Dp(8), func(gtx layout.Context) layout.Dimensions {
+						return fillRoundedCard(gtx, uiPalette.DangerBg, uiPalette.Danger, unit.Dp(6), unit.Dp(8), func(gtx layout.Context) layout.Dimensions {
 							lbl := material.Caption(a.th, "Error: "+startupErr)
-							lbl.Color = darkPalette.Danger
+							lbl.Color = uiPalette.Danger
 							return lbl.Layout(gtx)
 						})
 					})
 				}
 				blocks = append(blocks, func(gtx layout.Context) layout.Dimensions {
-					return fillRoundedCard(gtx, darkPalette.Surface, darkPalette.Border, unit.Dp(8), unit.Dp(16), func(gtx layout.Context) layout.Dimensions {
+					return fillRoundedCard(gtx, uiPalette.Card, uiPalette.Border, unit.Dp(8), unit.Dp(16), func(gtx layout.Context) layout.Dimensions {
 						lbl := material.Body2(a.th, fmt.Sprintf("Ready in %s.\nMain: %s (%s) • Reviewer: %s (%s)\nZDR enforced • TLS 1.3 + PQC verified before transmitting credentials.",
 							tel.WorkspaceDir, tel.MainModel, tel.MainEffort, tel.ReviewerModel, tel.ReviewerEffort))
-						lbl.Color = darkPalette.TextMuted
+						lbl.Color = uiPalette.TextMuted
 						return lbl.Layout(gtx)
 					})
 				})
 			} else {
-				// Narrations & reasoning blocks.
-				for i, nar := range step.Narrations {
-					idx, n := i, nar
-					blocks = append(blocks, func(gtx layout.Context) layout.Dimensions {
-						return a.layoutNarrationBlock(gtx, fmt.Sprintf("%d:%s:%d", step.TurnID, step.StepID, idx), n)
-					})
+				for _, w := range a.orderedStepBlocks(step) {
+					blocks = append(blocks, w)
 				}
-				// Dynamic agent-authored visual panels (standalone exploratory).
-				for _, vis := range step.Visuals {
-					v := vis
-					scopeKey := fmt.Sprintf("step:%d:%s:%s", step.TurnID, step.StepID, v.ID)
-					blocks = append(blocks, func(gtx layout.Context) layout.Dimensions {
-						return a.layoutVisualPanel(gtx, scopeKey, v, false)
-					})
-				}
-				// Compact collapsible tool activity chips.
-				for _, tc := range step.Tools {
-					c := tc
-					blocks = append(blocks, func(gtx layout.Context) layout.Dimensions {
-						return a.layoutToolCard(gtx, c)
-					})
-				}
-				// Historical submitted decisions on this step.
-				for _, dc := range step.Decisions {
-					if dc.Submitted {
-						d := dc
-						blocks = append(blocks, func(gtx layout.Context) layout.Dimensions {
-							return a.layoutSubmittedDecisionSummary(gtx, d)
-						})
-					}
-				}
+
 				// Finished summary + optional comprehension quiz.
 				if step.StepID == hitl.FinishedStepID {
 					if step.FinishedSummary != "" {
@@ -737,11 +732,66 @@ func (a *App) layoutMiddlePane(
 				}
 			}
 
-			return layout.Inset{Left: unit.Dp(16), Right: unit.Dp(16)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-				return material.List(a.th, &a.middleList).Layout(gtx, len(blocks), func(gtx layout.Context, idx int) layout.Dimensions {
-					return layout.Inset{Top: unit.Dp(8), Bottom: unit.Dp(4)}.Layout(gtx, blocks[idx])
+			// Active blocking prompts sit at the chronological live frontier (bottom) and
+			// auto-scroll into view once when newly presented.
+			var activePromptKey string
+			if !viewingSnapshot {
+				if tlsP != nil {
+					p := *tlsP
+					activePromptKey = "tls:" + p.Reason
+					blocks = append(blocks, func(gtx layout.Context) layout.Dimensions {
+						return a.layoutTLSDowngradeCard(gtx, p)
+					})
+				}
+				if appP != nil {
+					p := *appP
+					activePromptKey = "app:" + p.CallID
+					blocks = append(blocks, func(gtx layout.Context) layout.Dimensions {
+						return a.layoutApprovalCard(gtx, p)
+					})
+				}
+				if decP != nil {
+					d := *decP
+					activePromptKey = "dec:" + d.CallID
+					blocks = append(blocks, func(gtx layout.Context) layout.Dimensions {
+						return a.layoutDecisionCard(gtx, d)
+					})
+				}
+			}
+			if activePromptKey == "" {
+				a.lastScrolledPromptKey = ""
+			} else if activePromptKey != a.lastScrolledPromptKey && len(blocks) > 0 {
+				a.lastScrolledPromptKey = activePromptKey
+				a.middlePinnedBottom = true
+				a.middleWheelRemPx = 0
+				gtx.Execute(op.InvalidateCmd{})
+			}
+
+			if step != nil && len(blocks) == 0 {
+				emptyMsg := "No narration or tool activity recorded on this step yet."
+				switch step.Status {
+				case hitl.TaskPending:
+					emptyMsg = "This step is pending and has not started yet."
+				case hitl.TaskSkipped:
+					emptyMsg = "This step was skipped without tool calls or narration."
+				case hitl.TaskDone:
+					emptyMsg = "Marked complete with no separate narration or tool calls recorded while this step was active."
+				case hitl.TaskActive:
+					if !viewingSnapshot && tel.Busy && tel.Phase != "" {
+						emptyMsg = fmt.Sprintf("Working on this step (%s)...", tel.Phase)
+					}
+				}
+				msg := emptyMsg
+				blocks = append(blocks, func(gtx layout.Context) layout.Dimensions {
+					return fillRoundedCard(gtx, uiPalette.Card, uiPalette.Border, unit.Dp(8), unit.Dp(14), func(gtx layout.Context) layout.Dimensions {
+						lbl := material.Body2(a.th, msg)
+						lbl.Color = uiPalette.TextMuted
+						return lbl.Layout(gtx)
+					})
 				})
-			})
+			}
+
+			return a.layoutSmoothMiddleList(gtx, blocks, viewingSnapshot)
 		}),
 		layout.Rigid(drawDividerH),
 
@@ -752,6 +802,318 @@ func (a *App) layoutMiddlePane(
 	)
 }
 
+// layoutSmoothMiddleList renders the Middle pane's block stream with:
+//   - container-edge scrollbar (horizontal padding inside list items, matching
+//     18dp bottom margin on the bottommost block);
+//   - 60/120+ FPS exponential smooth wheel scrolling (positioned below child
+//     widgets in the Z-stack so flowchart pan/zoom still receives wheel events);
+//   - smooth auto-follow when attached to the bottom, immediate detach on upward
+//     scroll/drag, and a floating down-arrow button to glide back to bottom.
+func (a *App) layoutSmoothMiddleList(gtx layout.Context, blocks []layout.Widget, viewingSnapshot bool) layout.Dimensions {
+	if a.scrollBottomBtn.Clicked(gtx) {
+		a.middlePinnedBottom = true
+		a.middleWheelRemPx = 0
+		pos := a.middleList.Position
+		if keepWindow := pos.Count + 4; len(blocks) > keepWindow && pos.First < len(blocks)-keepWindow {
+			a.middleList.Position.First = len(blocks) - keepWindow
+			a.middleList.Position.Offset = 0
+		}
+		if !viewingSnapshot {
+			a.followLive = true
+		}
+		gtx.Execute(op.InvalidateCmd{})
+	}
+
+	// Drain wheel/trackpad scroll events from the smooth scroller layer.
+	for {
+		ev, ok := gtx.Event(pointer.Filter{
+			Target:  &a.middleWheelTag,
+			Kinds:   pointer.Scroll,
+			ScrollY: pointer.ScrollRange{Min: -10_000, Max: 10_000},
+		})
+		if !ok {
+			break
+		}
+		pe, ok := ev.(pointer.Event)
+		if !ok || pe.Kind != pointer.Scroll || pe.Scroll.Y == 0 {
+			continue
+		}
+		if pe.Scroll.Y < 0 {
+			// Intentional upward scroll detaches auto-follow immediately.
+			a.middlePinnedBottom = false
+			if a.middleWheelRemPx > 0 {
+				a.middleWheelRemPx = 0
+			}
+		} else if a.middleWheelRemPx < 0 {
+			a.middleWheelRemPx = 0
+		}
+		a.middleWheelRemPx += float64(pe.Scroll.Y)
+	}
+
+	now := gtx.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
+	dt := 1.0 / 60.0
+	if !a.lastMiddleScrollAt.IsZero() {
+		if d := now.Sub(a.lastMiddleScrollAt).Seconds(); d > 0 {
+			if d > 0.05 {
+				dt = 0.05
+			} else {
+				dt = d
+			}
+		}
+	}
+	a.lastMiddleScrollAt = now
+
+	if math.Abs(a.middleWheelRemPx) >= 0.5 {
+		alpha := 1.0 - math.Exp(-24.0*dt)
+		step := a.middleWheelRemPx * alpha
+		if math.Abs(a.middleWheelRemPx) < 2.0 {
+			step = a.middleWheelRemPx
+		}
+		intStep := int(math.Round(step))
+		if intStep == 0 {
+			if a.middleWheelRemPx > 0 {
+				intStep = 1
+			} else {
+				intStep = -1
+			}
+		}
+		pos := a.middleList.Position
+		if intStep > 0 && pos.Count > 0 && pos.First+pos.Count >= len(blocks) {
+			maxDown := -pos.OffsetLast
+			if maxDown <= 0 {
+				intStep = 0
+				a.middleWheelRemPx = 0
+			} else if intStep > maxDown {
+				intStep = maxDown
+				a.middleWheelRemPx = 0
+			}
+		}
+		a.middleList.Position.Offset += intStep
+		a.middleWheelRemPx -= float64(intStep)
+
+		pos = a.middleList.Position
+		if pos.First == 0 && pos.Offset <= 0 && a.middleWheelRemPx < 0 {
+			a.middleList.Position.Offset = 0
+			a.middleWheelRemPx = 0
+		}
+		if !pos.BeforeEnd && a.middleWheelRemPx > 0 {
+			a.middleWheelRemPx = 0
+		}
+		if math.Abs(a.middleWheelRemPx) >= 0.5 {
+			gtx.Execute(op.InvalidateCmd{})
+		}
+	} else {
+		a.middleWheelRemPx = 0
+		if a.middlePinnedBottom && a.middleList.Position.BeforeEnd && len(blocks) > 0 {
+			pos := a.middleList.Position
+			if keepWindow := pos.Count + 6; pos.Count > 0 && len(blocks) > keepWindow && pos.First < len(blocks)-keepWindow {
+				a.middleList.Position.First = len(blocks) - (pos.Count + 4)
+				a.middleList.Position.Offset = 0
+				pos = a.middleList.Position
+			}
+			remPx := 0
+			if pos.OffsetLast < 0 {
+				remPx += -pos.OffsetLast
+			}
+			if remItems := len(blocks) - (pos.First + pos.Count); remItems > 0 {
+				avgH := 72
+				if pos.Length > 0 {
+					if h := pos.Length / len(blocks); h > 24 {
+						avgH = h
+					}
+				}
+				remPx += remItems * avgH
+			}
+			if remPx > 0 {
+				alpha := 1.0 - math.Exp(-18.0*dt)
+				step := int(math.Ceil(float64(remPx) * alpha))
+				minStep := gtx.Dp(unit.Dp(2))
+				if minStep < 2 {
+					minStep = 2
+				}
+				if step < minStep {
+					step = minStep
+				}
+				if step > remPx {
+					step = remPx
+				}
+				a.middleList.Position.Offset += step
+				gtx.Execute(op.InvalidateCmd{})
+			}
+		}
+	}
+
+	preFirst := a.middleList.Position.First
+	preOffset := a.middleList.Position.Offset
+
+	return layout.Stack{}.Layout(gtx,
+		layout.Stacked(func(gtx layout.Context) layout.Dimensions {
+			dims := material.List(a.th, &a.middleList).Layout(gtx, len(blocks), func(gtx layout.Context, idx int) layout.Dimensions {
+				topPad := unit.Dp(6)
+				if idx == 0 {
+					topPad = unit.Dp(14)
+				}
+				botPad := unit.Dp(6)
+				if idx == len(blocks)-1 {
+					botPad = unit.Dp(18)
+				}
+				m := op.Record(gtx.Ops)
+				itemDims := layout.Inset{
+					Top:    topPad,
+					Bottom: botPad,
+					Left:   unit.Dp(18),
+					Right:  unit.Dp(18),
+				}.Layout(gtx, blocks[idx])
+				itemCall := m.Stop()
+
+				if itemDims.Size.X > 0 && itemDims.Size.Y > 0 {
+					area := clip.Rect{Max: itemDims.Size}.Push(gtx.Ops)
+					pass := pointer.PassOp{}.Push(gtx.Ops)
+					event.Op(gtx.Ops, &a.middleWheelTag)
+					pass.Pop()
+					area.Pop()
+				}
+				itemCall.Add(gtx.Ops)
+				return itemDims
+			})
+
+			after := a.middleList.Position
+			if after.OffsetLast > 0 && (after.First > 0 || after.Offset > 0) {
+				if after.First == 0 && after.Offset < after.OffsetLast {
+					a.middleList.Position.Offset = 0
+				} else {
+					a.middleList.Position.Offset -= after.OffsetLast
+				}
+				gtx.Execute(op.InvalidateCmd{})
+			}
+			movedUp := after.First < preFirst || (after.First == preFirst && after.Offset < preOffset)
+			if movedUp && after.BeforeEnd {
+				a.middlePinnedBottom = false
+				a.middleWheelRemPx = 0
+			} else if !after.BeforeEnd && a.middleWheelRemPx >= 0 && !viewingSnapshot {
+				a.middlePinnedBottom = true
+			}
+			if a.middlePinnedBottom && after.BeforeEnd {
+				gtx.Execute(op.InvalidateCmd{})
+			}
+			return dims
+		}),
+		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
+			if a.middlePinnedBottom || !a.middleList.Position.BeforeEnd {
+				return layout.Dimensions{}
+			}
+			return layout.SE.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				return layout.Inset{Right: unit.Dp(24), Bottom: unit.Dp(18)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					return drawScrollToBottomButton(gtx, &a.scrollBottomBtn)
+				})
+			})
+		}),
+	)
+}
+
+type orderedStepItem struct {
+	hasOrder bool
+	order    int
+	seq      int
+	kind     string // for testing/inspection
+	widget   layout.Widget
+}
+
+// orderedStepBlocks interleaves reasoning traces, narrations, visual panels, tool
+// cards, and submitted decisions in strict chronological order top-to-bottom.
+func (a *App) orderedStepBlocks(step *hitl.StepSnapshot) []layout.Widget {
+	ordered := a.collectOrderedStepItems(step)
+	out := make([]layout.Widget, len(ordered))
+	for i, item := range ordered {
+		out[i] = item.widget
+	}
+	return out
+}
+
+func (a *App) collectOrderedStepItems(step *hitl.StepSnapshot) []orderedStepItem {
+	if step == nil {
+		return nil
+	}
+	total := len(step.Narrations) + len(step.Visuals) + len(step.Tools) + len(step.Decisions)
+	items := make([]orderedStepItem, 0, total)
+	seq := 0
+
+	for i, nar := range step.Narrations {
+		idx, n := i, nar
+		seq++
+		items = append(items, orderedStepItem{
+			hasOrder: n.Order > 0,
+			order:    n.Order,
+			seq:      seq,
+			kind:     fmt.Sprintf("%s#%d", n.Kind, idx),
+			widget: func(gtx layout.Context) layout.Dimensions {
+				return a.layoutNarrationBlock(gtx, fmt.Sprintf("%d:%s:%d", step.TurnID, step.StepID, idx), n)
+			},
+		})
+	}
+	for _, vis := range step.Visuals {
+		v := vis
+		scopeKey := fmt.Sprintf("step:%d:%s:%s", step.TurnID, step.StepID, v.ID)
+		seq++
+		items = append(items, orderedStepItem{
+			hasOrder: v.Order > 0,
+			order:    v.Order,
+			seq:      seq,
+			kind:     "visual:" + v.ID,
+			widget: func(gtx layout.Context) layout.Dimensions {
+				return a.layoutVisualPanel(gtx, scopeKey, v, false)
+			},
+		})
+	}
+	for _, tc := range step.Tools {
+		c := tc
+		seq++
+		items = append(items, orderedStepItem{
+			hasOrder: c.Order > 0,
+			order:    c.Order,
+			seq:      seq,
+			kind:     "tool:" + c.CallID,
+			widget: func(gtx layout.Context) layout.Dimensions {
+				return a.layoutToolCard(gtx, c)
+			},
+		})
+	}
+	for _, dc := range step.Decisions {
+		if !dc.Submitted {
+			continue
+		}
+		d := dc
+		seq++
+		items = append(items, orderedStepItem{
+			hasOrder: d.Order > 0,
+			order:    d.Order,
+			seq:      seq,
+			kind:     "decision:" + d.CallID,
+			widget: func(gtx layout.Context) layout.Dimensions {
+				return a.layoutSubmittedDecisionSummary(gtx, d)
+			},
+		})
+	}
+
+	sort.SliceStable(items, func(i, j int) bool {
+		x, y := items[i], items[j]
+		if x.hasOrder && y.hasOrder {
+			if x.order != y.order {
+				return x.order < y.order
+			}
+			return x.seq < y.seq
+		}
+		if x.hasOrder != y.hasOrder {
+			return !x.hasOrder
+		}
+		return x.seq < y.seq
+	})
+	return items
+}
+
 func (a *App) layoutNarrationBlock(gtx layout.Context, key string, n hitl.NarrationEntry) layout.Dimensions {
 	if n.Kind == "reasoning" {
 		clk := a.reasonToggleClick(key)
@@ -759,28 +1121,37 @@ func (a *App) layoutNarrationBlock(gtx layout.Context, key string, n hitl.Narrat
 			a.reasonExpanded[key] = !a.reasonExpanded[key]
 		}
 		expanded := a.reasonExpanded[key]
-		label := "▸ Reasoning trace (click to expand)"
+		label := "Reasoning trace (click to expand)"
 		if expanded {
-			label = "▾ Reasoning trace"
+			label = "Reasoning trace"
 		}
-		return fillRoundedCard(gtx, darkPalette.VioletBg, darkPalette.Violet, unit.Dp(6), unit.Dp(8), func(gtx layout.Context) layout.Dimensions {
+		return fillRoundedCard(gtx, uiPalette.VioletBg, uiPalette.Violet, unit.Dp(6), unit.Dp(8), func(gtx layout.Context) layout.Dimensions {
 			var parts []layout.FlexChild
 			parts = append(parts, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				return clk.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-					lbl := material.Caption(a.th, label)
-					lbl.Color = darkPalette.Violet
-					lbl.Font.Weight = font.SemiBold
-					return lbl.Layout(gtx)
+					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return drawChevron(gtx, expanded, uiPalette.Violet)
+						}),
+						layout.Rigid(layout.Spacer{Width: unit.Dp(5)}.Layout),
+						layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+							lbl := material.Caption(a.th, label)
+							lbl.Color = uiPalette.Violet
+							lbl.Font.Weight = font.SemiBold
+							return lbl.Layout(gtx)
+						}),
+					)
 				})
 			}))
 			if expanded {
 				parts = append(parts, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 					return layout.Inset{Top: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-						lbl := material.Body2(a.th, n.Text)
-						lbl.State = a.selectable(key)
-						lbl.Color = darkPalette.TextMuted
-						lbl.TextSize = unit.Sp(12)
-						return lbl.Layout(gtx)
+						return a.layoutMarkdown(gtx, "reason:"+key, n.Text, mdThemeOpts{
+							BaseSize:  unit.Sp(14.5),
+							TextColor: uiPalette.TextMuted,
+							MutedCol:  uiPalette.TextMuted,
+							CodeBg:    uiPalette.Card,
+						})
 					})
 				}))
 			}
@@ -789,9 +1160,9 @@ func (a *App) layoutNarrationBlock(gtx layout.Context, key string, n hitl.Narrat
 	}
 
 	if n.Kind == "notice" || n.Kind == "compaction" {
-		fg, bg := darkPalette.Accent, darkPalette.AccentSoft
+		fg, bg := uiPalette.Accent, uiPalette.AccentSoft
 		if strings.HasPrefix(n.Text, "Error:") {
-			fg, bg = darkPalette.Danger, darkPalette.DangerBg
+			fg, bg = uiPalette.Danger, uiPalette.DangerBg
 		}
 		return fillRoundedCard(gtx, bg, fg, unit.Dp(6), unit.Dp(8), func(gtx layout.Context) layout.Dimensions {
 			lbl := material.Caption(a.th, n.Text)
@@ -800,23 +1171,20 @@ func (a *App) layoutNarrationBlock(gtx layout.Context, key string, n hitl.Narrat
 		})
 	}
 
-	// Standard transparent narration block (selectable text + Copy button).
+	// Standard transparent narration block (rendered Markdown + Copy button).
 	cpClk := a.copyClick(key)
 	if cpClk.Clicked(gtx) {
 		copyToClipboard(gtx, n.Text)
 	}
-	return fillRoundedCard(gtx, darkPalette.Surface, darkPalette.Border, unit.Dp(8), unit.Dp(10), func(gtx layout.Context) layout.Dimensions {
+	return fillRoundedCard(gtx, uiPalette.Card, uiPalette.Border, unit.Dp(8), unit.Dp(12), func(gtx layout.Context) layout.Dimensions {
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				lbl := material.Body2(a.th, n.Text)
-				lbl.State = a.selectable(key)
-				lbl.Color = darkPalette.Text
-				return lbl.Layout(gtx)
+				return a.layoutMarkdown(gtx, "nar:"+key, n.Text, defaultMDTheme())
 			}),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				return layout.Inset{Top: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 					return layout.E.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-						return drawActionButton(gtx, a.th, cpClk, "Copy", darkPalette.TextMuted, darkPalette.Card)
+						return drawActionButton(gtx, a.th, cpClk, "Copy", uiPalette.TextMuted, uiPalette.CardAlt)
 					})
 				})
 			}),
@@ -824,34 +1192,95 @@ func (a *App) layoutNarrationBlock(gtx layout.Context, key string, n hitl.Narrat
 	})
 }
 
+func (a *App) isToolExpanded(tc hitl.ToolCard) bool {
+	if exp, exists := a.toolExpanded[tc.CallID]; exists {
+		return exp
+	}
+	return tc.ToolName == "view_attachment" && len(tc.ImageBytes) > 0
+}
+
+func (a *App) resolveToolImage(callID string, raw []byte) *cachedToolImage {
+	if len(raw) == 0 {
+		return nil
+	}
+	if cached, ok := a.toolImages[callID]; ok && cached.byteLen == len(raw) {
+		return cached
+	}
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(raw))
+	if err != nil {
+		entry := &cachedToolImage{
+			byteLen: len(raw),
+			errMsg:  "Inline preview unavailable: " + err.Error(),
+		}
+		a.toolImages[callID] = entry
+		return entry
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 ||
+		cfg.Width > maxInlineImageDim || cfg.Height > maxInlineImageDim ||
+		int64(cfg.Width)*int64(cfg.Height) > maxInlineImagePixels {
+		entry := &cachedToolImage{
+			byteLen: len(raw),
+			width:   cfg.Width,
+			height:  cfg.Height,
+			errMsg:  fmt.Sprintf("Inline preview skipped (%d×%d exceeds %d MP inline preview cap).", cfg.Width, cfg.Height, maxInlineImagePixels/1_000_000),
+		}
+		a.toolImages[callID] = entry
+		return entry
+	}
+	decoded, _, err := image.Decode(bytes.NewReader(raw))
+	if err != nil {
+		entry := &cachedToolImage{
+			byteLen: len(raw),
+			width:   cfg.Width,
+			height:  cfg.Height,
+			errMsg:  "Inline preview decode failed: " + err.Error(),
+		}
+		a.toolImages[callID] = entry
+		return entry
+	}
+	imgOp := paint.NewImageOp(decoded)
+	imgOp.Filter = paint.FilterLinear
+	b := decoded.Bounds()
+	entry := &cachedToolImage{
+		byteLen: len(raw),
+		ready:   true,
+		op:      imgOp,
+		width:   b.Dx(),
+		height:  b.Dy(),
+	}
+	a.toolImages[callID] = entry
+	return entry
+}
+
 func (a *App) layoutToolCard(gtx layout.Context, tc hitl.ToolCard) layout.Dimensions {
 	clk := a.toolClick(tc.CallID)
+	expanded := a.isToolExpanded(tc)
 	if clk.Clicked(gtx) {
-		a.toolExpanded[tc.CallID] = !a.toolExpanded[tc.CallID]
-	}
-	expanded := a.toolExpanded[tc.CallID]
-	caret := "▸"
-	if expanded {
-		caret = "▾"
+		expanded = !expanded
+		a.toolExpanded[tc.CallID] = expanded
 	}
 	stFg, stBg := toneColors(tc.Status)
 
-	return fillRoundedCard(gtx, darkPalette.Card, darkPalette.Border, unit.Dp(6), unit.Dp(8), func(gtx layout.Context) layout.Dimensions {
+	return fillRoundedCard(gtx, uiPalette.Card, uiPalette.Border, unit.Dp(6), unit.Dp(8), func(gtx layout.Context) layout.Dimensions {
 		var rows []layout.FlexChild
 		rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 			return clk.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						lbl := material.Caption(a.th, fmt.Sprintf("%s %s", caret, tc.ToolName))
-						lbl.Font.Typeface = "Go Mono"
+						return drawChevron(gtx, expanded, uiPalette.Accent)
+					}),
+					layout.Rigid(layout.Spacer{Width: unit.Dp(5)}.Layout),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						lbl := material.Caption(a.th, tc.ToolName)
+						lbl.Font.Typeface = fonts.MonoTypeface
 						lbl.Font.Weight = font.Bold
-						lbl.Color = darkPalette.Accent
+						lbl.Color = uiPalette.Accent
 						return layout.Inset{Right: unit.Dp(8)}.Layout(gtx, lbl.Layout)
 					}),
 					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 						lbl := material.Caption(a.th, tc.Summary)
-						lbl.Font.Typeface = "Go Mono"
-						lbl.Color = darkPalette.Text
+						lbl.Font.Typeface = fonts.MonoTypeface
+						lbl.Color = uiPalette.Text
 						lbl.MaxLines = 1
 						return lbl.Layout(gtx)
 					}),
@@ -874,16 +1303,82 @@ func (a *App) layoutToolCard(gtx layout.Context, tc hitl.ToolCard) layout.Dimens
 		}))
 
 		if expanded {
+			var imgEntry *cachedToolImage
+			if tc.ToolName == "view_attachment" && len(tc.ImageBytes) > 0 {
+				imgEntry = a.resolveToolImage(tc.CallID, tc.ImageBytes)
+			}
+			if imgEntry != nil {
+				rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return layout.Inset{Top: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+						return fillRoundedCard(gtx, uiPalette.Bg, uiPalette.Border, unit.Dp(6), unit.Dp(8), func(gtx layout.Context) layout.Dimensions {
+							if !imgEntry.ready {
+								lbl := material.Caption(a.th, imgEntry.errMsg)
+								lbl.Color = uiPalette.Warn
+								return lbl.Layout(gtx)
+							}
+							maxH := gtx.Dp(unit.Dp(maxInlinePreviewDp))
+							if maxH < 64 {
+								maxH = 64
+							}
+							scale := float32(1.0)
+							if gtx.Metric.PxPerDp > 0 {
+								scale = 1.0 / gtx.Metric.PxPerDp
+							}
+							return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									c := gtx
+									c.Constraints.Min = image.Point{}
+									if c.Constraints.Max.Y > maxH || c.Constraints.Max.Y <= 0 {
+										c.Constraints.Max.Y = maxH
+									}
+									imWidget := widget.Image{
+										Src:      imgEntry.op,
+										Fit:      widget.ScaleDown,
+										Position: layout.W,
+										Scale:    scale,
+									}
+									m := op.Record(c.Ops)
+									dims := imWidget.Layout(c)
+									call := m.Stop()
+									if dims.Size.X > 0 && dims.Size.Y > 0 {
+										cl := clip.UniformRRect(image.Rect(0, 0, dims.Size.X, dims.Size.Y), c.Dp(unit.Dp(4))).Push(c.Ops)
+										call.Add(c.Ops)
+										cl.Pop()
+									}
+									return dims
+								}),
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									var meta []string
+									if tc.ImageFilename != "" {
+										meta = append(meta, tc.ImageFilename)
+									}
+									meta = append(meta, fmt.Sprintf("%d×%d", imgEntry.width, imgEntry.height))
+									if tc.ImageMIME != "" {
+										meta = append(meta, tc.ImageMIME)
+									}
+									meta = append(meta, formatDecimalK(len(tc.ImageBytes))+" B")
+									lbl := material.Caption(a.th, strings.Join(meta, " • "))
+									lbl.Font.Typeface = fonts.MonoTypeface
+									lbl.TextSize = unit.Sp(12.5)
+									lbl.Color = uiPalette.TextMuted
+									return layout.Inset{Top: unit.Dp(6)}.Layout(gtx, lbl.Layout)
+								}),
+							)
+						})
+					})
+				}))
+			}
 			if tc.ReviewerReason != "" {
 				rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 					return layout.Inset{Top: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 						lbl := material.Caption(a.th, "Reviewer: "+tc.ReviewerReason)
-						lbl.Color = darkPalette.TextMuted
+						lbl.Color = uiPalette.TextMuted
 						return lbl.Layout(gtx)
 					})
 				}))
 			}
-			if tc.Output != "" || tc.HasSpill {
+			showTextOutput := (tc.Output != "" || tc.HasSpill) && (imgEntry == nil || !imgEntry.ready)
+			if showTextOutput {
 				sv := a.spillView(tc.CallID)
 				if tc.HasSpill {
 					if sv.loadBtn.Clicked(gtx) {
@@ -919,14 +1414,14 @@ func (a *App) layoutToolCard(gtx layout.Context, tc hitl.ToolCard) layout.Dimens
 				}
 				rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 					return layout.Inset{Top: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-						return fillRoundedCard(gtx, darkPalette.Bg, darkPalette.Border, unit.Dp(4), unit.Dp(6), func(gtx layout.Context) layout.Dimensions {
+						return fillRoundedCard(gtx, uiPalette.Bg, uiPalette.Border, unit.Dp(4), unit.Dp(6), func(gtx layout.Context) layout.Dimensions {
 							return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 									lbl := material.Caption(a.th, displayText)
 									lbl.State = a.selectable("tool:" + tc.CallID)
-									lbl.Font.Typeface = "Go Mono"
-									lbl.TextSize = unit.Sp(11)
-									lbl.Color = darkPalette.Text
+									lbl.Font.Typeface = fonts.MonoTypeface
+									lbl.TextSize = unit.Sp(13)
+									lbl.Color = uiPalette.Text
 									return lbl.Layout(gtx)
 								}),
 								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
@@ -935,21 +1430,21 @@ func (a *App) layoutToolCard(gtx layout.Context, tc hitl.ToolCard) layout.Dimens
 										if tc.HasSpill {
 											if !sv.active {
 												footer = append(footer, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-													return drawActionButton(gtx, a.th, &sv.loadBtn, fmt.Sprintf("Page full log (%d lines/page)", spillPageLines), darkPalette.Accent, darkPalette.AccentSoft)
+													return drawActionButton(gtx, a.th, &sv.loadBtn, fmt.Sprintf("Page full log (%d lines/page)", spillPageLines), uiPalette.Accent, uiPalette.AccentSoft)
 												}))
 											} else {
 												footer = append(footer,
 													layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 														info := fmt.Sprintf("Spill lines %d–%d of %d (%s B)", sv.startLine, sv.endLine, sv.totalLines, formatDecimalK(sv.totalBytes))
 														lbl := material.Caption(a.th, info)
-														lbl.Color = darkPalette.TextMuted
+														lbl.Color = uiPalette.TextMuted
 														return layout.Inset{Right: unit.Dp(8)}.Layout(gtx, lbl.Layout)
 													}),
 												)
 												if sv.startLine > 1 {
 													footer = append(footer,
 														layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-															return drawActionButton(gtx, a.th, &sv.prevBtn, "Prev", darkPalette.Text, darkPalette.Card)
+															return drawActionButton(gtx, a.th, &sv.prevBtn, "Prev", uiPalette.Text, uiPalette.Card)
 														}),
 														layout.Rigid(layout.Spacer{Width: unit.Dp(4)}.Layout),
 													)
@@ -957,20 +1452,20 @@ func (a *App) layoutToolCard(gtx layout.Context, tc hitl.ToolCard) layout.Dimens
 												if sv.hasMore {
 													footer = append(footer,
 														layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-															return drawActionButton(gtx, a.th, &sv.nextBtn, "Next", darkPalette.Text, darkPalette.Card)
+															return drawActionButton(gtx, a.th, &sv.nextBtn, "Next", uiPalette.Text, uiPalette.Card)
 														}),
 														layout.Rigid(layout.Spacer{Width: unit.Dp(4)}.Layout),
 													)
 												}
 												footer = append(footer, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-													return drawActionButton(gtx, a.th, &sv.previewBtn, "Preview", darkPalette.TextMuted, darkPalette.Card)
+													return drawActionButton(gtx, a.th, &sv.previewBtn, "Preview", uiPalette.TextMuted, uiPalette.Card)
 												}))
 											}
 										}
 										footer = append(footer,
 											layout.Flexed(1, func(gtx layout.Context) layout.Dimensions { return layout.Dimensions{} }),
 											layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-												return drawActionButton(gtx, a.th, cpClk, "Copy", darkPalette.TextMuted, darkPalette.Card)
+												return drawActionButton(gtx, a.th, cpClk, "Copy", uiPalette.TextMuted, uiPalette.Card)
 											}),
 										)
 										return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, footer...)
@@ -993,29 +1488,29 @@ func (a *App) layoutTLSDowngradeCard(gtx layout.Context, p engine.TLSDowngradePr
 	if a.tlsAbortBtn.Clicked(gtx) {
 		a.eng.ResolveTLSDowngrade(false, false)
 	}
-	return fillRoundedCard(gtx, darkPalette.DangerBg, darkPalette.Danger, unit.Dp(8), unit.Dp(12), func(gtx layout.Context) layout.Dimensions {
+	return fillRoundedCard(gtx, uiPalette.DangerBg, uiPalette.Danger, unit.Dp(8), unit.Dp(12), func(gtx layout.Context) layout.Dimensions {
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				lbl := material.Body1(a.th, "TLS 1.3 + PQC Verification Blocked Connection")
 				lbl.Font.Weight = font.Bold
-				lbl.Color = darkPalette.Danger
+				lbl.Color = uiPalette.Danger
 				return lbl.Layout(gtx)
 			}),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				msg := fmt.Sprintf("%s\nObserved: %s • Key exchange: %s\nNo HTTP headers or API key bytes were sent.",
 					p.Reason, p.Observed.VersionName, p.Observed.CurveName)
 				lbl := material.Body2(a.th, msg)
-				lbl.Color = darkPalette.Text
+				lbl.Color = uiPalette.Text
 				return layout.Inset{Top: unit.Dp(6), Bottom: unit.Dp(10)}.Layout(gtx, lbl.Layout)
 			}),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				return layout.Flex{Axis: layout.Horizontal}.Layout(gtx,
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return drawActionButton(gtx, a.th, &a.tlsAbortBtn, "Abort (Keep Strict)", darkPalette.Bg, darkPalette.Danger)
+						return drawActionButton(gtx, a.th, &a.tlsAbortBtn, "Abort (Keep Strict)", uiPalette.OnSolid, uiPalette.Danger)
 					}),
 					layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return drawActionButton(gtx, a.th, &a.tlsApproveBtn, "Acknowledge & Proceed", darkPalette.Bg, darkPalette.Warn)
+						return drawActionButton(gtx, a.th, &a.tlsApproveBtn, "Acknowledge & Proceed", uiPalette.OnSolid, uiPalette.Warn)
 					}),
 				)
 			}),
@@ -1040,7 +1535,7 @@ func (a *App) layoutApprovalCard(gtx layout.Context, p engine.ApprovalPrompt) la
 		target = p.FilePath
 	}
 
-	return fillRoundedCard(gtx, darkPalette.WarnBg, darkPalette.Warn, unit.Dp(8), unit.Dp(12), func(gtx layout.Context) layout.Dimensions {
+	return fillRoundedCard(gtx, uiPalette.WarnBg, uiPalette.Warn, unit.Dp(8), unit.Dp(12), func(gtx layout.Context) layout.Dimensions {
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				title := fmt.Sprintf("Human Approval Required — %s", p.ToolName)
@@ -1049,7 +1544,7 @@ func (a *App) layoutApprovalCard(gtx layout.Context, p engine.ApprovalPrompt) la
 				}
 				lbl := material.Body1(a.th, title)
 				lbl.Font.Weight = font.Bold
-				lbl.Color = darkPalette.Warn
+				lbl.Color = uiPalette.Warn
 				return lbl.Layout(gtx)
 			}),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
@@ -1058,27 +1553,27 @@ func (a *App) layoutApprovalCard(gtx layout.Context, p engine.ApprovalPrompt) la
 					txt += "\nSuggested fix: " + p.SuggestedFix
 				}
 				lbl := material.Body2(a.th, txt)
-				lbl.Color = darkPalette.Text
+				lbl.Color = uiPalette.Text
 				return layout.Inset{Top: unit.Dp(4), Bottom: unit.Dp(6)}.Layout(gtx, lbl.Layout)
 			}),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				return fillRoundedCard(gtx, darkPalette.Bg, darkPalette.Border, unit.Dp(6), unit.Dp(8), func(gtx layout.Context) layout.Dimensions {
+				return fillRoundedCard(gtx, uiPalette.Card, uiPalette.Border, unit.Dp(6), unit.Dp(8), func(gtx layout.Context) layout.Dimensions {
 					body := target
 					if p.CWD != "" {
 						body = fmt.Sprintf("cwd: %s\n%s", p.CWD, target)
 					}
 					lbl := material.Caption(a.th, body)
-					lbl.Font.Typeface = "Go Mono"
-					lbl.Color = darkPalette.Text
+					lbl.Font.Typeface = fonts.MonoTypeface
+					lbl.Color = uiPalette.Text
 					return lbl.Layout(gtx)
 				})
 			}),
 			layout.Rigid(layout.Spacer{Height: unit.Dp(8)}.Layout),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				return fillRoundedCard(gtx, darkPalette.Bg, darkPalette.Border, unit.Dp(6), unit.Dp(6), func(gtx layout.Context) layout.Dimensions {
+				return fillRoundedCard(gtx, uiPalette.Card, uiPalette.Border, unit.Dp(6), unit.Dp(6), func(gtx layout.Context) layout.Dimensions {
 					ed := material.Editor(a.th, &a.approvalNoteEd, "Optional feedback for the agent if denying...")
-					ed.Color = darkPalette.Text
-					ed.HintColor = darkPalette.TextMuted
+					ed.Color = uiPalette.Text
+					ed.HintColor = uiPalette.TextMuted
 					return ed.Layout(gtx)
 				})
 			}),
@@ -1086,11 +1581,11 @@ func (a *App) layoutApprovalCard(gtx layout.Context, p engine.ApprovalPrompt) la
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				return layout.Flex{Axis: layout.Horizontal}.Layout(gtx,
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return drawActionButton(gtx, a.th, &a.approveBtn, "Approve & Run", darkPalette.Bg, darkPalette.Good)
+						return drawActionButton(gtx, a.th, &a.approveBtn, "Approve & Run", uiPalette.OnSolid, uiPalette.Good)
 					}),
 					layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return drawActionButton(gtx, a.th, &a.denyBtn, "Deny", darkPalette.Bg, darkPalette.Danger)
+						return drawActionButton(gtx, a.th, &a.denyBtn, "Deny", uiPalette.OnSolid, uiPalette.Danger)
 					}),
 				)
 			}),
@@ -1113,27 +1608,32 @@ func (a *App) layoutDecisionCard(gtx layout.Context, d hitl.DecisionCard) layout
 		a.eng.SubmitDecision(d.CallID, answers, note)
 	}
 
-	return fillRoundedCard(gtx, darkPalette.CardAlt, darkPalette.Accent, unit.Dp(8), unit.Dp(14), func(gtx layout.Context) layout.Dimensions {
+	return fillRoundedCard(gtx, uiPalette.CardAlt, uiPalette.Accent, unit.Dp(8), unit.Dp(14), func(gtx layout.Context) layout.Dimensions {
 		var rows []layout.FlexChild
 		rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 			return layout.Flex{Axis: layout.Horizontal, Spacing: layout.SpaceBetween, Alignment: layout.Middle}.Layout(gtx,
 				layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 					lbl := material.Body1(a.th, d.Spec.Title)
 					lbl.Font.Weight = font.Bold
-					lbl.Color = darkPalette.Accent
+					lbl.Color = uiPalette.Accent
 					return lbl.Layout(gtx)
 				}),
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					return drawPill(gtx, a.th, "DECISION REQUIRED", darkPalette.Warn, darkPalette.WarnBg)
+					return drawPill(gtx, a.th, "DECISION REQUIRED", uiPalette.Warn, uiPalette.WarnBg)
 				}),
 			)
 		}))
 
 		if d.Spec.Context != "" {
 			rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				lbl := material.Body2(a.th, d.Spec.Context)
-				lbl.Color = darkPalette.Text
-				return layout.Inset{Top: unit.Dp(6), Bottom: unit.Dp(8)}.Layout(gtx, lbl.Layout)
+				return layout.Inset{Top: unit.Dp(6), Bottom: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					return a.layoutMarkdown(gtx, "decctx:"+d.CallID, d.Spec.Context, mdThemeOpts{
+						BaseSize:  unit.Sp(15.25),
+						TextColor: uiPalette.Text,
+						MutedCol:  uiPalette.TextMuted,
+						CodeBg:    uiPalette.Card,
+					})
+				})
 			}))
 		}
 
@@ -1150,18 +1650,31 @@ func (a *App) layoutDecisionCard(gtx layout.Context, d hitl.DecisionCard) layout
 
 		// Prior pre-decision clarifying questions.
 		if len(d.QA) > 0 {
-			for _, qa := range d.QA {
-				pair := qa
+			for qi, qa := range d.QA {
+				qIdx, pair := qi, qa
 				rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 					return layout.Inset{Bottom: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-						return fillRoundedCard(gtx, darkPalette.Surface, darkPalette.Border, unit.Dp(6), unit.Dp(8), func(gtx layout.Context) layout.Dimensions {
-							txt := "You asked: " + pair.Question
+						return fillRoundedCard(gtx, uiPalette.Card, uiPalette.Border, unit.Dp(6), unit.Dp(8), func(gtx layout.Context) layout.Dimensions {
+							var qaParts []layout.FlexChild
+							qaParts = append(qaParts, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								lbl := material.Caption(a.th, "You asked: "+pair.Question)
+								lbl.Font.Weight = font.SemiBold
+								lbl.Color = uiPalette.Text
+								return lbl.Layout(gtx)
+							}))
 							if pair.Answer != "" {
-								txt += "\nAnswer: " + pair.Answer
+								qaParts = append(qaParts, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									return layout.Inset{Top: unit.Dp(4)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+										return a.layoutMarkdown(gtx, fmt.Sprintf("decqa:%s:%d", d.CallID, qIdx), pair.Answer, mdThemeOpts{
+											BaseSize:  unit.Sp(14),
+											TextColor: uiPalette.TextMuted,
+											MutedCol:  uiPalette.TextMuted,
+											CodeBg:    uiPalette.CardAlt,
+										})
+									})
+								}))
 							}
-							lbl := material.Caption(a.th, txt)
-							lbl.Color = darkPalette.TextMuted
-							return lbl.Layout(gtx)
+							return layout.Flex{Axis: layout.Vertical}.Layout(gtx, qaParts...)
 						})
 					})
 				}))
@@ -1185,10 +1698,10 @@ func (a *App) layoutDecisionCard(gtx layout.Context, d hitl.DecisionCard) layout
 		}
 		rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 			return layout.Inset{Bottom: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-				return fillRoundedCard(gtx, darkPalette.Bg, darkPalette.Border, unit.Dp(6), unit.Dp(6), func(gtx layout.Context) layout.Dimensions {
+				return fillRoundedCard(gtx, uiPalette.Card, uiPalette.Border, unit.Dp(6), unit.Dp(6), func(gtx layout.Context) layout.Dimensions {
 					ed := material.Editor(a.th, &a.decisionNoteEd, noteHint)
-					ed.Color = darkPalette.Text
-					ed.HintColor = darkPalette.TextMuted
+					ed.Color = uiPalette.Text
+					ed.HintColor = uiPalette.TextMuted
 					return ed.Layout(gtx)
 				})
 			})
@@ -1199,16 +1712,16 @@ func (a *App) layoutDecisionCard(gtx layout.Context, d hitl.DecisionCard) layout
 			return layout.Inset{Bottom: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-						return fillRoundedCard(gtx, darkPalette.Bg, darkPalette.Border, unit.Dp(6), unit.Dp(6), func(gtx layout.Context) layout.Dimensions {
+						return fillRoundedCard(gtx, uiPalette.Card, uiPalette.Border, unit.Dp(6), unit.Dp(6), func(gtx layout.Context) layout.Dimensions {
 							ed := material.Editor(a.th, &a.decisionAskEd, "Ask a clarifying question before deciding...")
-							ed.Color = darkPalette.Text
-							ed.HintColor = darkPalette.TextMuted
+							ed.Color = uiPalette.Text
+							ed.HintColor = uiPalette.TextMuted
 							return ed.Layout(gtx)
 						})
 					}),
 					layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return drawActionButton(gtx, a.th, &a.decisionAskBtn, "Ask First", darkPalette.Text, darkPalette.Surface)
+						return drawActionButton(gtx, a.th, &a.decisionAskBtn, "Ask First", uiPalette.Text, uiPalette.Card)
 					}),
 				)
 			})
@@ -1216,7 +1729,7 @@ func (a *App) layoutDecisionCard(gtx layout.Context, d hitl.DecisionCard) layout
 
 		// Final commit button (blocking; never auto-decides).
 		rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			return drawActionButton(gtx, a.th, &a.decisionSubBtn, "Submit Decision", darkPalette.Bg, darkPalette.Good)
+			return drawActionButton(gtx, a.th, &a.decisionSubBtn, "Submit Decision", uiPalette.OnSolid, uiPalette.Good)
 		}))
 
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx, rows...)
@@ -1228,7 +1741,7 @@ func (a *App) layoutDecisionQuestion(gtx layout.Context, q hitl.DecisionQuestion
 	rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 		lbl := material.Body2(a.th, q.Prompt)
 		lbl.Font.Weight = font.SemiBold
-		lbl.Color = darkPalette.Text
+		lbl.Color = uiPalette.Text
 		return layout.Inset{Bottom: unit.Dp(6)}.Layout(gtx, lbl.Layout)
 	}))
 
@@ -1243,34 +1756,41 @@ func (a *App) layoutDecisionQuestion(gtx layout.Context, q hitl.DecisionQuestion
 				cur = o.ID
 				gtx.Execute(op.InvalidateCmd{})
 			}
-			bg, border := darkPalette.Surface, darkPalette.Border
-			titleCol := darkPalette.Text
-			if cur == o.ID {
-				bg, border = darkPalette.AccentSoft, darkPalette.Accent
-				titleCol = darkPalette.Accent
+			selected := cur == o.ID
+			bg, border := uiPalette.Card, uiPalette.Border
+			titleCol := uiPalette.Text
+			iconCol := uiPalette.TextMuted
+			if selected {
+				bg, border = uiPalette.AccentSoft, uiPalette.Accent
+				titleCol = uiPalette.Accent
+				iconCol = uiPalette.Accent
 			}
 			rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				return layout.Inset{Bottom: unit.Dp(4)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 					return clk.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 						return fillRoundedCard(gtx, bg, border, unit.Dp(6), unit.Dp(8), func(gtx layout.Context) layout.Dimensions {
-							mark := "○"
-							if cur == o.ID {
-								mark = "●"
-							}
 							return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									lbl := material.Body2(a.th, mark+"  "+o.Label)
-									lbl.Font.Weight = font.SemiBold
-									lbl.Color = titleCol
-									return lbl.Layout(gtx)
+									return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+											return drawRadioIcon(gtx, selected, iconCol)
+										}),
+										layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
+										layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+											lbl := material.Body2(a.th, o.Label)
+											lbl.Font.Weight = font.SemiBold
+											lbl.Color = titleCol
+											return lbl.Layout(gtx)
+										}),
+									)
 								}),
 								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 									if o.Description == "" {
 										return layout.Dimensions{}
 									}
 									lbl := material.Caption(a.th, o.Description)
-									lbl.Color = darkPalette.TextMuted
-									return layout.Inset{Left: unit.Dp(16), Top: unit.Dp(2)}.Layout(gtx, lbl.Layout)
+									lbl.Color = uiPalette.TextMuted
+									return layout.Inset{Left: unit.Dp(22), Top: unit.Dp(2)}.Layout(gtx, lbl.Layout)
 								}),
 							)
 						})
@@ -1289,13 +1809,14 @@ func (a *App) layoutDecisionQuestion(gtx layout.Context, q hitl.DecisionQuestion
 				sel[o.ID] = !sel[o.ID]
 				gtx.Execute(op.InvalidateCmd{})
 			}
-			bg, border := darkPalette.Surface, darkPalette.Border
-			titleCol := darkPalette.Text
-			mark := "☐"
-			if sel[o.ID] {
-				bg, border = darkPalette.AccentSoft, darkPalette.Accent
-				titleCol = darkPalette.Accent
-				mark = "☑"
+			checked := sel[o.ID]
+			bg, border := uiPalette.Card, uiPalette.Border
+			titleCol := uiPalette.Text
+			iconCol := uiPalette.TextMuted
+			if checked {
+				bg, border = uiPalette.AccentSoft, uiPalette.Accent
+				titleCol = uiPalette.Accent
+				iconCol = uiPalette.Accent
 			}
 			rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				return layout.Inset{Bottom: unit.Dp(4)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
@@ -1303,18 +1824,26 @@ func (a *App) layoutDecisionQuestion(gtx layout.Context, q hitl.DecisionQuestion
 						return fillRoundedCard(gtx, bg, border, unit.Dp(6), unit.Dp(8), func(gtx layout.Context) layout.Dimensions {
 							return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									lbl := material.Body2(a.th, mark+"  "+o.Label)
-									lbl.Font.Weight = font.SemiBold
-									lbl.Color = titleCol
-									return lbl.Layout(gtx)
+									return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+											return drawCheckboxIcon(gtx, checked, iconCol)
+										}),
+										layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
+										layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+											lbl := material.Body2(a.th, o.Label)
+											lbl.Font.Weight = font.SemiBold
+											lbl.Color = titleCol
+											return lbl.Layout(gtx)
+										}),
+									)
 								}),
 								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 									if o.Description == "" {
 										return layout.Dimensions{}
 									}
 									lbl := material.Caption(a.th, o.Description)
-									lbl.Color = darkPalette.TextMuted
-									return layout.Inset{Left: unit.Dp(16), Top: unit.Dp(2)}.Layout(gtx, lbl.Layout)
+									lbl.Color = uiPalette.TextMuted
+									return layout.Inset{Left: unit.Dp(22), Top: unit.Dp(2)}.Layout(gtx, lbl.Layout)
 								}),
 							)
 						})
@@ -1371,14 +1900,14 @@ func (a *App) layoutDecisionQuestion(gtx layout.Context, q hitl.DecisionQuestion
 		}
 		rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 			lbl := material.Caption(a.th, valText)
-			lbl.Color = darkPalette.Accent
-			lbl.Font.Typeface = "Go Mono"
+			lbl.Color = uiPalette.Accent
+			lbl.Font.Typeface = fonts.MonoTypeface
 			return lbl.Layout(gtx)
 		}))
 		rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 			gtx.Constraints.Min.X = gtx.Constraints.Max.X
 			s := material.Slider(a.th, sl)
-			s.Color = darkPalette.Accent
+			s.Color = uiPalette.Accent
 			return s.Layout(gtx)
 		}))
 
@@ -1386,10 +1915,10 @@ func (a *App) layoutDecisionQuestion(gtx layout.Context, q hitl.DecisionQuestion
 		initTxt, _ := a.decisionAnswers[q.ID].(string)
 		ed := a.decisionEditor(q.ID, initTxt)
 		rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			dims := fillRoundedCard(gtx, darkPalette.Bg, darkPalette.Border, unit.Dp(6), unit.Dp(6), func(gtx layout.Context) layout.Dimensions {
+			dims := fillRoundedCard(gtx, uiPalette.Card, uiPalette.Border, unit.Dp(6), unit.Dp(6), func(gtx layout.Context) layout.Dimensions {
 				e := material.Editor(a.th, ed, q.Placeholder)
-				e.Color = darkPalette.Text
-				e.HintColor = darkPalette.TextMuted
+				e.Color = uiPalette.Text
+				e.HintColor = uiPalette.TextMuted
 				return e.Layout(gtx)
 			})
 			newTxt := ed.Text()
@@ -1592,13 +2121,13 @@ func (a *App) isBlockingEditorFocused(gtx layout.Context) bool {
 }
 
 func (a *App) layoutSubmittedDecisionSummary(gtx layout.Context, d hitl.DecisionCard) layout.Dimensions {
-	return fillRoundedCard(gtx, darkPalette.GoodBg, darkPalette.Good, unit.Dp(6), unit.Dp(8), func(gtx layout.Context) layout.Dimensions {
+	return fillRoundedCard(gtx, uiPalette.GoodBg, uiPalette.Good, unit.Dp(6), unit.Dp(8), func(gtx layout.Context) layout.Dimensions {
 		msg := fmt.Sprintf("Decision committed: %s — %v", d.Spec.Title, d.Answers)
 		if d.Note != "" {
 			msg += " (Note: " + d.Note + ")"
 		}
 		lbl := material.Caption(a.th, msg)
-		lbl.Color = darkPalette.Good
+		lbl.Color = uiPalette.Good
 		return lbl.Layout(gtx)
 	})
 }
@@ -1608,24 +2137,26 @@ func (a *App) layoutFinishedSummary(gtx layout.Context, turnID int, summary stri
 	if cpClk.Clicked(gtx) {
 		copyToClipboard(gtx, summary)
 	}
-	return fillRoundedCard(gtx, darkPalette.GoodBg, darkPalette.Good, unit.Dp(8), unit.Dp(12), func(gtx layout.Context) layout.Dimensions {
+	return fillRoundedCard(gtx, uiPalette.GoodBg, uiPalette.Good, unit.Dp(8), unit.Dp(12), func(gtx layout.Context) layout.Dimensions {
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				lbl := material.Body1(a.th, "Task Summary")
 				lbl.Font.Weight = font.Bold
-				lbl.Color = darkPalette.Good
+				lbl.Color = uiPalette.Good
 				return layout.Inset{Bottom: unit.Dp(6)}.Layout(gtx, lbl.Layout)
 			}),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				lbl := material.Body2(a.th, summary)
-				lbl.State = a.selectable(fmt.Sprintf("fin:%d", turnID))
-				lbl.Color = darkPalette.Text
-				return lbl.Layout(gtx)
+				return a.layoutMarkdown(gtx, fmt.Sprintf("fin:%d", turnID), summary, mdThemeOpts{
+					BaseSize:  unit.Sp(15.75),
+					TextColor: uiPalette.Text,
+					MutedCol:  uiPalette.TextMuted,
+					CodeBg:    uiPalette.Card,
+				})
 			}),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				return layout.Inset{Top: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 					return layout.E.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-						return drawActionButton(gtx, a.th, cpClk, "Copy summary", darkPalette.Text, darkPalette.Surface)
+						return drawActionButton(gtx, a.th, cpClk, "Copy summary", uiPalette.Text, uiPalette.Card)
 					})
 				})
 			}),
@@ -1639,26 +2170,34 @@ func (a *App) layoutComprehensionQuiz(gtx layout.Context, turnID int, q hitl.Qui
 		a.quizExpanded[turnID] = !a.quizExpanded[turnID]
 	}
 	expanded := a.quizExpanded[turnID]
-	label := fmt.Sprintf("▸ Optional Comprehension Check: %s (%d questions)", q.Title, len(q.Questions))
+	label := fmt.Sprintf("Optional Comprehension Check: %s (%d questions)", q.Title, len(q.Questions))
 	if expanded {
-		label = fmt.Sprintf("▾ Optional Comprehension Check: %s", q.Title)
+		label = fmt.Sprintf("Optional Comprehension Check: %s", q.Title)
 	}
 
-	return fillRoundedCard(gtx, darkPalette.Card, darkPalette.Violet, unit.Dp(8), unit.Dp(12), func(gtx layout.Context) layout.Dimensions {
+	return fillRoundedCard(gtx, uiPalette.Card, uiPalette.Violet, unit.Dp(8), unit.Dp(12), func(gtx layout.Context) layout.Dimensions {
 		var rows []layout.FlexChild
 		rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 			return tClk.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-				lbl := material.Body2(a.th, label)
-				lbl.Font.Weight = font.Bold
-				lbl.Color = darkPalette.Violet
-				return lbl.Layout(gtx)
+				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return drawChevron(gtx, expanded, uiPalette.Violet)
+					}),
+					layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
+					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+						lbl := material.Body2(a.th, label)
+						lbl.Font.Weight = font.Bold
+						lbl.Color = uiPalette.Violet
+						return lbl.Layout(gtx)
+					}),
+				)
 			})
 		}))
 		if expanded {
 			if q.Intro != "" {
 				rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 					lbl := material.Caption(a.th, q.Intro)
-					lbl.Color = darkPalette.TextMuted
+					lbl.Color = uiPalette.TextMuted
 					return layout.Inset{Top: unit.Dp(4), Bottom: unit.Dp(8)}.Layout(gtx, lbl.Layout)
 				}))
 			}
@@ -1672,7 +2211,7 @@ func (a *App) layoutComprehensionQuiz(gtx layout.Context, turnID int, q hitl.Qui
 						qRows = append(qRows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 							lbl := material.Body2(a.th, item.Prompt)
 							lbl.Font.Weight = font.SemiBold
-							lbl.Color = darkPalette.Text
+							lbl.Color = uiPalette.Text
 							return layout.Inset{Bottom: unit.Dp(4)}.Layout(gtx, lbl.Layout)
 						}))
 						for _, opt := range item.Options {
@@ -1683,11 +2222,11 @@ func (a *App) layoutComprehensionQuiz(gtx layout.Context, turnID int, q hitl.Qui
 								picked = o.ID
 								gtx.Execute(op.InvalidateCmd{})
 							}
-							bg, border := darkPalette.Surface, darkPalette.Border
+							bg, border := uiPalette.Bg, uiPalette.Border
 							if picked != "" && o.ID == item.CorrectID {
-								bg, border = darkPalette.GoodBg, darkPalette.Good
+								bg, border = uiPalette.GoodBg, uiPalette.Good
 							} else if picked == o.ID && o.ID != item.CorrectID {
-								bg, border = darkPalette.DangerBg, darkPalette.Danger
+								bg, border = uiPalette.DangerBg, uiPalette.Danger
 							}
 							qRows = append(qRows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 								return layout.Inset{Bottom: unit.Dp(3)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
@@ -1696,7 +2235,7 @@ func (a *App) layoutComprehensionQuiz(gtx layout.Context, turnID int, q hitl.Qui
 											return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 												layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 													lbl := material.Caption(a.th, o.Label)
-													lbl.Color = darkPalette.Text
+													lbl.Color = uiPalette.Text
 													lbl.Font.Weight = font.SemiBold
 													return lbl.Layout(gtx)
 												}),
@@ -1705,7 +2244,7 @@ func (a *App) layoutComprehensionQuiz(gtx layout.Context, turnID int, q hitl.Qui
 														return layout.Dimensions{}
 													}
 													lbl := material.Caption(a.th, o.Description)
-													lbl.Color = darkPalette.TextMuted
+													lbl.Color = uiPalette.TextMuted
 													return layout.Inset{Top: unit.Dp(2)}.Layout(gtx, lbl.Layout)
 												}),
 											)
@@ -1717,7 +2256,7 @@ func (a *App) layoutComprehensionQuiz(gtx layout.Context, turnID int, q hitl.Qui
 						if picked != "" && item.Explanation != "" {
 							qRows = append(qRows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 								lbl := material.Caption(a.th, "Explanation: "+item.Explanation)
-								lbl.Color = darkPalette.TextMuted
+								lbl.Color = uiPalette.TextMuted
 								return layout.Inset{Top: unit.Dp(4)}.Layout(gtx, lbl.Layout)
 							}))
 						}
@@ -1776,28 +2315,54 @@ func (a *App) layoutComposer(gtx layout.Context, tel engine.Telemetry) layout.Di
 		gtx.Execute(op.InvalidateCmd{})
 	}
 
-	hint := "Describe a task or ask ace... (Ctrl/Cmd+Enter to send)"
+	for {
+		ev, ok := a.composer.Update(gtx)
+		if !ok {
+			break
+		}
+		if _, isSubmit := ev.(widget.SubmitEvent); isSubmit {
+			a.submitComposer()
+		}
+	}
+
+	// Accept external OS file drops ("text/uri-list") directly onto the composer.
+	for {
+		ev, ok := gtx.Event(transfer.TargetFilter{
+			Target: &a.composerDropTag,
+			Type:   "text/uri-list",
+		})
+		if !ok {
+			break
+		}
+		if de, isData := ev.(transfer.DataEvent); isData && de.Type == "text/uri-list" && de.Open != nil {
+			a.handleComposerFileDrop(de.Open())
+			gtx.Execute(op.InvalidateCmd{})
+		}
+	}
+
+	hint := "Describe a task or ask ace... (Enter to send, Shift+Enter for newline)"
 	btnLabel := "Send"
-	btnBg := darkPalette.Accent
+	btnBg := uiPalette.Accent
 	if tel.Busy {
-		hint = "Queue a mid-turn steering message... (Ctrl/Cmd+Enter)"
+		hint = "Queue a mid-turn steering message... (Enter to send, Shift+Enter for newline)"
 		btnLabel = "Queue Steer"
 		if tel.SteeringQueued > 0 {
 			btnLabel = fmt.Sprintf("Queue (%d)", tel.SteeringQueued)
 		}
-		btnBg = darkPalette.Warn
+		btnBg = uiPalette.Warn
 	}
 	attachLabel := "Attach"
 	if picking {
 		attachLabel = "Picking..."
 	}
 
-	return layout.Inset{Top: unit.Dp(8), Bottom: unit.Dp(8), Left: unit.Dp(12), Right: unit.Dp(12)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+	m := op.Record(gtx.Ops)
+	dims := layout.Inset{Top: unit.Dp(12), Bottom: unit.Dp(12), Left: unit.Dp(18), Right: unit.Dp(18)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 		var rows []layout.FlexChild
 		if attachErr != "" {
 			rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				lbl := material.Caption(a.th, "Attachment error: "+attachErr)
-				lbl.Color = darkPalette.Danger
+				lbl.Color = uiPalette.Danger
 				return layout.Inset{Bottom: unit.Dp(4)}.Layout(gtx, lbl.Layout)
 			}))
 		}
@@ -1816,7 +2381,7 @@ func (a *App) layoutComposer(gtx layout.Context, tel engine.Telemetry) layout.Di
 							inset.Left = unit.Dp(6)
 						}
 						return inset.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-							return drawActionButton(gtx, a.th, a.attachDelClick(attachmentIDs[idx]), label, darkPalette.Accent, darkPalette.AccentSoft)
+							return drawActionButton(gtx, a.th, a.attachDelClick(attachmentIDs[idx]), label, uiPalette.Accent, uiPalette.AccentSoft)
 						})
 					})
 				})
@@ -1825,32 +2390,115 @@ func (a *App) layoutComposer(gtx layout.Context, tel engine.Telemetry) layout.Di
 		rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 			return layout.Flex{Axis: layout.Horizontal, Alignment: layout.End}.Layout(gtx,
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					return drawActionButton(gtx, a.th, &a.attachBtn, attachLabel, darkPalette.Text, darkPalette.Card)
+					return drawActionButton(gtx, a.th, &a.attachBtn, attachLabel, uiPalette.Text, uiPalette.Card)
 				}),
 				layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
 				layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-					return fillRoundedCard(gtx, darkPalette.Surface, darkPalette.Border, unit.Dp(8), unit.Dp(8), func(gtx layout.Context) layout.Dimensions {
+					return fillRoundedCard(gtx, uiPalette.Card, uiPalette.Border, unit.Dp(8), unit.Dp(10), func(gtx layout.Context) layout.Dimensions {
 						c := gtx
-						c.Constraints.Max.Y = gtx.Dp(unit.Dp(96))
-						c.Constraints.Min.Y = gtx.Dp(unit.Dp(34))
+						c.Constraints.Max.Y = gtx.Dp(unit.Dp(128))
+						c.Constraints.Min.Y = gtx.Dp(unit.Dp(26))
 						ed := material.Editor(a.th, &a.composer, hint)
-						ed.Color = darkPalette.Text
-						ed.HintColor = darkPalette.TextMuted
+						ed.TextSize = unit.Sp(15.5)
+						ed.Color = uiPalette.Text
+						ed.HintColor = uiPalette.TextMuted
 						return ed.Layout(c)
 					})
 				}),
 				layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					return drawActionButton(gtx, a.th, &a.sendBtn, btnLabel, darkPalette.Bg, btnBg)
+					return drawActionButton(gtx, a.th, &a.sendBtn, btnLabel, uiPalette.OnSolid, btnBg)
 				}),
 			)
 		}))
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx, rows...)
 	})
+	call := m.Stop()
+	if dims.Size.X > 0 && dims.Size.Y > 0 {
+		area := clip.Rect{Max: dims.Size}.Push(gtx.Ops)
+		pass := pointer.PassOp{}.Push(gtx.Ops)
+		event.Op(gtx.Ops, &a.composerDropTag)
+		pass.Pop()
+		area.Pop()
+	}
+	call.Add(gtx.Ops)
+	return dims
+}
+
+func (a *App) handleComposerFileDrop(rc io.ReadCloser) {
+	if rc == nil {
+		return
+	}
+	defer rc.Close()
+	raw, err := io.ReadAll(io.LimitReader(rc, 64*1024))
+	if err != nil {
+		a.mu.Lock()
+		a.attachErr = "drop read failed: " + err.Error()
+		a.mu.Unlock()
+		return
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		path, ok := parseFileURIPath(line)
+		if !ok {
+			continue
+		}
+		f, err := os.Open(path)
+		if err != nil {
+			a.mu.Lock()
+			a.attachErr = err.Error()
+			a.mu.Unlock()
+			continue
+		}
+		part, valErr := a.readValidatedAttachment(f)
+		_ = f.Close()
+		if valErr != nil {
+			a.mu.Lock()
+			a.attachErr = valErr.Error()
+			a.mu.Unlock()
+			continue
+		}
+		a.mu.Lock()
+		a.nextAttachID++
+		a.pendingAttachments = append(a.pendingAttachments, part)
+		a.pendingAttachmentIDs = append(a.pendingAttachmentIDs, a.nextAttachID)
+		a.attachErr = ""
+		a.mu.Unlock()
+	}
+}
+
+func parseFileURIPath(rawURI string) (string, bool) {
+	u, err := url.Parse(rawURI)
+	if err != nil || !strings.EqualFold(u.Scheme, "file") {
+		return "", false
+	}
+	// url.Parse already percent-decodes u.Path; do not call url.PathUnescape
+	// again or filenames containing literal "%XX" sequences will be corrupted.
+	p := u.Path
+	isLocalHost := u.Host == "" || strings.EqualFold(u.Host, "localhost")
+	if runtime.GOOS == "windows" {
+		if !isLocalHost {
+			if p == "" || p == "/" {
+				return "", false
+			}
+			return `\\` + u.Host + filepath.FromSlash(p), true
+		}
+		if len(p) >= 3 && p[0] == '/' && p[2] == ':' {
+			p = p[1:]
+		}
+		return filepath.FromSlash(p), p != ""
+	}
+	if !isLocalHost {
+		return "", false
+	}
+	return p, p != ""
 }
 
 func (a *App) launchAttachmentPicker() {
-	if a.expl == nil {
+	if a.picker == nil {
 		return
 	}
 	a.mu.Lock()
@@ -1872,9 +2520,9 @@ func (a *App) launchAttachmentPicker() {
 			}
 		}()
 
-		rc, err := a.expl.ChooseFile(".png", ".jpg", ".jpeg", ".webp", ".gif", ".pdf")
+		rc, err := a.picker.chooseFile(".png", ".jpg", ".jpeg", ".webp", ".gif", ".pdf")
 		if err != nil {
-			if errors.Is(err, explorer.ErrUserDecline) {
+			if errors.Is(err, errFilePickerCanceled) {
 				return
 			}
 			a.mu.Lock()
@@ -2034,6 +2682,8 @@ func (a *App) submitComposer() {
 
 	a.composer.SetText("")
 	a.followLive = true
+	a.middlePinnedBottom = true
+	a.middleWheelRemPx = 0
 }
 
 // --- RIGHT PANE: Carried Thoughts (live on active step, time-travel snapshot on past steps) ---
@@ -2054,65 +2704,67 @@ func (a *App) layoutRightPane(gtx layout.Context, board *hitl.Board) layout.Dime
 
 	return layout.Stack{}.Layout(gtx,
 		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
-			fillRect(gtx, gtx.Constraints.Max, darkPalette.Surface)
+			fillRect(gtx, gtx.Constraints.Max, uiPalette.Surface)
 			return layout.Dimensions{Size: gtx.Constraints.Max}
 		}),
 		layout.Stacked(func(gtx layout.Context) layout.Dimensions {
-			return layout.UniformInset(unit.Dp(10)).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-				return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						lbl := material.Caption(a.th, header)
-						lbl.Font.Weight = font.Bold
-						lbl.Color = darkPalette.TextMuted
-						return layout.Inset{Bottom: unit.Dp(8)}.Layout(gtx, lbl.Layout)
-					}),
-					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-						if len(thoughts) == 0 {
-							lbl := material.Body2(a.th, "Questions, assumptions, leads, ideas, and risks tracked by the agent appear here.")
-							lbl.Color = darkPalette.TextMuted
-							return lbl.Layout(gtx)
+			return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					lbl := material.Caption(a.th, header)
+					lbl.Font.Weight = font.Bold
+					lbl.Color = uiPalette.TextMuted
+					return layout.Inset{Top: unit.Dp(12), Left: unit.Dp(12), Right: unit.Dp(12), Bottom: unit.Dp(8)}.Layout(gtx, lbl.Layout)
+				}),
+				layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+					if len(thoughts) == 0 {
+						lbl := material.Body2(a.th, "Questions, assumptions, leads, ideas, and risks tracked by the agent appear here.")
+						lbl.Color = uiPalette.TextMuted
+						return layout.Inset{Left: unit.Dp(12), Right: unit.Dp(12)}.Layout(gtx, lbl.Layout)
+					}
+					return material.List(a.th, &a.rightList).Layout(gtx, len(thoughts), func(gtx layout.Context, idx int) layout.Dimensions {
+						th := thoughts[idx]
+						fg, bg := toneColors(string(th.Kind))
+						bot := unit.Dp(8)
+						if idx == len(thoughts)-1 {
+							bot = unit.Dp(14)
 						}
-						return material.List(a.th, &a.rightList).Layout(gtx, len(thoughts), func(gtx layout.Context, idx int) layout.Dimensions {
-							th := thoughts[idx]
-							fg, bg := toneColors(string(th.Kind))
-							return layout.Inset{Bottom: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-								return fillRoundedCard(gtx, darkPalette.Card, darkPalette.Border, unit.Dp(6), unit.Dp(8), func(gtx layout.Context) layout.Dimensions {
-									return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-											return layout.Flex{Axis: layout.Horizontal, Spacing: layout.SpaceBetween, Alignment: layout.Middle}.Layout(gtx,
-												layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-													return drawPill(gtx, a.th, strings.ToUpper(string(th.Kind)), fg, bg)
-												}),
-												layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-													sfg, sbg := toneColors(string(th.Status))
-													return drawPill(gtx, a.th, string(th.Status), sfg, sbg)
-												}),
-											)
-										}),
-										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-											lbl := material.Body2(a.th, th.Text)
-											lbl.TextSize = unit.Sp(12)
-											lbl.Color = darkPalette.Text
-											if th.Status != hitl.ThoughtOpen {
-												lbl.Color = darkPalette.TextMuted
-											}
-											return layout.Inset{Top: unit.Dp(5)}.Layout(gtx, lbl.Layout)
-										}),
-										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-											if th.Note == "" {
-												return layout.Dimensions{}
-											}
-											lbl := material.Caption(a.th, th.Note)
-											lbl.Color = darkPalette.TextMuted
-											return layout.Inset{Top: unit.Dp(3)}.Layout(gtx, lbl.Layout)
-										}),
-									)
-								})
+						return layout.Inset{Left: unit.Dp(12), Right: unit.Dp(12), Bottom: bot}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							return fillRoundedCard(gtx, uiPalette.Card, uiPalette.Border, unit.Dp(6), unit.Dp(8), func(gtx layout.Context) layout.Dimensions {
+								return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										return layout.Flex{Axis: layout.Horizontal, Spacing: layout.SpaceBetween, Alignment: layout.Middle}.Layout(gtx,
+											layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+												return drawPill(gtx, a.th, strings.ToUpper(string(th.Kind)), fg, bg)
+											}),
+											layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+												sfg, sbg := toneColors(string(th.Status))
+												return drawPill(gtx, a.th, string(th.Status), sfg, sbg)
+											}),
+										)
+									}),
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										lbl := material.Body2(a.th, th.Text)
+										lbl.TextSize = unit.Sp(14)
+										lbl.Color = uiPalette.Text
+										if th.Status != hitl.ThoughtOpen {
+											lbl.Color = uiPalette.TextMuted
+										}
+										return layout.Inset{Top: unit.Dp(5)}.Layout(gtx, lbl.Layout)
+									}),
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										if th.Note == "" {
+											return layout.Dimensions{}
+										}
+										lbl := material.Caption(a.th, th.Note)
+										lbl.Color = uiPalette.TextMuted
+										return layout.Inset{Top: unit.Dp(3)}.Layout(gtx, lbl.Layout)
+									}),
+								)
 							})
 						})
-					}),
-				)
-			})
+					})
+				}),
+			)
 		}),
 	)
 }
@@ -2127,20 +2779,24 @@ func (a *App) layoutBottomBar(gtx layout.Context, tel engine.Telemetry, hasHisto
 		_ = a.eng.RequestManualCompact("")
 	}
 
-	pqcLabel, pqcFg, pqcBg := "TLS 1.3+PQC (idle)", darkPalette.TextMuted, darkPalette.Card
+	pqcLabel, pqcFg, pqcBg := "TLS 1.3+PQC (idle)", uiPalette.TextMuted, uiPalette.Card
 	if tel.TLSStatus.Version != 0 {
 		if tel.TLSStatus.PQCVerified {
 			pqcLabel = fmt.Sprintf("%s • %s", tel.TLSStatus.VersionName, tel.TLSStatus.CurveName)
-			pqcFg, pqcBg = darkPalette.Good, darkPalette.GoodBg
+			pqcFg, pqcBg = uiPalette.Good, uiPalette.GoodBg
 		} else if tel.TLSStatus.DowngradeApproved {
 			pqcLabel = fmt.Sprintf("NO PQC (%s • %s)", tel.TLSStatus.VersionName, tel.TLSStatus.CurveName)
-			pqcFg, pqcBg = darkPalette.Warn, darkPalette.WarnBg
+			pqcFg, pqcBg = uiPalette.Warn, uiPalette.WarnBg
 		} else {
 			pqcLabel = fmt.Sprintf("UNVERIFIED (%s)", tel.TLSStatus.VersionName)
-			pqcFg, pqcBg = darkPalette.Danger, darkPalette.DangerBg
+			pqcFg, pqcBg = uiPalette.Danger, uiPalette.DangerBg
 		}
 	}
 
+	tpsText := "— TPS"
+	if tel.TokensPerSec >= 0.5 {
+		tpsText = fmt.Sprintf("%d TPS", int(math.Round(tel.TokensPerSec)))
+	}
 	ctxText := fmt.Sprintf("Ctx %s / 400k", formatDecimalK(tel.CurrentInputTokens))
 	costText := fmt.Sprintf("$%.4f", tel.TotalCostUSD)
 	modelTime := fmt.Sprintf("Model %s (rev %s)", formatDur(tel.MainModelTime+tel.ReviewerModelTime), formatDur(tel.ReviewerModelTime))
@@ -2149,44 +2805,46 @@ func (a *App) layoutBottomBar(gtx layout.Context, tel engine.Telemetry, hasHisto
 
 	return layout.Stack{}.Layout(gtx,
 		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
-			fillRect(gtx, gtx.Constraints.Min, darkPalette.Surface)
+			fillRect(gtx, gtx.Constraints.Min, uiPalette.Surface)
 			return layout.Dimensions{Size: gtx.Constraints.Min}
 		}),
 		layout.Stacked(func(gtx layout.Context) layout.Dimensions {
-			return layout.Inset{Top: unit.Dp(6), Bottom: unit.Dp(6), Left: unit.Dp(12), Right: unit.Dp(12)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			return layout.Inset{Top: unit.Dp(8), Bottom: unit.Dp(8), Left: unit.Dp(14), Right: unit.Dp(14)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return drawPill(gtx, a.th, "ZDR", darkPalette.Good, darkPalette.GoodBg)
+						return drawPill(gtx, a.th, "ZDR", uiPalette.Good, uiPalette.GoodBg)
 					}),
-					layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
+					layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 						return drawPill(gtx, a.th, pqcLabel, pqcFg, pqcBg)
 					}),
-					layout.Rigid(layout.Spacer{Width: unit.Dp(10)}.Layout),
+					layout.Rigid(layout.Spacer{Width: unit.Dp(12)}.Layout),
 					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 						lbl := material.Caption(a.th, modelsText)
-						lbl.Font.Typeface = "Go Mono"
-						lbl.Color = darkPalette.Text
+						lbl.Font.Typeface = fonts.MonoTypeface
+						lbl.TextSize = unit.Sp(13)
+						lbl.Color = uiPalette.Text
 						lbl.MaxLines = 1
 						return lbl.Layout(gtx)
 					}),
-					layout.Rigid(layout.Spacer{Width: unit.Dp(10)}.Layout),
+					layout.Rigid(layout.Spacer{Width: unit.Dp(12)}.Layout),
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						lbl := material.Caption(a.th, fmt.Sprintf("%s  •  %s  •  %s  •  %s", ctxText, costText, modelTime, wallTime))
-						lbl.Font.Typeface = "Go Mono"
-						lbl.Color = darkPalette.TextMuted
+						lbl := material.Caption(a.th, fmt.Sprintf("%s  •  %s  •  %s  •  %s  •  %s", tpsText, ctxText, costText, modelTime, wallTime))
+						lbl.Font.Typeface = fonts.MonoTypeface
+						lbl.TextSize = unit.Sp(13)
+						lbl.Color = uiPalette.TextMuted
 						return lbl.Layout(gtx)
 					}),
 					layout.Rigid(layout.Spacer{Width: unit.Dp(10)}.Layout),
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 						if tel.Busy {
-							return drawActionButton(gtx, a.th, &a.cancelBtn, "Cancel ("+tel.Phase+")", darkPalette.Bg, darkPalette.Danger)
+							return drawActionButton(gtx, a.th, &a.cancelBtn, "Cancel ("+tel.Phase+")", uiPalette.OnSolid, uiPalette.Danger)
 						}
-						compactFg := darkPalette.Text
+						compactFg := uiPalette.Text
 						if !hasHistory {
-							compactFg = darkPalette.TextMuted
+							compactFg = uiPalette.TextMuted
 						}
-						return drawActionButton(gtx, a.th, &a.compactBtn, "Compact", compactFg, darkPalette.Card)
+						return drawActionButton(gtx, a.th, &a.compactBtn, "Compact", compactFg, uiPalette.Card)
 					}),
 				)
 			})

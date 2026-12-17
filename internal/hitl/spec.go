@@ -34,6 +34,7 @@ type VisualPanel struct {
 	State    map[string]any    `json:"state,omitempty"`
 	Computed map[string]string `json:"computed,omitempty"`
 	Root     UINode            `json:"root"`
+	Order    int               `json:"order,omitempty"`
 }
 
 // Option describes one choice in a select, radio, checkbox_group, or quiz question.

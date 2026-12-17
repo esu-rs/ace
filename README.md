@@ -1,6 +1,6 @@
 # ace
 
-An opinionated, native-GUI agentic coding harness written in Go and [Gio](https://gioui.org) (`v0.10.3`), designed around three pillars: **minimalism and reliability**, **efficient context management**, and **human understanding**.
+An opinionated, native-GUI agentic coding harness written in Go and [Gio](https://gioui.org) (pinned to `e415f0533582`), designed around three pillars: **minimalism and reliability**, **efficient context management**, and **human understanding**.
 
 ---
 
@@ -19,9 +19,9 @@ An opinionated, native-GUI agentic coding harness written in Go and [Gio](https:
 ### 3. Human Understanding (Human-in-the-Loop)
 - **4-panel, step-scoped, time-traveling Gio GUI:** Replaces endless scrolling chat walls with a focused workspace:
 	- **Left (Task Map):** Every user request produces a live task list that always terminates in `Finished`. Clicking any earlier step time-travels both the Middle and Right panes to that step's snapshot without yanking you away while live work continues.
-	- **Middle (Largest — Active Step):** Bound to the selected step, displaying its title, description, transparent streamed narration (plus collapsible reasoning summaries when provided), compact expandable tool/reviewer cards, dynamic visuals, blocking approval/decision cards, and the prompt/steering composer.
+	- **Middle (Largest — Active Step):** Bound to the selected step, displaying its title, description, chronologically interleaved reasoning traces, native Markdown narration, compact expandable tool/reviewer cards (with automatic inline image previews for `view_attachment`), dynamic visuals, blocking approval/decision cards, smooth bottom auto-follow scrolling, and the prompt/steering composer.
 	- **Right (Carried Thoughts):** Live list of the agent's open and resolved `question`, `assumption`, `lead`, `idea`, and `risk` items, cleared per new request while remaining snapshotted historically on every past step.
-	- **Bottom (Full-Width Bar):** Displays ZDR status, live verified TLS/PQC badge, main and reviewer model slugs and efforts, exact context usage (`input / 400k`), cumulative USD cost, **Model time** (main + reviewer), **Wall-clock time** (strictly excluding time blocked waiting on the human), and Cancel/Compact controls.
+	- **Bottom (Full-Width Bar):** Displays ZDR status, live verified TLS/PQC badge, main and reviewer model slugs and efforts, rolling main-model generation throughput (`TPS`), exact context usage (`input / 400k`), cumulative USD cost, **Model time** (main + reviewer), **Wall-clock time** (strictly excluding time blocked waiting on the human), and Cancel/Compact controls.
 - **Interactive decisions with pre-decision Q&A:** Blocking `decision_prompt` cards support single-choice, multi-choice, sliders, freeform text, and embedded interactive visuals—plus an inline **"Ask First"** loop so you can ask clarifying questions (and let the agent verify facts) *before* committing a decision.
 - **Agent-authored dynamic GPU visuals:** Through `present_visual` (and inside `decision_prompt`), the agent can author auto-laid-out pan/zoom/clickable flowcharts (`graph`), formula-driven tradeoff charts (`plot`), 2D vector scenes (`canvas`), diffs, tables, and interactive sliders/knobs powered by a sandboxed pure expression evaluator running locally at 60 FPS with zero LLM round-trips.
 - **Optional post-task comprehension check:** Completing a request transitions to `Finished` with a summary and an optional interactive quiz covering key invariants, edge cases, and design tradeoffs encountered during the work.
@@ -42,7 +42,7 @@ internal/reviewer/     Structured 3-way automated safety and shell-correctness r
 internal/compaction/   400k/100k agent-editable compaction, exact probe verification, Tier 2 fallback
 internal/hitl/         Board state + step snapshots, visual/decision schema, expr engine, DAG layout
 internal/engine/       Core turn-loop actor (commands in, typed events out), timing, tool registry
-internal/ui/           Gio v0.10.3 4-panel interface and GPU vector renderer
+internal/ui/           Standard Gio 4-panel interface, native Markdown & GPU vector renderers, embedded IBM Plex fonts
 ```
 
 ---
@@ -118,4 +118,4 @@ ace \
 
 ## License
 
-GNU General Public License v3.0 — see [LICENSE](LICENSE).
+GNU General Public License v3.0 — see [LICENSE](LICENSE). Embedded IBM Plex Sans and IBM Plex Mono font files under `internal/ui/fonts/` are licensed under the SIL Open Font License 1.1 — see [internal/ui/fonts/LICENSE.txt](internal/ui/fonts/LICENSE.txt).

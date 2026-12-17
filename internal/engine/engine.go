@@ -32,7 +32,16 @@ const (
 	subscriberHardQueueCap     = 512
 	maxReviewerTranscriptBytes = 256_000
 	reviewerTrimBlockSize      = 64
+	// RollingTPSWindowTokens bounds the rolling main-model output TPS window to
+	// the most recent 1,000 generated tokens (with proportional trimming on the
+	// oldest sample so single bursts > 1,000 tokens preserve their exact rate).
+	RollingTPSWindowTokens = 1000.0
 )
+
+type tpsSample struct {
+	tokens float64
+	secs   float64
+}
 
 // eventSubscriber decouples non-blocking engine event publishing from consumer
 // channel reads via an internal mutex-guarded FIFO queue and dedicated pump
@@ -183,6 +192,12 @@ type Engine struct {
 	wallSegmentOn  bool
 	wallSegmentAt  time.Time
 	consecutiveRej int
+
+	// Rolling 1,000-token main-model generation throughput (TPS) tracker.
+	tpsWindow      []tpsSample
+	inFlightActive bool
+	inFlightStart  time.Time
+	inFlightBytes  int
 }
 
 // New constructs an Engine wired to store, provider, shell runner, and reviewer.
@@ -205,14 +220,48 @@ func New(cfg Config) (*Engine, error) {
 
 	board := hitl.NewBoard()
 	maxTurnID := 0
+	viewAttachParts := make(map[string]session.ContentPart)
 	for _, rec := range cfg.Store.Records() {
 		if rec.TurnID > maxTurnID {
 			maxTurnID = rec.TurnID
+		}
+		if rec.Kind == session.RecordItem && rec.Item != nil &&
+			rec.Item.Kind == session.KindToolResult && rec.Item.ToolName == "view_attachment" && rec.Item.CallID != "" {
+			for _, att := range rec.Item.Attachments {
+				if att.Kind == session.PartImage && att.DataBase64 != "" {
+					viewAttachParts[rec.Item.CallID] = att
+					break
+				}
+			}
 		}
 		if rec.Kind == session.RecordBoardSnapshot && len(rec.BoardSnap) > 0 {
 			var restored hitl.Board
 			if json.Unmarshal(rec.BoardSnap, &restored) == nil {
 				board = restored.Clone()
+			}
+		}
+	}
+	if len(viewAttachParts) > 0 {
+		for _, tb := range board.Turns {
+			if tb == nil {
+				continue
+			}
+			for _, st := range tb.Steps {
+				if st == nil {
+					continue
+				}
+				for i := range st.Tools {
+					tc := &st.Tools[i]
+					if tc.ToolName == "view_attachment" && len(tc.ImageBytes) == 0 {
+						if part, ok := viewAttachParts[tc.CallID]; ok {
+							if raw, err := base64.StdEncoding.DecodeString(part.DataBase64); err == nil && len(raw) > 0 {
+								tc.ImageMIME = part.MIMEType
+								tc.ImageBytes = raw
+								tc.ImageFilename = part.Filename
+							}
+						}
+					}
+				}
 			}
 		}
 	}
@@ -503,7 +552,7 @@ func (e *Engine) RequestManualCompact(focusHint string) error {
 		e.mu.Lock()
 		e.telemetry.CurrentInputTokens = out.Checkpoint.AfterTokens
 		if st := e.board.ActiveStep(); st != nil {
-			st.Narrations = append(st.Narrations, hitl.NarrationEntry{
+			st.AppendNarration(hitl.NarrationEntry{
 				Kind: "compaction",
 				Text: fmt.Sprintf("Compacted context (%s): %d -> %d tokens (up to seq %d).", out.Checkpoint.Tier, out.Checkpoint.BeforeTokens, out.Checkpoint.AfterTokens, out.Checkpoint.UpToSeq),
 			})
@@ -631,7 +680,7 @@ func (e *Engine) runTurn(ctx context.Context, turnID int) {
 			e.mu.Lock()
 			e.telemetry.CurrentInputTokens = out.Checkpoint.AfterTokens
 			if st := e.board.ActiveStep(); st != nil {
-				st.Narrations = append(st.Narrations, hitl.NarrationEntry{
+				st.AppendNarration(hitl.NarrationEntry{
 					Kind: "compaction",
 					Text: fmt.Sprintf("Auto-compacted (%s): %d -> %d tokens (up to seq %d).", out.Checkpoint.Tier, out.Checkpoint.BeforeTokens, out.Checkpoint.AfterTokens, out.Checkpoint.UpToSeq),
 				})
@@ -774,9 +823,17 @@ func (e *Engine) streamModelStepWithTLS(ctx context.Context, turnID int) ([]sess
 			return nil, err
 		}
 
+		genStart := t0
+		e.mu.Lock()
+		e.inFlightActive = true
+		e.inFlightStart = genStart
+		e.inFlightBytes = 0
+		e.mu.Unlock()
+
 		var (
 			items       []session.Item
 			streamErr   error
+			stepUsage   *provider.Usage
 			textIndex   = -1
 			reasonIndex = -1
 		)
@@ -784,10 +841,10 @@ func (e *Engine) streamModelStepWithTLS(ctx context.Context, turnID int) ([]sess
 			switch ev.Type {
 			case provider.EventReasoningDelta:
 				e.mu.Lock()
+				e.inFlightBytes += len(ev.Delta)
 				if st := e.board.ActiveStep(); st != nil {
 					if reasonIndex < 0 || reasonIndex >= len(st.Narrations) {
-						st.Narrations = append(st.Narrations, hitl.NarrationEntry{Kind: "reasoning", Text: ev.Delta})
-						reasonIndex = len(st.Narrations) - 1
+						reasonIndex = st.AppendNarration(hitl.NarrationEntry{Kind: "reasoning", Text: ev.Delta})
 					} else {
 						st.Narrations[reasonIndex].Text += ev.Delta
 					}
@@ -797,16 +854,23 @@ func (e *Engine) streamModelStepWithTLS(ctx context.Context, turnID int) ([]sess
 
 			case provider.EventTextDelta:
 				e.mu.Lock()
+				e.inFlightBytes += len(ev.Delta)
 				if st := e.board.ActiveStep(); st != nil {
 					if textIndex < 0 || textIndex >= len(st.Narrations) {
-						st.Narrations = append(st.Narrations, hitl.NarrationEntry{Kind: "narration", Text: ev.Delta})
-						textIndex = len(st.Narrations) - 1
+						textIndex = st.AppendNarration(hitl.NarrationEntry{Kind: "narration", Text: ev.Delta})
 					} else {
 						st.Narrations[textIndex].Text += ev.Delta
 					}
 				}
 				e.mu.Unlock()
 				e.emitBoardThrottled()
+
+			case provider.EventToolCallDelta:
+				if ev.Delta != "" {
+					e.mu.Lock()
+					e.inFlightBytes += len(ev.Delta)
+					e.mu.Unlock()
+				}
 
 			case provider.EventItemDone:
 				if ev.Item != nil {
@@ -817,7 +881,7 @@ func (e *Engine) streamModelStepWithTLS(ctx context.Context, turnID int) ([]sess
 							if txt := strings.TrimSpace(ev.Item.TextContent()); txt != "" {
 								e.mu.Lock()
 								if st := e.board.ActiveStep(); st != nil {
-									st.Narrations = append(st.Narrations, hitl.NarrationEntry{Kind: "narration", Text: txt})
+									st.AppendNarration(hitl.NarrationEntry{Kind: "narration", Text: txt})
 								}
 								e.mu.Unlock()
 							}
@@ -833,7 +897,7 @@ func (e *Engine) streamModelStepWithTLS(ctx context.Context, turnID int) ([]sess
 							if summary != "" {
 								e.mu.Lock()
 								if st := e.board.ActiveStep(); st != nil {
-									st.Narrations = append(st.Narrations, hitl.NarrationEntry{Kind: "reasoning", Text: summary})
+									st.AppendNarration(hitl.NarrationEntry{Kind: "reasoning", Text: summary})
 								}
 								e.mu.Unlock()
 							}
@@ -844,6 +908,13 @@ func (e *Engine) streamModelStepWithTLS(ctx context.Context, turnID int) ([]sess
 				}
 
 			case provider.EventRetrying:
+				// Exclude transient retry backoff waits from generation TPS accounting.
+				nextStart := time.Now().Add(ev.RetryAfter)
+				genStart = nextStart
+				e.mu.Lock()
+				e.inFlightStart = nextStart
+				e.inFlightBytes = 0
+				e.mu.Unlock()
 				msg := fmt.Sprintf("Transient provider error (%v); retrying attempt %d in %s...", ev.Err, ev.Attempt, ev.RetryAfter.Round(time.Millisecond))
 				_, _ = e.cfg.Store.AppendAudit(turnID, e.activeStepID(), session.AuditRecord{
 					Kind:    session.AuditRetry,
@@ -853,6 +924,8 @@ func (e *Engine) streamModelStepWithTLS(ctx context.Context, turnID int) ([]sess
 
 			case provider.EventCompleted, provider.EventIncomplete:
 				if ev.Usage != nil {
+					uCopy := *ev.Usage
+					stepUsage = &uCopy
 					e.recordMainUsage(*ev.Usage)
 					e.mu.Lock()
 					e.telemetry.CurrentInputTokens = ev.Usage.InputTokens
@@ -867,11 +940,23 @@ func (e *Engine) streamModelStepWithTLS(ctx context.Context, turnID int) ([]sess
 				streamErr = ev.Err
 			}
 		}
-		e.addMainTime(time.Since(t0))
-
+		elapsed := time.Since(t0)
+		genElapsed := time.Since(genStart)
+		if genElapsed <= 0 {
+			genElapsed = elapsed
+		}
 		if streamErr == nil && ctx.Err() != nil {
 			streamErr = ctx.Err()
 		}
+		e.mu.Lock()
+		e.inFlightActive = false
+		e.inFlightBytes = 0
+		if streamErr == nil && stepUsage != nil && stepUsage.OutputTokens > 0 && genElapsed > 0 {
+			e.recordRollingTPSLocked(stepUsage.OutputTokens, genElapsed)
+		}
+		e.mu.Unlock()
+		e.addMainTime(elapsed)
+
 		if streamErr != nil {
 			var tlsErr *provider.TLSDowngradeError
 			if errors.As(streamErr, &tlsErr) {
@@ -1482,7 +1567,15 @@ func (e *Engine) runReviewedViewAttachment(ctx context.Context, turnID int, tc s
 		Detail:     detail,
 	}
 	outText := fmt.Sprintf("Loaded attachment %s (%s, %d bytes).", filepath.Base(target), mime, len(raw))
-	e.updateToolCard(tc.CallID, func(c *hitl.ToolCard) { c.Status = "done"; c.Output = outText })
+	e.updateToolCard(tc.CallID, func(c *hitl.ToolCard) {
+		c.Status = "done"
+		c.Output = outText
+		if partKind == session.PartImage {
+			c.ImageMIME = mime
+			c.ImageBytes = raw
+			c.ImageFilename = filepath.Base(target)
+		}
+	})
 	return session.Item{
 		Kind:        session.KindToolResult,
 		CallID:      tc.CallID,
@@ -1785,7 +1878,7 @@ func (e *Engine) runAgentCompact(ctx context.Context, turnID int, tc session.Ite
 	e.mu.Lock()
 	e.telemetry.CurrentInputTokens = afterTokens
 	if st := e.board.ActiveStep(); st != nil {
-		st.Narrations = append(st.Narrations, hitl.NarrationEntry{
+		st.AppendNarration(hitl.NarrationEntry{
 			Kind: "compaction",
 			Text: fmt.Sprintf("Agent compacted context (%s): %d -> %d tokens (up to seq %d).", cp.Tier, cp.BeforeTokens, cp.AfterTokens, cp.UpToSeq),
 		})
@@ -1869,17 +1962,7 @@ func (e *Engine) runPresentVisual(turnID int, tc session.Item) session.Item {
 
 	e.mu.Lock()
 	if st := e.board.ActiveStep(); st != nil {
-		replaced := false
-		for i := range st.Visuals {
-			if st.Visuals[i].ID == panel.ID {
-				st.Visuals[i] = panel
-				replaced = true
-				break
-			}
-		}
-		if !replaced {
-			st.Visuals = append(st.Visuals, panel)
-		}
+		st.UpsertVisual(panel)
 	}
 	e.mu.Unlock()
 
@@ -2021,6 +2104,7 @@ func (e *Engine) runDecisionPrompt(ctx context.Context, turnID int, tc session.I
 			}
 			card.QA = qa
 			card.Answers = filterDraftAnswersForSpec(prev.Answers, spec)
+			card.Order = activeSt.AllocOrder()
 			if prevStep == activeSt {
 				activeSt.Decisions[matchIdx] = hitl.CloneDecisionCard(*card)
 			} else {
@@ -2032,6 +2116,7 @@ func (e *Engine) runDecisionPrompt(ctx context.Context, turnID int, tc session.I
 		}
 	}
 	if !matchedExisting && activeSt != nil {
+		card.Order = activeSt.AllocOrder()
 		activeSt.Decisions = append(activeSt.Decisions, hitl.CloneDecisionCard(*card))
 	}
 	e.mu.Unlock()
@@ -2302,6 +2387,52 @@ func (e *Engine) resumeWallLocked() {
 	}
 }
 
+func (e *Engine) recordRollingTPSLocked(outputTokens int, dur time.Duration) {
+	secs := dur.Seconds()
+	if outputTokens <= 0 || secs <= 0 {
+		return
+	}
+	e.tpsWindow = appendTPSWithCap(e.tpsWindow, float64(outputTokens), secs, RollingTPSWindowTokens)
+	e.telemetry.TokensPerSec = computeWindowTPS(e.tpsWindow)
+}
+
+func appendTPSWithCap(samples []tpsSample, tok, secs, capTokens float64) []tpsSample {
+	if tok <= 0 || secs <= 0 {
+		return samples
+	}
+	samples = append(samples, tpsSample{tokens: tok, secs: secs})
+	total := 0.0
+	for _, s := range samples {
+		total += s.tokens
+	}
+	for total > capTokens && len(samples) > 0 {
+		excess := total - capTokens
+		head := samples[0]
+		if head.tokens <= excess+1e-9 {
+			samples = samples[1:]
+			total -= head.tokens
+		} else {
+			keepRatio := (head.tokens - excess) / head.tokens
+			samples[0].tokens = head.tokens - excess
+			samples[0].secs = head.secs * keepRatio
+			break
+		}
+	}
+	return samples
+}
+
+func computeWindowTPS(samples []tpsSample) float64 {
+	var totTok, totSec float64
+	for _, s := range samples {
+		totTok += s.tokens
+		totSec += s.secs
+	}
+	if totTok <= 0 || totSec < 1e-3 {
+		return 0
+	}
+	return totTok / totSec
+}
+
 func (e *Engine) snapshotTelemetryLocked() Telemetry {
 	tel := e.telemetry
 	if st := e.cfg.Client.LastTLSStatus(); (st.Version != 0 || st.VersionName != "") && !e.tlsManualSet {
@@ -2310,6 +2441,20 @@ func (e *Engine) snapshotTelemetryLocked() Telemetry {
 	tel.WallClockTime = e.wallAccum
 	if e.wallSegmentOn {
 		tel.WallClockTime += time.Since(e.wallSegmentAt)
+	}
+	if e.inFlightActive && e.inFlightBytes > 0 {
+		if elapsed := time.Since(e.inFlightStart).Seconds(); elapsed >= 0.2 {
+			estTok := float64(e.inFlightBytes) / 4.0
+			if estTok < 1 {
+				estTok = 1
+			}
+			tmp := make([]tpsSample, len(e.tpsWindow), len(e.tpsWindow)+1)
+			copy(tmp, e.tpsWindow)
+			tmp = appendTPSWithCap(tmp, estTok, elapsed, RollingTPSWindowTokens)
+			tel.TokensPerSec = computeWindowTPS(tmp)
+		}
+	} else {
+		tel.TokensPerSec = computeWindowTPS(e.tpsWindow)
 	}
 	return tel
 }
@@ -2486,7 +2631,7 @@ func (e *Engine) currentTurnID() int {
 func (e *Engine) upsertToolCard(card hitl.ToolCard) {
 	e.mu.Lock()
 	if st := e.board.ActiveStep(); st != nil {
-		st.Tools = append(st.Tools, card)
+		st.AppendTool(card)
 	}
 	e.mu.Unlock()
 	e.emitBoard(false)
@@ -2537,7 +2682,7 @@ func (e *Engine) updateDecisionCard(callID string, fn func(*hitl.DecisionCard)) 
 func (e *Engine) appendNotice(turnID int, msg string) {
 	e.mu.Lock()
 	if st := e.board.ActiveStep(); st != nil {
-		st.Narrations = append(st.Narrations, hitl.NarrationEntry{Kind: "notice", Text: msg})
+		st.AppendNarration(hitl.NarrationEntry{Kind: "notice", Text: msg})
 	}
 	e.mu.Unlock()
 	e.emitBoard(false)

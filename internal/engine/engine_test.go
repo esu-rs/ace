@@ -1,8 +1,13 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"image"
+	"image/color"
+	"image/png"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -877,4 +882,238 @@ func TestEngineShellHarnessCWDGuardManualCompactSteeringAndPreDecisionWatermark(
 	if got := sniffMIME("plain.txt", []byte("hello world")); got != "text/plain" {
 		t.Fatalf("expected stripped MIME without charset suffix, got %q", got)
 	}
+}
+
+func TestViewAttachmentPopulatesInlineImageBytesAndRehydratesOnSessionReload(t *testing.T) {
+	harnessDir := t.TempDir()
+	workDir := t.TempDir()
+	store, err := session.Create(harnessDir, "sess-inline-img")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Write a real 12x8 PNG image inside workspace.
+	var pngBuf bytes.Buffer
+	img := image.NewNRGBA(image.Rect(0, 0, 12, 8))
+	img.SetNRGBA(0, 0, color.NRGBA{R: 88, G: 166, B: 255, A: 255})
+	if err := png.Encode(&pngBuf, img); err != nil {
+		t.Fatal(err)
+	}
+	pngBytes := pngBuf.Bytes()
+	imgPath := filepath.Join(workDir, "seahorse.png")
+	if err := os.WriteFile(imgPath, pngBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	attArgs, _ := json.Marshal(map[string]any{"path": "seahorse.png"})
+	mp := &mockEngineProvider{
+		mainSteps: [][]session.Item{
+			{
+				{Kind: session.KindToolCall, CallID: "c-view-img", ToolName: "view_attachment", Arguments: string(attArgs)},
+			},
+			{
+				{Kind: session.KindMessage, Role: session.RoleAssistant, Parts: []session.ContentPart{{Kind: session.PartText, Text: "Inspected seahorse.png."}}},
+			},
+		},
+	}
+
+	eng, err := New(Config{
+		WorkspaceDir:   workDir,
+		HarnessDir:     harnessDir,
+		MainModel:      "test/main",
+		MainEffort:     "low",
+		ReviewerModel:  "test/rev",
+		ReviewerEffort: "low",
+		Client:         mp,
+		Store:          store,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := eng.SubmitUserInput("View seahorse.png", nil); err != nil {
+		t.Fatal(err)
+	}
+	if !eng.WaitIdle(5 * time.Second) {
+		t.Fatal("timed out waiting for view_attachment turn")
+	}
+
+	board, _, _, _, _ := eng.Snapshot()
+	st := board.Step(1, "step-1")
+	if st == nil || len(st.Tools) != 1 {
+		t.Fatalf("expected 1 view_attachment tool card on step-1, got %+v", st)
+	}
+	tc := st.Tools[0]
+	if tc.ImageMIME != "image/png" || tc.ImageFilename != "seahorse.png" || !bytes.Equal(tc.ImageBytes, pngBytes) {
+		t.Fatalf("expected ToolCard populated with inline PNG bytes, got mime=%q file=%q len=%d", tc.ImageMIME, tc.ImageFilename, len(tc.ImageBytes))
+	}
+
+	// Board JSON snapshot must not duplicate raw image bytes.
+	snapJSON, err := board.CloneJSON()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(snapJSON), "ImageBytes") || strings.Contains(string(snapJSON), "image_bytes") {
+		t.Fatalf("expected ImageBytes omitted from Board JSON snapshot, got %s", string(snapJSON))
+	}
+
+	// Reloading a fresh Engine from the persisted session store must rehydrate inline ImageBytes!
+	reloadedStore, _, err := session.Open(store.Dir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	engReloaded, err := New(Config{
+		WorkspaceDir:   workDir,
+		HarnessDir:     harnessDir,
+		MainModel:      "test/main",
+		MainEffort:     "low",
+		ReviewerModel:  "test/rev",
+		ReviewerEffort: "low",
+		Client:         &mockEngineProvider{},
+		Store:          reloadedStore,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reloadedBoard, _, _, _, _ := engReloaded.Snapshot()
+	rst := reloadedBoard.Step(1, "step-1")
+	if rst == nil || len(rst.Tools) != 1 || rst.Tools[0].ImageMIME != "image/png" || !bytes.Equal(rst.Tools[0].ImageBytes, pngBytes) {
+		t.Fatalf("expected reloaded session to rehydrate inline PNG bytes on ToolCard, got %+v", rst)
+	}
+}
+
+func TestRollingTPSWindowTrimmingAndInFlightEstimation(t *testing.T) {
+	harnessDir := t.TempDir()
+	store, err := session.Create(harnessDir, "sess-tps")
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng, err := New(Config{
+		WorkspaceDir:   t.TempDir(),
+		HarnessDir:     harnessDir,
+		MainModel:      "test/main",
+		MainEffort:     "low",
+		ReviewerModel:  "test/rev",
+		ReviewerEffort: "low",
+		Client:         &mockEngineProvider{},
+		Store:          store,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got := eng.Telemetry().TokensPerSec; got != 0 {
+		t.Fatalf("expected initial TPS 0, got %v", got)
+	}
+
+	assertNear := func(label string, got, want float64) {
+		t.Helper()
+		if math.Abs(got-want) > 1e-4 {
+			t.Fatalf("%s: got %.6f TPS, want %.6f TPS", label, got, want)
+		}
+	}
+
+	// 1. Two samples totaling 800 tokens (<= 1,000 cap): 400/4s + 400/2s = 800 / 6s = 133.333333 TPS.
+	eng.mu.Lock()
+	eng.recordRollingTPSLocked(400, 4*time.Second)
+	eng.recordRollingTPSLocked(400, 2*time.Second)
+	eng.mu.Unlock()
+	assertNear("800 tokens in 6s", eng.Telemetry().TokensPerSec, 800.0/6.0)
+
+	// 2. Third sample of 600 tokens in 3s pushes total to 1,400 -> evicts oldest 400-token sample -> 1,000 / 5s = 200 TPS.
+	eng.mu.Lock()
+	eng.recordRollingTPSLocked(600, 3*time.Second)
+	eng.mu.Unlock()
+	assertNear("1000 tokens in 5s after full head eviction", eng.Telemetry().TokensPerSec, 200.0)
+
+	// 3. Fourth sample of 300 tokens in 1s trims 75% (300/400) of oldest sample -> (100/0.5s + 600/3s + 300/1s) = 1,000 / 4.5s.
+	eng.mu.Lock()
+	eng.recordRollingTPSLocked(300, 1*time.Second)
+	eng.mu.Unlock()
+	assertNear("1000 tokens after proportional head trim", eng.Telemetry().TokensPerSec, 1000.0/4.5)
+
+	// 4. Single burst > 1,000 tokens (2,500 tokens in 10s = 250 TPS) trims proportionally to 1,000 tokens in 4s = 250 TPS.
+	eng.mu.Lock()
+	eng.recordRollingTPSLocked(2500, 10*time.Second)
+	eng.mu.Unlock()
+	assertNear("single 2500-token burst", eng.Telemetry().TokensPerSec, 250.0)
+
+	// 5. Live mid-stream in-flight delta bytes blend into Telemetry() after 200ms without mutating tpsWindow.
+	eng.mu.Lock()
+	eng.inFlightActive = true
+	eng.inFlightBytes = 800 // ~200 tokens
+	eng.inFlightStart = time.Now().Add(-500 * time.Millisecond)
+	eng.mu.Unlock()
+	liveTPS := eng.Telemetry().TokensPerSec
+	if liveTPS <= 250.0 || liveTPS > 400.0 {
+		t.Fatalf("expected live in-flight blended TPS in (250, 400], got %.3f", liveTPS)
+	}
+
+	eng.mu.Lock()
+	eng.inFlightActive = false
+	eng.inFlightBytes = 0
+	eng.mu.Unlock()
+	assertNear("post-inFlight window unchanged", eng.Telemetry().TokensPerSec, 250.0)
+
+	// 6. Transient EventRetrying backoff sleep must be excluded from generation TPS denominator.
+	retryClient := &retryOnceTPSMock{}
+	storeRetry, err := session.Create(harnessDir, "sess-tps-retry")
+	if err != nil {
+		t.Fatal(err)
+	}
+	engRetry, err := New(Config{
+		WorkspaceDir:   t.TempDir(),
+		HarnessDir:     harnessDir,
+		MainModel:      "test/main",
+		MainEffort:     "low",
+		ReviewerModel:  "test/rev",
+		ReviewerEffort: "low",
+		Client:         retryClient,
+		Store:          storeRetry,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := engRetry.SubmitUserInput("Run after retry", nil); err != nil {
+		t.Fatal(err)
+	}
+	if !engRetry.WaitIdle(5 * time.Second) {
+		t.Fatal("timed out waiting for retry TPS turn")
+	}
+	// 100 output tokens generated in ~80ms after a 250ms retry backoff:
+	// with retry sleep excluded, TPS must be well above 100/(0.25+0.08)=303 TPS (specifically ~600+ TPS).
+	if gotTPS := engRetry.Telemetry().TokensPerSec; gotTPS < 400.0 {
+		t.Fatalf("expected retry backoff excluded from TPS denominator (>= 400 TPS), got %.2f TPS", gotTPS)
+	}
+}
+
+type retryOnceTPSMock struct {
+	mockEngineProvider
+}
+
+func (r *retryOnceTPSMock) StreamResponse(ctx context.Context, req provider.Request) (<-chan provider.StreamEvent, error) {
+	ch := make(chan provider.StreamEvent, 8)
+	go func() {
+		defer close(ch)
+		ch <- provider.StreamEvent{
+			Type:       provider.EventRetrying,
+			Attempt:    1,
+			RetryAfter: 250 * time.Millisecond,
+			Err:        &provider.APIError{StatusCode: 503, Message: "overloaded", Retryable: true},
+		}
+		time.Sleep(250 * time.Millisecond)
+		msg := session.Item{
+			Kind:  session.KindMessage,
+			Role:  session.RoleAssistant,
+			Parts: []session.ContentPart{{Kind: session.PartText, Text: "Recovered cleanly."}},
+		}
+		ch <- provider.StreamEvent{Type: provider.EventTextDelta, Delta: "Recovered cleanly."}
+		time.Sleep(80 * time.Millisecond)
+		ch <- provider.StreamEvent{Type: provider.EventItemDone, Item: &msg}
+		ch <- provider.StreamEvent{
+			Type:  provider.EventCompleted,
+			Usage: &provider.Usage{InputTokens: 500, OutputTokens: 100, CostUSD: 0.001},
+		}
+	}()
+	return ch, nil
 }

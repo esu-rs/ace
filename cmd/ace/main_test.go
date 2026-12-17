@@ -7,10 +7,14 @@ import (
 )
 
 func TestValidateStartupFlags(t *testing.T) {
-	for _, eff := range []string{"none", "minimal", "low", "medium", "high", "xhigh", "max", "MAX"} {
+	for _, eff := range []string{"none", "minimal", "low", "medium", "high", "xhigh", "max"} {
 		if err := validateStartupFlags("anthropic/claude-opus-4.6", eff, "openai/gpt-5-mini", eff, nil); err != nil {
 			t.Fatalf("expected valid effort %q, got %v", eff, err)
 		}
+	}
+	// Case and surrounding whitespace are normalized via strings.ToLower(strings.TrimSpace(...)).
+	if err := validateStartupFlags("anthropic/claude-opus-4.6", "  MAX  ", "openai/gpt-5-mini", "Low", nil); err != nil {
+		t.Fatalf("expected case/whitespace-insensitive effort validation to pass, got %v", err)
 	}
 	if err := validateStartupFlags("m", "high", "r", "low", []string{"./extra-dir"}); err == nil {
 		t.Fatal("expected error for unexpected positional arguments")

@@ -23,6 +23,7 @@ import (
 	"gioui.org/widget/material"
 
 	"github.com/esu-rs/ace/internal/hitl"
+	"github.com/esu-rs/ace/internal/ui/fonts"
 )
 
 // panelRuntime holds persistent interactive state (slider positions, toggle
@@ -196,14 +197,14 @@ func (a *App) layoutVisualPanel(gtx layout.Context, scopeKey string, panel hitl.
 	rt := a.runtimeForPanel(scopeKey, panel)
 	env := hitl.EvalComputed(rt.state, panel.Computed)
 
-	badgeText, badgeFg, badgeBg := "EXPLORATORY • LOCAL ONLY", darkPalette.TextMuted, darkPalette.Surface
+	badgeText, badgeFg, badgeBg := "EXPLORATORY • LOCAL ONLY", uiPalette.TextMuted, uiPalette.CardAlt
 	hintText := "Controls update this view locally; mention chosen values in your prompt to send them to ace."
 	if embeddedInDecision {
-		badgeText, badgeFg, badgeBg = "STATE INCLUDED ON SUBMIT", darkPalette.Good, darkPalette.GoodBg
+		badgeText, badgeFg, badgeBg = "STATE INCLUDED ON SUBMIT", uiPalette.Good, uiPalette.GoodBg
 		hintText = "Interactive control values and node selections here are included automatically when you submit this decision."
 	}
 
-	return fillRoundedCard(gtx, darkPalette.Card, darkPalette.Border, unit.Dp(8), unit.Dp(12), func(gtx layout.Context) layout.Dimensions {
+	return fillRoundedCard(gtx, uiPalette.Card, uiPalette.Border, unit.Dp(8), unit.Dp(12), func(gtx layout.Context) layout.Dimensions {
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
@@ -212,7 +213,7 @@ func (a *App) layoutVisualPanel(gtx layout.Context, scopeKey string, panel hitl.
 							layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 								lbl := material.Body1(a.th, hitl.InterpolateTemplate(panel.Title, env))
 								lbl.Font.Weight = font.Bold
-								lbl.Color = darkPalette.Text
+								lbl.Color = uiPalette.Text
 								return lbl.Layout(gtx)
 							}),
 							layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
@@ -226,13 +227,13 @@ func (a *App) layoutVisualPanel(gtx layout.Context, scopeKey string, panel hitl.
 							return layout.Dimensions{}
 						}
 						lbl := material.Caption(a.th, hitl.InterpolateTemplate(panel.Subtitle, env))
-						lbl.Color = darkPalette.TextMuted
+						lbl.Color = uiPalette.TextMuted
 						return layout.Inset{Top: unit.Dp(2)}.Layout(gtx, lbl.Layout)
 					}),
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 						lbl := material.Caption(a.th, hintText)
-						lbl.Color = darkPalette.TextMuted
-						lbl.TextSize = unit.Sp(10.5)
+						lbl.Color = uiPalette.TextMuted
+						lbl.TextSize = unit.Sp(12.5)
 						return layout.Inset{Top: unit.Dp(3)}.Layout(gtx, lbl.Layout)
 					}),
 				)
@@ -278,13 +279,13 @@ func (a *App) layoutUINode(gtx layout.Context, rt *panelRuntime, env map[string]
 		return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Start}.Layout(gtx, children...)
 
 	case "card":
-		return fillRoundedCard(gtx, darkPalette.CardAlt, darkPalette.Border, unit.Dp(6), unit.Dp(10), func(gtx layout.Context) layout.Dimensions {
+		return fillRoundedCard(gtx, uiPalette.CardAlt, uiPalette.Border, unit.Dp(6), unit.Dp(10), func(gtx layout.Context) layout.Dimensions {
 			var parts []layout.FlexChild
 			if node.Title != "" {
 				parts = append(parts, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 					lbl := material.Body2(a.th, hitl.InterpolateTemplate(node.Title, env))
 					lbl.Font.Weight = font.SemiBold
-					lbl.Color = darkPalette.Text
+					lbl.Color = uiPalette.Text
 					return layout.Inset{Bottom: unit.Dp(6)}.Layout(gtx, lbl.Layout)
 				}))
 			}
@@ -303,9 +304,9 @@ func (a *App) layoutUINode(gtx layout.Context, rt *panelRuntime, env map[string]
 	case "text":
 		txt := hitl.InterpolateTemplate(node.Text, env)
 		lbl := material.Body2(a.th, txt)
-		lbl.Color = darkPalette.Text
+		lbl.Color = uiPalette.Text
 		if node.Tone == "muted" {
-			lbl.Color = darkPalette.TextMuted
+			lbl.Color = uiPalette.TextMuted
 		}
 		return lbl.Layout(gtx)
 
@@ -318,16 +319,20 @@ func (a *App) layoutUINode(gtx layout.Context, rt *panelRuntime, env map[string]
 		})
 
 	case "metric":
-		fg, bg := toneColors(node.Tone)
+		fg, _ := toneColors(node.Tone)
+		borderCol := uiPalette.Border
+		if node.Tone != "" {
+			borderCol = fg
+		}
 		valStr := resolveNodeValue(node.Value, env)
 		if node.Unit != "" {
 			valStr += " " + node.Unit
 		}
-		return fillRoundedCard(gtx, darkPalette.Surface, bg, unit.Dp(6), unit.Dp(10), func(gtx layout.Context) layout.Dimensions {
+		return fillRoundedCard(gtx, uiPalette.Bg, borderCol, unit.Dp(6), unit.Dp(10), func(gtx layout.Context) layout.Dimensions {
 			return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 					lbl := material.Caption(a.th, hitl.InterpolateTemplate(node.Label, env))
-					lbl.Color = darkPalette.TextMuted
+					lbl.Color = uiPalette.TextMuted
 					return lbl.Layout(gtx)
 				}),
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
@@ -343,23 +348,23 @@ func (a *App) layoutUINode(gtx layout.Context, rt *panelRuntime, env map[string]
 		return a.layoutTableNode(gtx, env, node)
 
 	case "diff":
-		return fillRoundedCard(gtx, darkPalette.Bg, darkPalette.Border, unit.Dp(6), unit.Dp(8), func(gtx layout.Context) layout.Dimensions {
+		return fillRoundedCard(gtx, uiPalette.Bg, uiPalette.Border, unit.Dp(6), unit.Dp(8), func(gtx layout.Context) layout.Dimensions {
 			children := make([]layout.FlexChild, 0, len(node.DiffLines))
 			for _, ln := range node.DiffLines {
 				line := ln
 				children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 					lbl := material.Caption(a.th, line)
-					lbl.Font.Typeface = "Go Mono"
-					lbl.TextSize = unit.Sp(11.5)
+					lbl.Font.Typeface = fonts.MonoTypeface
+					lbl.TextSize = unit.Sp(13)
 					switch {
 					case strings.HasPrefix(line, "+"):
-						lbl.Color = darkPalette.Good
+						lbl.Color = uiPalette.Good
 					case strings.HasPrefix(line, "-"):
-						lbl.Color = darkPalette.Danger
+						lbl.Color = uiPalette.Danger
 					case strings.HasPrefix(line, "@@"):
-						lbl.Color = darkPalette.Accent
+						lbl.Color = uiPalette.Accent
 					default:
-						lbl.Color = darkPalette.TextMuted
+						lbl.Color = uiPalette.TextMuted
 					}
 					return lbl.Layout(gtx)
 				}))
@@ -404,7 +409,7 @@ func (a *App) layoutTableNode(gtx layout.Context, env map[string]any, node hitl.
 				cols[i] = layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 					lbl := material.Caption(a.th, hitl.InterpolateTemplate(c, env))
 					lbl.Font.Weight = font.Bold
-					lbl.Color = darkPalette.Accent
+					lbl.Color = uiPalette.Accent
 					return layout.UniformInset(unit.Dp(4)).Layout(gtx, lbl.Layout)
 				})
 			}
@@ -419,7 +424,7 @@ func (a *App) layoutTableNode(gtx layout.Context, env map[string]any, node hitl.
 			return layout.Stack{}.Layout(gtx,
 				layout.Expanded(func(gtx layout.Context) layout.Dimensions {
 					if alt {
-						fillRect(gtx, gtx.Constraints.Min, darkPalette.Surface)
+						fillRect(gtx, gtx.Constraints.Min, uiPalette.CardAlt)
 					}
 					return layout.Dimensions{Size: gtx.Constraints.Min}
 				}),
@@ -429,7 +434,7 @@ func (a *App) layoutTableNode(gtx layout.Context, env map[string]any, node hitl.
 						c := cell
 						cols[i] = layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 							lbl := material.Caption(a.th, hitl.InterpolateTemplate(c, env))
-							lbl.Color = darkPalette.Text
+							lbl.Color = uiPalette.Text
 							return layout.UniformInset(unit.Dp(4)).Layout(gtx, lbl.Layout)
 						})
 					}
@@ -438,7 +443,7 @@ func (a *App) layoutTableNode(gtx layout.Context, env map[string]any, node hitl.
 			)
 		}))
 	}
-	return fillRoundedCard(gtx, darkPalette.Bg, darkPalette.Border, unit.Dp(6), unit.Dp(4), func(gtx layout.Context) layout.Dimensions {
+	return fillRoundedCard(gtx, uiPalette.Bg, uiPalette.Border, unit.Dp(6), unit.Dp(4), func(gtx layout.Context) layout.Dimensions {
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx, rows...)
 	})
 }
@@ -540,15 +545,15 @@ func (a *App) layoutSliderNode(gtx layout.Context, rt *panelRuntime, env map[str
 			return layout.Flex{Axis: layout.Horizontal, Spacing: layout.SpaceBetween, Alignment: layout.Middle}.Layout(gtx,
 				layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 					lbl := material.Caption(a.th, hitl.InterpolateTemplate(node.Label, env))
-					lbl.Color = darkPalette.Text
+					lbl.Color = uiPalette.Text
 					lbl.Font.Weight = font.SemiBold
 					return lbl.Layout(gtx)
 				}),
 				layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 					lbl := material.Caption(a.th, valLabel)
-					lbl.Color = darkPalette.Accent
-					lbl.Font.Typeface = "Go Mono"
+					lbl.Color = uiPalette.Accent
+					lbl.Font.Typeface = fonts.MonoTypeface
 					return lbl.Layout(gtx)
 				}),
 			)
@@ -556,7 +561,7 @@ func (a *App) layoutSliderNode(gtx layout.Context, rt *panelRuntime, env map[str
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 			gtx.Constraints.Min.X = gtx.Constraints.Max.X
 			s := material.Slider(a.th, sl)
-			s.Color = darkPalette.Accent
+			s.Color = uiPalette.Accent
 			return s.Layout(gtx)
 		}),
 	)
@@ -574,13 +579,13 @@ func (a *App) layoutToggleNode(gtx layout.Context, rt *panelRuntime, env map[str
 		rt.notifyStateChanged(gtx, env)
 	}
 	sw := material.Switch(a.th, tb, node.Label)
-	sw.Color.Enabled = darkPalette.Accent
+	sw.Color.Enabled = uiPalette.Accent
 	return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 		layout.Rigid(sw.Layout),
 		layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 			lbl := material.Body2(a.th, hitl.InterpolateTemplate(node.Label, env))
-			lbl.Color = darkPalette.Text
+			lbl.Color = uiPalette.Text
 			return lbl.Layout(gtx)
 		}),
 	)
@@ -592,7 +597,7 @@ func (a *App) layoutSelectNode(gtx layout.Context, rt *panelRuntime, env map[str
 	if node.Label != "" {
 		rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 			lbl := material.Caption(a.th, hitl.InterpolateTemplate(node.Label, env))
-			lbl.Color = darkPalette.TextMuted
+			lbl.Color = uiPalette.TextMuted
 			return layout.Inset{Bottom: unit.Dp(4)}.Layout(gtx, lbl.Layout)
 		}))
 	}
@@ -612,13 +617,14 @@ func (a *App) layoutSelectNode(gtx layout.Context, rt *panelRuntime, env map[str
 				cur = o.ID
 				rt.notifyStateChanged(gtx, env)
 			}
-			bg, border := darkPalette.Surface, darkPalette.Border
-			titleCol := darkPalette.Text
-			mark := "○"
-			if cur == o.ID {
-				bg, border = darkPalette.AccentSoft, darkPalette.Accent
-				titleCol = darkPalette.Accent
-				mark = "●"
+			selected := cur == o.ID
+			bg, border := uiPalette.Bg, uiPalette.Border
+			titleCol := uiPalette.Text
+			iconCol := uiPalette.TextMuted
+			if selected {
+				bg, border = uiPalette.AccentSoft, uiPalette.Accent
+				titleCol = uiPalette.Accent
+				iconCol = uiPalette.Accent
 			}
 			rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				return layout.Inset{Bottom: unit.Dp(4)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
@@ -626,18 +632,26 @@ func (a *App) layoutSelectNode(gtx layout.Context, rt *panelRuntime, env map[str
 						return fillRoundedCard(gtx, bg, border, unit.Dp(6), unit.Dp(7), func(gtx layout.Context) layout.Dimensions {
 							return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									lbl := material.Body2(a.th, mark+"  "+o.Label)
-									lbl.Font.Weight = font.SemiBold
-									lbl.Color = titleCol
-									return lbl.Layout(gtx)
+									return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+											return drawRadioIcon(gtx, selected, iconCol)
+										}),
+										layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
+										layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+											lbl := material.Body2(a.th, o.Label)
+											lbl.Font.Weight = font.SemiBold
+											lbl.Color = titleCol
+											return lbl.Layout(gtx)
+										}),
+									)
 								}),
 								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 									if o.Description == "" {
 										return layout.Dimensions{}
 									}
 									lbl := material.Caption(a.th, o.Description)
-									lbl.Color = darkPalette.TextMuted
-									return layout.Inset{Left: unit.Dp(16), Top: unit.Dp(2)}.Layout(gtx, lbl.Layout)
+									lbl.Color = uiPalette.TextMuted
+									return layout.Inset{Left: unit.Dp(22), Top: unit.Dp(2)}.Layout(gtx, lbl.Layout)
 								}),
 							)
 						})
@@ -660,9 +674,9 @@ func (a *App) layoutSelectNode(gtx layout.Context, rt *panelRuntime, env map[str
 			cur = o.ID
 			rt.notifyStateChanged(gtx, env)
 		}
-		fg, bg := darkPalette.Text, darkPalette.Surface
+		fg, bg := uiPalette.Text, uiPalette.Bg
 		if cur == o.ID {
-			fg, bg = darkPalette.Bg, darkPalette.Accent
+			fg, bg = uiPalette.OnSolid, uiPalette.Accent
 		}
 		btnChildren = append(btnChildren, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 			return drawActionButton(gtx, a.th, clk, o.Label, fg, bg)
@@ -700,7 +714,7 @@ func (a *App) layoutCheckboxGroupNode(gtx layout.Context, rt *panelRuntime, env 
 	if node.Label != "" {
 		rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 			lbl := material.Caption(a.th, hitl.InterpolateTemplate(node.Label, env))
-			lbl.Color = darkPalette.TextMuted
+			lbl.Color = uiPalette.TextMuted
 			return layout.Inset{Bottom: unit.Dp(4)}.Layout(gtx, lbl.Layout)
 		}))
 	}
@@ -714,14 +728,14 @@ func (a *App) layoutCheckboxGroupNode(gtx layout.Context, rt *panelRuntime, env 
 			mutated = true
 		}
 		cb := material.CheckBox(a.th, b, o.Label)
-		cb.Color = darkPalette.Accent
-		cb.IconColor = darkPalette.Accent
+		cb.Color = uiPalette.Accent
+		cb.IconColor = uiPalette.Accent
 		rows = append(rows, layout.Rigid(cb.Layout))
 		if o.Description != "" {
 			desc := o.Description
 			rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				lbl := material.Caption(a.th, desc)
-				lbl.Color = darkPalette.TextMuted
+				lbl.Color = uiPalette.TextMuted
 				return layout.Inset{Left: unit.Dp(28), Bottom: unit.Dp(4)}.Layout(gtx, lbl.Layout)
 			}))
 		}
@@ -744,14 +758,14 @@ func (a *App) layoutTextInputNode(gtx layout.Context, rt *panelRuntime, env map[
 				return layout.Dimensions{}
 			}
 			lbl := material.Caption(a.th, hitl.InterpolateTemplate(node.Label, env))
-			lbl.Color = darkPalette.TextMuted
+			lbl.Color = uiPalette.TextMuted
 			return layout.Inset{Bottom: unit.Dp(4)}.Layout(gtx, lbl.Layout)
 		}),
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			return fillRoundedCard(gtx, darkPalette.Bg, darkPalette.Border, unit.Dp(6), unit.Dp(6), func(gtx layout.Context) layout.Dimensions {
+			return fillRoundedCard(gtx, uiPalette.Bg, uiPalette.Border, unit.Dp(6), unit.Dp(6), func(gtx layout.Context) layout.Dimensions {
 				e := material.Editor(a.th, ed, node.Placeholder)
-				e.Color = darkPalette.Text
-				e.HintColor = darkPalette.TextMuted
+				e.Color = uiPalette.Text
+				e.HintColor = uiPalette.TextMuted
 				return e.Layout(gtx)
 			})
 		}),
@@ -800,19 +814,19 @@ func (a *App) layoutGraphNode(gtx layout.Context, rt *panelRuntime, env map[stri
 			return layout.Flex{Axis: layout.Horizontal, Spacing: layout.SpaceBetween, Alignment: layout.Middle}.Layout(gtx,
 				layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 					lbl := material.Caption(a.th, fmt.Sprintf("Flowchart (%d nodes) — drag to pan, scroll to zoom, click node to select", len(spec.Nodes)))
-					lbl.Color = darkPalette.TextMuted
+					lbl.Color = uiPalette.TextMuted
 					return lbl.Layout(gtx)
 				}),
 				layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					return drawActionButton(gtx, a.th, &cam.resetClick, "Reset view", darkPalette.Text, darkPalette.Surface)
+					return drawActionButton(gtx, a.th, &cam.resetClick, "Reset view", uiPalette.Text, uiPalette.Bg)
 				}),
 			)
 		}),
 		layout.Rigid(layout.Spacer{Height: unit.Dp(4)}.Layout),
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 			areaClip := clip.UniformRRect(image.Rect(0, 0, size.X, size.Y), gtx.Dp(unit.Dp(6))).Push(gtx.Ops)
-			paint.Fill(gtx.Ops, darkPalette.Bg)
+			paint.Fill(gtx.Ops, uiPalette.Bg)
 
 			// Register pointer hit area for pan, zoom, and node selection.
 			event.Op(gtx.Ops, cam)
@@ -897,16 +911,16 @@ func (a *App) layoutGraphNode(gtx layout.Context, rt *panelRuntime, env map[stri
 
 			// Draw cubic Bézier edges + arrowheads.
 			for _, le := range lay.Edges {
-				edgeCol := darkPalette.Border
+				edgeCol := uiPalette.GraphEdge
 				strokeW := float32(1.8)
 				if le.Edge.Highlight != "" {
 					if v, err := hitl.EvalExpr(le.Edge.Highlight, env); err == nil && truthy(v) {
-						edgeCol = darkPalette.Accent
+						edgeCol = uiPalette.Accent
 						strokeW = 2.8
 					}
 				}
 				if selectedID != "" && (le.Edge.From == selectedID || le.Edge.To == selectedID) {
-					edgeCol = darkPalette.Accent
+					edgeCol = uiPalette.Accent
 					strokeW = 2.6
 				}
 
@@ -928,8 +942,8 @@ func (a *App) layoutGraphNode(gtx layout.Context, rt *panelRuntime, env map[stri
 					lGtx := graphGtx
 					lGtx.Constraints = layout.Constraints{Max: image.Pt(110, 20)}
 					lbl := material.Caption(a.th, hitl.InterpolateTemplate(le.Edge.Label, env))
-					lbl.Color = darkPalette.TextMuted
-					lbl.TextSize = unit.Sp(10)
+					lbl.Color = uiPalette.TextMuted
+					lbl.TextSize = unit.Sp(11.5)
 					lbl.Layout(lGtx)
 					lblOff.Pop()
 				}
@@ -939,18 +953,18 @@ func (a *App) layoutGraphNode(gtx layout.Context, rt *panelRuntime, env map[stri
 			for _, ln := range lay.Nodes {
 				fg, bg := toneColors(ln.Node.Tone)
 				if ln.Node.Tone == "" {
-					fg, bg = darkPalette.Text, darkPalette.Card
+					fg, bg = uiPalette.Text, uiPalette.Card
 				}
-				borderCol := darkPalette.Border
+				borderCol := uiPalette.Border
 				borderW := float32(1.4)
 				if ln.Node.Highlight != "" {
 					if v, err := hitl.EvalExpr(ln.Node.Highlight, env); err == nil && truthy(v) {
-						borderCol = darkPalette.Warn
+						borderCol = uiPalette.Warn
 						borderW = 2.4
 					}
 				}
 				if selectedID != "" && ln.Node.ID == selectedID {
-					borderCol = darkPalette.Accent
+					borderCol = uiPalette.Accent
 					borderW = 2.6
 				}
 
@@ -967,6 +981,7 @@ func (a *App) layoutGraphNode(gtx layout.Context, rt *panelRuntime, env map[stri
 						lbl := material.Caption(a.th, hitl.InterpolateTemplate(ln.Node.Label, env))
 						lbl.Color = fg
 						lbl.Font.Weight = font.Bold
+						lbl.TextSize = unit.Sp(12.5)
 						lbl.MaxLines = 1
 						return lbl.Layout(gtx)
 					}),
@@ -975,8 +990,8 @@ func (a *App) layoutGraphNode(gtx layout.Context, rt *panelRuntime, env map[stri
 							return layout.Dimensions{}
 						}
 						lbl := material.Caption(a.th, hitl.InterpolateTemplate(ln.Node.Subtitle, env))
-						lbl.Color = darkPalette.TextMuted
-						lbl.TextSize = unit.Sp(10)
+						lbl.Color = uiPalette.TextMuted
+						lbl.TextSize = unit.Sp(11.5)
 						lbl.MaxLines = 1
 						return lbl.Layout(gtx)
 					}),
@@ -989,7 +1004,7 @@ func (a *App) layoutGraphNode(gtx layout.Context, rt *panelRuntime, env map[stri
 
 			// Outer border.
 			outerRR := clip.UniformRRect(image.Rect(0, 0, size.X, size.Y), gtx.Dp(unit.Dp(6)))
-			paint.FillShape(gtx.Ops, darkPalette.Border, clip.Stroke{Path: outerRR.Path(gtx.Ops), Width: 1}.Op())
+			paint.FillShape(gtx.Ops, uiPalette.Border, clip.Stroke{Path: outerRR.Path(gtx.Ops), Width: 1}.Op())
 			return layout.Dimensions{Size: size}
 		}),
 	)
@@ -1054,7 +1069,7 @@ func (a *App) layoutPlotNode(gtx layout.Context, env map[string]any, spec *hitl.
 		col    color.NRGBA
 		points []hitl.PlotPoint
 	}
-	seriesColors := []color.NRGBA{darkPalette.Accent, darkPalette.Good, darkPalette.Warn, darkPalette.Violet, darkPalette.Danger}
+	seriesColors := []color.NRGBA{uiPalette.Accent, uiPalette.Good, uiPalette.Warn, uiPalette.Violet, uiPalette.Danger}
 
 	var allSeries []resolvedSeries
 	minX, maxX := math.Inf(1), math.Inf(-1)
@@ -1160,14 +1175,14 @@ func (a *App) layoutPlotNode(gtx layout.Context, env map[string]any, spec *hitl.
 				legend = append(legend, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 					lbl := material.Caption(a.th, hitl.InterpolateTemplate(spec.Title, env))
 					lbl.Font.Weight = font.SemiBold
-					lbl.Color = darkPalette.Text
+					lbl.Color = uiPalette.Text
 					return layout.Inset{Right: unit.Dp(12)}.Layout(gtx, lbl.Layout)
 				}))
 			}
 			if spec.YLabel != "" {
 				legend = append(legend, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 					lbl := material.Caption(a.th, "Y: "+hitl.InterpolateTemplate(spec.YLabel, env))
-					lbl.Color = darkPalette.TextMuted
+					lbl.Color = uiPalette.TextMuted
 					return layout.Inset{Right: unit.Dp(10)}.Layout(gtx, lbl.Layout)
 				}))
 			}
@@ -1175,7 +1190,7 @@ func (a *App) layoutPlotNode(gtx layout.Context, env map[string]any, spec *hitl.
 				s := rs
 				legend = append(legend, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 					return layout.Inset{Right: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-						return drawPill(gtx, a.th, s.name, s.col, darkPalette.Surface)
+						return drawPill(gtx, a.th, s.name, s.col, uiPalette.CardAlt)
 					})
 				}))
 			}
@@ -1186,7 +1201,7 @@ func (a *App) layoutPlotNode(gtx layout.Context, env map[string]any, spec *hitl.
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 			rect := image.Rect(0, 0, w, h)
 			rr := clip.UniformRRect(rect, gtx.Dp(unit.Dp(6)))
-			paint.FillShape(gtx.Ops, darkPalette.Bg, rr.Op(gtx.Ops))
+			paint.FillShape(gtx.Ops, uiPalette.Bg, rr.Op(gtx.Ops))
 			plotClip := rr.Push(gtx.Ops)
 
 			// Gridlines and axes.
@@ -1196,7 +1211,7 @@ func (a *App) layoutPlotNode(gtx layout.Context, env map[string]any, spec *hitl.
 				gp.Begin(gtx.Ops)
 				gp.MoveTo(f32.Pt(padL, y))
 				gp.LineTo(f32.Pt(padL+plotW, y))
-				paint.FillShape(gtx.Ops, darkPalette.Border, clip.Stroke{Path: gp.End(), Width: 0.7}.Op())
+				paint.FillShape(gtx.Ops, uiPalette.Border, clip.Stroke{Path: gp.End(), Width: 0.7}.Op())
 			}
 
 			zeroY := mapY(0)
@@ -1249,16 +1264,16 @@ func (a *App) layoutPlotNode(gtx layout.Context, env map[string]any, spec *hitl.
 			}
 
 			// Axis range labels.
-			drawSmallTextAt(gtx, a.th, formatFloatTrim(maxY), 4, int(padT)-4, darkPalette.TextMuted)
-			drawSmallTextAt(gtx, a.th, formatFloatTrim(minY), 4, int(padT+plotH)-8, darkPalette.TextMuted)
-			drawSmallTextAt(gtx, a.th, formatFloatTrim(minX), int(padL), int(padT+plotH)+6, darkPalette.TextMuted)
-			drawSmallTextAt(gtx, a.th, formatFloatTrim(maxX), int(padL+plotW)-32, int(padT+plotH)+6, darkPalette.TextMuted)
+			drawSmallTextAt(gtx, a.th, formatFloatTrim(maxY), 4, int(padT)-4, uiPalette.TextMuted)
+			drawSmallTextAt(gtx, a.th, formatFloatTrim(minY), 4, int(padT+plotH)-8, uiPalette.TextMuted)
+			drawSmallTextAt(gtx, a.th, formatFloatTrim(minX), int(padL), int(padT+plotH)+6, uiPalette.TextMuted)
+			drawSmallTextAt(gtx, a.th, formatFloatTrim(maxX), int(padL+plotW)-32, int(padT+plotH)+6, uiPalette.TextMuted)
 			if spec.XLabel != "" {
-				drawSmallTextAt(gtx, a.th, hitl.InterpolateTemplate(spec.XLabel, env), int(padL+plotW/2)-24, int(padT+plotH)+6, darkPalette.TextMuted)
+				drawSmallTextAt(gtx, a.th, hitl.InterpolateTemplate(spec.XLabel, env), int(padL+plotW/2)-24, int(padT+plotH)+6, uiPalette.TextMuted)
 			}
 
 			plotClip.Pop()
-			paint.FillShape(gtx.Ops, darkPalette.Border, clip.Stroke{Path: rr.Path(gtx.Ops), Width: 1}.Op())
+			paint.FillShape(gtx.Ops, uiPalette.Border, clip.Stroke{Path: rr.Path(gtx.Ops), Width: 1}.Op())
 			return layout.Dimensions{Size: image.Pt(w, h)}
 		}),
 	)
@@ -1318,7 +1333,7 @@ func (a *App) layoutCanvasNode(gtx layout.Context, env map[string]any, spec *hit
 	}
 	rect := image.Rect(0, 0, w, h)
 	rr := clip.UniformRRect(rect, gtx.Dp(unit.Dp(6)))
-	paint.FillShape(gtx.Ops, darkPalette.Bg, rr.Op(gtx.Ops))
+	paint.FillShape(gtx.Ops, uiPalette.Bg, rr.Op(gtx.Ops))
 
 	st := clip.Rect(rect).Push(gtx.Ops)
 	tr := op.Affine(f32.AffineId().Scale(f32.Pt(0, 0), f32.Pt(scale, scale))).Push(gtx.Ops)
@@ -1387,7 +1402,7 @@ func (a *App) layoutCanvasNode(gtx layout.Context, env map[string]any, spec *hit
 			p.LineTo(f32.Pt(clampCanvasCoord(sh.X2), clampCanvasCoord(sh.Y2)))
 			col := strokeCol
 			if !hasStroke {
-				col = darkPalette.Accent
+				col = uiPalette.Accent
 			}
 			paint.FillShape(gtx.Ops, col, clip.Stroke{Path: p.End(), Width: sw}.Op())
 		case "bezier":
@@ -1401,7 +1416,7 @@ func (a *App) layoutCanvasNode(gtx layout.Context, env map[string]any, spec *hit
 			)
 			col := strokeCol
 			if !hasStroke {
-				col = darkPalette.Accent
+				col = uiPalette.Accent
 			}
 			paint.FillShape(gtx.Ops, col, clip.Stroke{Path: p.End(), Width: sw}.Op())
 		case "polygon":
@@ -1428,7 +1443,7 @@ func (a *App) layoutCanvasNode(gtx layout.Context, env map[string]any, spec *hit
 		case "text":
 			col := fillCol
 			if !hasFill {
-				col = darkPalette.Text
+				col = uiPalette.Text
 			}
 			drawSmallTextAt(canvasGtx, a.th, hitl.InterpolateTemplate(sh.Text, env), int(x), int(y), col)
 		}
@@ -1436,17 +1451,17 @@ func (a *App) layoutCanvasNode(gtx layout.Context, env map[string]any, spec *hit
 
 	tr.Pop()
 	st.Pop()
-	paint.FillShape(gtx.Ops, darkPalette.Border, clip.Stroke{Path: rr.Path(gtx.Ops), Width: 1}.Op())
+	paint.FillShape(gtx.Ops, uiPalette.Border, clip.Stroke{Path: rr.Path(gtx.Ops), Width: 1}.Op())
 	return layout.Dimensions{Size: image.Pt(w, h)}
 }
 
 func drawSmallTextAt(gtx layout.Context, th *material.Theme, s string, x, y int, col color.NRGBA) {
 	off := op.Offset(image.Pt(x, y)).Push(gtx.Ops)
 	c := gtx
-	c.Constraints = layout.Constraints{Max: image.Pt(240, 24)}
+	c.Constraints = layout.Constraints{Max: image.Pt(260, 28)}
 	lbl := material.Caption(th, s)
 	lbl.Color = col
-	lbl.TextSize = unit.Sp(10)
+	lbl.TextSize = unit.Sp(11.5)
 	lbl.Layout(c)
 	off.Pop()
 }

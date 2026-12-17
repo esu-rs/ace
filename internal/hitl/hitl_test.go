@@ -332,3 +332,116 @@ func TestExprPrecedenceEqualityValidationAndBoardAtomicity(t *testing.T) {
 		t.Fatal("expected invalid thought kind 'note' to be rejected")
 	}
 }
+
+func TestPlaceholderMigrationToDoneFirstStepAndFinishedAliasCanonicalization(t *testing.T) {
+	b := NewBoard()
+	b.StartTurn(1, "Inspect repo and image")
+
+	// Simulate baseline probe & narration performed on initial placeholder "step-1"
+	// before the model calls update_board with t1="done", t2="active", and trailing {id:"t4", title:"finished"}.
+	stInit := b.ActiveStep()
+	stInit.Narrations = append(stInit.Narrations, NarrationEntry{Kind: "narration", Text: "Baselined shell and repo."})
+	stInit.Tools = append(stInit.Tools, ToolCard{CallID: "c-base", ToolName: "shell", Summary: "git status", Status: "done"})
+
+	callerTasks := []TaskItem{
+		{ID: "t1", Title: "Baseline workspace", Status: TaskDone},
+		{ID: "t2", Title: "Inspect target image", Status: TaskActive},
+		{ID: "t3", Title: "Summarize findings", Status: TaskPending},
+		{ID: "t4", Title: "finished", Status: TaskPending},
+	}
+	flipped, err := b.ApplyUpdate(BoardUpdate{
+		Tasks:        callerTasks,
+		ActiveStepID: "t2",
+	})
+	if err != nil || !flipped {
+		t.Fatalf("expected step flip to t2, flipped=%v err=%v", flipped, err)
+	}
+	// Caller's slice must not be mutated in place.
+	if callerTasks[3].ID != "t4" || callerTasks[3].Title != "finished" {
+		t.Fatalf("ApplyUpdate mutated caller's Tasks slice: %+v", callerTasks[3])
+	}
+
+	tb := b.CurrentTurn()
+	if len(tb.Tasks) != 4 {
+		t.Fatalf("expected 4 tasks (t1, t2, t3, Finished) without duplicate finished row, got %d: %+v", len(tb.Tasks), tb.Tasks)
+	}
+	last := tb.Tasks[len(tb.Tasks)-1]
+	if last.ID != FinishedStepID || last.Title != "Finished" {
+		t.Fatalf("expected trailing 'finished' canonicalized to id=%q title=%q, got %+v", FinishedStepID, "Finished", last)
+	}
+
+	// Pre-update baseline work must migrate onto newly completed t1, leaving active t2 clean!
+	st1 := b.Step(1, "t1")
+	st2 := b.Step(1, "t2")
+	if st1 == nil || len(st1.Narrations) != 1 || len(st1.Tools) != 1 {
+		t.Fatalf("expected initial step-1 work migrated to newly completed t1, got %+v", st1)
+	}
+	if st2 == nil || len(st2.Narrations) != 0 || len(st2.Tools) != 0 {
+		t.Fatalf("expected active t2 to start clean without step-1 baseline work, got %+v", st2)
+	}
+
+	// Later update updating t2/t3 in Tasks while referencing the original alias ID "t4"
+	// (without re-sending t4 in Tasks) must also resolve "t4" to FinishedStepID.
+	flippedFin, err := b.ApplyUpdate(BoardUpdate{
+		Tasks: []TaskItem{
+			{ID: "t1", Title: "Baseline workspace", Status: TaskDone},
+			{ID: "t2", Title: "Inspect target image", Status: TaskDone},
+			{ID: "t3", Title: "Summarize findings", Status: TaskDone},
+		},
+		ActiveStepID:    "t4",
+		FinishedSummary: "All checks complete.",
+	})
+	if err != nil || !flippedFin || b.ActiveStepID != FinishedStepID {
+		t.Fatalf("expected alias ActiveStepID 't4' to resolve to %q, flipped=%v active=%q err=%v", FinishedStepID, flippedFin, b.ActiveStepID, err)
+	}
+	if fin := b.Step(1, FinishedStepID); fin == nil || fin.FinishedSummary != "All checks complete." {
+		t.Fatalf("expected summary recorded on Finished step, got %+v", fin)
+	}
+
+	// Verify chronological Order preservation across step migration when dst already has items.
+	b2 := NewBoard()
+	b2.StartTurn(1, "Chronological test")
+	initSnap := b2.ActiveStep()
+	initSnap.AppendNarration(NarrationEntry{Kind: "reasoning", Text: "R1"})
+	initSnap.AppendTool(ToolCard{CallID: "c1", ToolName: "shell", Summary: "cmd1", Status: "done"})
+	initSnap.AppendNarration(NarrationEntry{Kind: "reasoning", Text: "R2"})
+	initSnap.AppendTool(ToolCard{CallID: "c2", ToolName: "shell", Summary: "cmd2", Status: "done"})
+	if _, err := b2.ApplyUpdate(BoardUpdate{
+		Tasks:        []TaskItem{{ID: "s1", Title: "Step 1", Status: TaskDone}, {ID: "s2", Title: "Step 2", Status: TaskActive}},
+		ActiveStepID: "s2",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s1 := b2.Step(1, "s1")
+	if s1.Narrations[0].Order != 1 || s1.Tools[0].Order != 2 || s1.Narrations[1].Order != 3 || s1.Tools[1].Order != 4 {
+		t.Fatalf("expected migrated chronological orders [1,2,3,4], got narr=%+v tools=%+v", s1.Narrations, s1.Tools)
+	}
+
+	// Marking the outgoing active step Done without explicit ActiveStepID or next-step TaskActive
+	// must advance ActiveStepID to the next non-done step rather than staying stuck on a Done step,
+	// and trailing {id:"finish", title:"Finish"} must canonicalize to FinishedStepID.
+	b3 := NewBoard()
+	b3.StartTurn(1, "Auto-advance test")
+	if _, err := b3.ApplyUpdate(BoardUpdate{
+		Tasks: []TaskItem{
+			{ID: "a", Title: "Step A", Status: TaskActive},
+			{ID: "b", Title: "Step B", Status: TaskPending},
+			{ID: "finish", Title: "Finish", Status: TaskPending},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(b3.CurrentTurn().Tasks) != 3 || b3.CurrentTurn().Tasks[2].ID != FinishedStepID {
+		t.Fatalf("expected trailing 'finish' canonicalized to FinishedStepID, got %+v", b3.CurrentTurn().Tasks)
+	}
+	flippedAuto, err := b3.ApplyUpdate(BoardUpdate{
+		Tasks: []TaskItem{
+			{ID: "a", Title: "Step A", Status: TaskDone},
+			{ID: "b", Title: "Step B", Status: TaskPending},
+		},
+	})
+	if err != nil || !flippedAuto || b3.ActiveStepID != "b" || b3.Step(1, "b").Status != TaskActive {
+		t.Fatalf("expected marking active step 'a' done to auto-advance to 'b' (TaskActive), flipped=%v active=%q stepB=%+v err=%v",
+			flippedAuto, b3.ActiveStepID, b3.Step(1, "b"), err)
+	}
+}

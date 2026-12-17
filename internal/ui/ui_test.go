@@ -1,30 +1,45 @@
 package ui
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
+	"fmt"
+	"hash/crc32"
 	"image"
+	"image/color"
+	"image/png"
 	"io"
 	"math"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	"gioui.org/f32"
+	"gioui.org/font"
 	"gioui.org/io/input"
 	"gioui.org/io/key"
+	"gioui.org/io/pointer"
 	"gioui.org/layout"
 	"gioui.org/op"
+	"gioui.org/text"
 	"gioui.org/unit"
 	"gioui.org/widget"
 	"gioui.org/widget/material"
+	"golang.org/x/image/math/fixed"
 
 	"github.com/esu-rs/ace/internal/config"
 	"github.com/esu-rs/ace/internal/engine"
 	"github.com/esu-rs/ace/internal/hitl"
 	"github.com/esu-rs/ace/internal/provider"
 	"github.com/esu-rs/ace/internal/session"
+	"github.com/esu-rs/ace/internal/ui/fonts"
 )
 
 type noopClient struct{}
@@ -413,7 +428,7 @@ func TestVisualBoundsInPlaceResyncDecisionDraftRestoreAndAttachmentGuards(t *tes
 	var ed widget.Editor
 	var btn widget.Clickable
 	var sliderWidth, editorWidth, btnWidth int
-	_ = fillRoundedCard(gtx, darkPalette.Card, darkPalette.Border, unit.Dp(8), unit.Dp(10), func(gtx layout.Context) layout.Dimensions {
+	_ = fillRoundedCard(gtx, uiPalette.Card, uiPalette.Border, unit.Dp(8), unit.Dp(10), func(gtx layout.Context) layout.Dimensions {
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				gtx.Constraints.Min.X = gtx.Constraints.Max.X
@@ -422,14 +437,14 @@ func TestVisualBoundsInPlaceResyncDecisionDraftRestoreAndAttachmentGuards(t *tes
 				return d
 			}),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				d := fillRoundedCard(gtx, darkPalette.Bg, darkPalette.Border, unit.Dp(6), unit.Dp(6), func(gtx layout.Context) layout.Dimensions {
+				d := fillRoundedCard(gtx, uiPalette.Bg, uiPalette.Border, unit.Dp(6), unit.Dp(6), func(gtx layout.Context) layout.Dimensions {
 					return material.Editor(appUI.th, &ed, "").Layout(gtx)
 				})
 				editorWidth = d.Size.X
 				return d
 			}),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				d := drawActionButton(gtx, appUI.th, &btn, "Submit", darkPalette.Bg, darkPalette.Good)
+				d := drawActionButton(gtx, appUI.th, &btn, "Submit", uiPalette.OnSolid, uiPalette.Good)
 				btnWidth = d.Size.X
 				return d
 			}),
@@ -565,5 +580,623 @@ func TestVisualBoundsInPlaceResyncDecisionDraftRestoreAndAttachmentGuards(t *tes
 	})
 	if err != nil || svgPart.Kind != session.PartFile || svgPart.MIMEType != "image/svg+xml" {
 		t.Fatalf("expected SVG routed to PartFile with image/svg+xml, got %+v err=%v", svgPart, err)
+	}
+}
+
+func TestIBMPlexGlyphCoverageInlineImagePreviewAndEmptyStepCard(t *testing.T) {
+	col := fonts.Collection()
+	if len(col) != 7 {
+		t.Fatalf("expected 7 embedded IBM Plex font faces, got %d", len(col))
+	}
+
+	harnessDir := t.TempDir()
+	store, err := session.Create(harnessDir, "sess-ui-plex-img")
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng, err := engine.New(engine.Config{
+		WorkspaceDir:   t.TempDir(),
+		HarnessDir:     harnessDir,
+		MainModel:      "m",
+		MainEffort:     "low",
+		ReviewerModel:  "r",
+		ReviewerEffort: "low",
+		Client:         noopClient{},
+		Store:          store,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	appUI := NewApp(eng)
+	if appUI.th.Face != fonts.SansTypeface {
+		t.Fatalf("expected theme default face %q, got %q", fonts.SansTypeface, appUI.th.Face)
+	}
+
+	// 1. Every non-ASCII glyph retained as text in ace's UI chrome must resolve to a
+	// non-.notdef glyph index in both IBM Plex Sans and IBM Plex Mono (without relying on OS fonts).
+	strictShaper := text.NewShaper(text.NoSystemFonts(), text.WithCollection(col))
+	requiredRunes := []rune{'✓', '–', '—', '•', '×'}
+	for _, tf := range []font.Typeface{fonts.SansTypeface, fonts.MonoTypeface} {
+		for _, r := range requiredRunes {
+			strictShaper.LayoutString(text.Parameters{
+				Font:    font.Font{Typeface: tf, Weight: font.Normal},
+				PxPerEm: fixed.I(14),
+			}, string(r))
+			g, ok := strictShaper.NextGlyph()
+			if !ok || uint16(g.ID&0xffff) == 0 {
+				t.Fatalf("typeface %q missing required UI glyph %q (U+%04X)", tf, r, r)
+			}
+		}
+	}
+
+	// 2. Encode a valid 24x16 PNG and verify view_attachment cards auto-expand inline,
+	// cache the decoded paint.ImageOp across frames, and render empty completed steps cleanly.
+	var pngBuf bytes.Buffer
+	srcImg := image.NewNRGBA(image.Rect(0, 0, 24, 16))
+	for y := 0; y < 16; y++ {
+		for x := 0; x < 24; x++ {
+			srcImg.SetNRGBA(x, y, color.NRGBA{R: uint8(x * 10), G: uint8(y * 15), B: 200, A: 255})
+		}
+	}
+	if err := png.Encode(&pngBuf, srcImg); err != nil {
+		t.Fatal(err)
+	}
+	pngBytes := pngBuf.Bytes()
+
+	b := hitl.NewBoard()
+	b.StartTurn(1, "Inspect seahorse.png")
+	_, _ = b.ApplyUpdate(hitl.BoardUpdate{
+		Tasks: []hitl.TaskItem{
+			{ID: "t1", Title: "Empty step", Status: hitl.TaskDone},
+			{ID: "t2", Title: "Skipped step", Status: hitl.TaskSkipped},
+			{ID: "t3", Title: "View image", Status: hitl.TaskActive},
+			{ID: "t4", Title: "Pending step", Status: hitl.TaskPending},
+		},
+		ActiveStepID: "t3",
+	})
+	st3 := b.Step(1, "t3")
+	imgCard := hitl.ToolCard{
+		CallID:          "call-img-1",
+		ToolName:        "view_attachment",
+		Summary:         "view seahorse.png",
+		Status:          "done",
+		ReviewerVerdict: "allow",
+		Output:          "Loaded attachment seahorse.png (image/png).",
+		ImageMIME:       "image/png",
+		ImageBytes:      pngBytes,
+		ImageFilename:   "seahorse.png",
+	}
+	if !appUI.isToolExpanded(imgCard) {
+		t.Fatal("expected view_attachment image card to expand inline by default")
+	}
+	st3.Tools = []hitl.ToolCard{imgCard}
+
+	appUI.mu.Lock()
+	appUI.board = b
+	appUI.mu.Unlock()
+
+	var ops op.Ops
+	var router input.Router
+	render := func() layout.Dimensions {
+		ops.Reset()
+		gtx := layout.Context{
+			Ops:         &ops,
+			Source:      router.Source(),
+			Metric:      unit.Metric{PxPerDp: 1, PxPerSp: 1},
+			Constraints: layout.Exact(image.Pt(1380, 860)),
+		}
+		return appUI.layoutRoot(gtx)
+	}
+
+	dims := render()
+	if dims.Size.X != 1380 || dims.Size.Y != 860 {
+		t.Fatalf("unexpected root dimensions with inline image: %v", dims.Size)
+	}
+	firstCached := appUI.toolImages["call-img-1"]
+	if firstCached == nil || !firstCached.ready || firstCached.width != 24 || firstCached.height != 16 {
+		t.Fatalf("expected cached decoded 24x16 image op, got %+v", firstCached)
+	}
+	_ = render()
+	if appUI.toolImages["call-img-1"] != firstCached {
+		t.Fatal("expected resolveToolImage to reuse cachedToolImage pointer across frames")
+	}
+
+	// Render empty completed step t1 to exercise empty-step status card.
+	appUI.followLive = false
+	appUI.selectedTurnID = 1
+	appUI.selectedStepID = "t1"
+	dimsEmpty := render()
+	if dimsEmpty.Size.X != 1380 || dimsEmpty.Size.Y != 860 {
+		t.Fatalf("unexpected root dimensions on empty step: %v", dimsEmpty.Size)
+	}
+
+	// 3. Decompression-bomb guard: craft a minimal PNG IHDR header advertising 20000x20000
+	// (400 MP > 25 MP cap) and verify resolveToolImage skips full pixel allocation safely.
+	bombHdr := buildMinimalPNGHeader(20000, 20000)
+	bombEntry := appUI.resolveToolImage("call-bomb", bombHdr)
+	if bombEntry == nil || bombEntry.ready || !strings.Contains(bombEntry.errMsg, "exceeds") {
+		t.Fatalf("expected oversized PNG dimensions blocked by decompression-bomb cap, got %+v", bombEntry)
+	}
+
+	// 4. Chronological interleaving: reasoning traces, tool calls, visuals, narrations,
+	// and decisions must render strictly top-to-bottom in causal emission order rather than
+	// grouping all reasoning traces above all tool calls.
+	chronoStep := &hitl.StepSnapshot{TurnID: 2, StepID: "s1", Title: "Interleaved", Status: hitl.TaskActive}
+	chronoStep.AppendNarration(hitl.NarrationEntry{Kind: "reasoning", Text: "R1"})
+	chronoStep.AppendTool(hitl.ToolCard{CallID: "sh-1", ToolName: "shell", Summary: "cmd 1", Status: "done"})
+	chronoStep.AppendNarration(hitl.NarrationEntry{Kind: "reasoning", Text: "R2"})
+	chronoStep.UpsertVisual(hitl.VisualPanel{ID: "v-1", Title: "Chart", Root: hitl.UINode{Type: "text", Text: "hi"}})
+	chronoStep.AppendTool(hitl.ToolCard{CallID: "sh-2", ToolName: "shell", Summary: "cmd 2", Status: "done"})
+	chronoStep.AppendNarration(hitl.NarrationEntry{Kind: "narration", Text: "Final update"})
+	// In-place visual update must keep its original chronological slot between R2 and sh-2!
+	chronoStep.UpsertVisual(hitl.VisualPanel{ID: "v-1", Title: "Chart v2", Root: hitl.UINode{Type: "text", Text: "updated"}})
+
+	gotItems := appUI.collectOrderedStepItems(chronoStep)
+	var gotKinds []string
+	for _, it := range gotItems {
+		gotKinds = append(gotKinds, it.kind)
+	}
+	wantKinds := []string{
+		"reasoning#0",
+		"tool:sh-1",
+		"reasoning#1",
+		"visual:v-1",
+		"tool:sh-2",
+		"narration#2",
+	}
+	if !reflect.DeepEqual(gotKinds, wantKinds) {
+		t.Fatalf("expected chronological interleaving %v, got %v", wantKinds, gotKinds)
+	}
+}
+
+func buildMinimalPNGHeader(w, h uint32) []byte {
+	var buf bytes.Buffer
+	buf.Write([]byte("\x89PNG\r\n\x1a\n"))
+	var ihdr [13]byte
+	binary.BigEndian.PutUint32(ihdr[0:4], w)
+	binary.BigEndian.PutUint32(ihdr[4:8], h)
+	ihdr[8] = 8 // bit depth
+	ihdr[9] = 6 // RGBA
+	var lenBytes [4]byte
+	binary.BigEndian.PutUint32(lenBytes[:], uint32(len(ihdr)))
+	buf.Write(lenBytes[:])
+	crc := crc32.NewIEEE()
+	chunkType := []byte("IHDR")
+	buf.Write(chunkType)
+	_, _ = crc.Write(chunkType)
+	buf.Write(ihdr[:])
+	_, _ = crc.Write(ihdr[:])
+	var crcBytes [4]byte
+	binary.BigEndian.PutUint32(crcBytes[:], crc.Sum32())
+	buf.Write(crcBytes[:])
+	return buf.Bytes()
+}
+
+func TestComposerEnterSubmitsAndShiftEnterInsertsNewline(t *testing.T) {
+	harnessDir := t.TempDir()
+	store, err := session.Create(harnessDir, "sess-ui-enter-shift")
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng, err := engine.New(engine.Config{
+		WorkspaceDir:   t.TempDir(),
+		HarnessDir:     harnessDir,
+		MainModel:      "m",
+		MainEffort:     "low",
+		ReviewerModel:  "r",
+		ReviewerEffort: "low",
+		Client:         noopClient{},
+		Store:          store,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	appUI := NewApp(eng)
+
+	var ops op.Ops
+	var router input.Router
+	frame := func(focusComposer bool) {
+		ops.Reset()
+		gtx := layout.Context{
+			Ops:         &ops,
+			Source:      router.Source(),
+			Metric:      unit.Metric{PxPerDp: 1, PxPerSp: 1},
+			Constraints: layout.Exact(image.Pt(1200, 800)),
+		}
+		if focusComposer {
+			gtx.Execute(key.FocusCmd{Tag: &appUI.composer})
+		}
+		_ = appUI.layoutRoot(gtx)
+		router.Frame(gtx.Ops)
+	}
+
+	// Focus composer and seed initial line at the end of the buffer.
+	frame(true)
+	frame(false)
+	appUI.composer.Insert("line 1")
+
+	// Shift+Enter must insert a newline without submitting.
+	router.Queue(key.Event{Name: key.NameReturn, Modifiers: key.ModShift, State: key.Press})
+	frame(false)
+	appUI.composer.Insert("line 2")
+	if got := appUI.composer.Text(); got != "line 1\nline 2" {
+		t.Fatalf("expected Shift+Return to insert newline without submitting, got %q", got)
+	}
+
+	// Bare Enter must submit the multi-line message and clear the composer.
+	router.Queue(key.Event{Name: key.NameReturn, State: key.Press})
+	frame(false)
+	if got := appUI.composer.Text(); got != "" {
+		t.Fatalf("expected bare Return to submit and clear composer, remaining=%q", got)
+	}
+
+	eng.WaitIdle(2 * time.Second)
+	foundSubmitted := false
+	for _, rec := range store.Records() {
+		if rec.Kind == session.RecordItem && rec.Item != nil && rec.Item.Role == session.RoleUser {
+			if rec.Item.TextContent() == "line 1\nline 2" {
+				foundSubmitted = true
+			}
+		}
+	}
+	if !foundSubmitted {
+		t.Fatal("expected multi-line message 'line 1\\nline 2' persisted on bare Return submit")
+	}
+}
+
+func TestSmoothAutoFollowUpwardScrollDetachAndScrollToBottomButton(t *testing.T) {
+	harnessDir := t.TempDir()
+	store, err := session.Create(harnessDir, "sess-ui-smooth-scroll")
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng, err := engine.New(engine.Config{
+		WorkspaceDir:   t.TempDir(),
+		HarnessDir:     harnessDir,
+		MainModel:      "m",
+		MainEffort:     "low",
+		ReviewerModel:  "r",
+		ReviewerEffort: "low",
+		Client:         noopClient{},
+		Store:          store,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	appUI := NewApp(eng)
+
+	b := hitl.NewBoard()
+	b.StartTurn(1, "Stream long analysis")
+	st := b.Step(1, "step-1")
+	for i := 0; i < 36; i++ {
+		st.AppendNarration(hitl.NarrationEntry{
+			Kind: "narration",
+			Text: fmt.Sprintf("Paragraph **#%d** with enough vertical height to overflow the Middle viewport cleanly.", i+1),
+		})
+	}
+	appUI.mu.Lock()
+	appUI.board = b
+	appUI.mu.Unlock()
+
+	var ops op.Ops
+	var router input.Router
+	simNow := time.Date(2026, 12, 17, 1, 0, 0, 0, time.UTC)
+	stepFrame := func() {
+		simNow = simNow.Add(16 * time.Millisecond)
+		ops.Reset()
+		gtx := layout.Context{
+			Ops:         &ops,
+			Source:      router.Source(),
+			Now:         simNow,
+			Metric:      unit.Metric{PxPerDp: 1, PxPerSp: 1},
+			Constraints: layout.Exact(image.Pt(1380, 860)),
+		}
+		_ = appUI.layoutRoot(gtx)
+		router.Frame(gtx.Ops)
+	}
+
+	// Frame 1 starts at top (BeforeEnd == true while pinned to bottom).
+	stepFrame()
+	if !appUI.middlePinnedBottom {
+		t.Fatal("expected middlePinnedBottom=true initially")
+	}
+	if !appUI.middleList.Position.BeforeEnd {
+		t.Fatal("expected 36 blocks to overflow 860px viewport on frame 1")
+	}
+
+	// Advance frames and verify smooth multi-frame glide converges cleanly to !BeforeEnd.
+	framesToBottom := 0
+	for i := 0; i < 80 && appUI.middleList.Position.BeforeEnd; i++ {
+		stepFrame()
+		framesToBottom++
+	}
+	if appUI.middleList.Position.BeforeEnd {
+		t.Fatalf("expected smooth auto-follow to reach bottom within 80 frames, pos=%+v", appUI.middleList.Position)
+	}
+	if framesToBottom < 2 {
+		t.Fatalf("expected multi-frame smooth glide rather than single-frame snap, took %d frames", framesToBottom)
+	}
+
+	// Queue an intentional upward wheel scroll inside the Middle pane (X=600, Y=350).
+	router.Queue(pointer.Event{
+		Kind:     pointer.Scroll,
+		Source:   pointer.Mouse,
+		Position: f32.Pt(600, 350),
+		Scroll:   f32.Pt(0, -320),
+	})
+	for i := 0; i < 12; i++ {
+		stepFrame()
+	}
+	if appUI.middlePinnedBottom {
+		t.Fatal("expected upward wheel scroll to detach middlePinnedBottom immediately")
+	}
+	if !appUI.middleList.Position.BeforeEnd {
+		t.Fatalf("expected upward wheel scroll to move viewport above bottom, pos=%+v", appUI.middleList.Position)
+	}
+
+	// Appending new blocks while detached must NOT yank the user's scroll position to bottom.
+	detachedFirst := appUI.middleList.Position.First
+	detachedOffset := appUI.middleList.Position.Offset
+	for i := 0; i < 5; i++ {
+		st.AppendNarration(hitl.NarrationEntry{Kind: "narration", Text: "New streamed block while user reads history."})
+	}
+	for i := 0; i < 6; i++ {
+		stepFrame()
+	}
+	if appUI.middlePinnedBottom || !appUI.middleList.Position.BeforeEnd {
+		t.Fatal("expected detached scroll state preserved when new blocks arrive")
+	}
+	if appUI.middleList.Position.First != detachedFirst || appUI.middleList.Position.Offset != detachedOffset {
+		t.Fatalf("expected detached scroll offset unchanged (%d,%d), got (%d,%d)",
+			detachedFirst, detachedOffset, appUI.middleList.Position.First, appUI.middleList.Position.Offset)
+	}
+
+	// Click the floating SE down-arrow button to re-attach and glide back to bottom.
+	// Middle pane spans X in [0.22*1380, 0.76*1380] = [304, 1048], Middle list sits above composer;
+	// trigger scrollBottomBtn via Click() and verify re-attachment + smooth convergence to bottom.
+	appUI.scrollBottomBtn.Click()
+	for i := 0; i < 80; i++ {
+		stepFrame()
+		if appUI.middlePinnedBottom && !appUI.middleList.Position.BeforeEnd {
+			break
+		}
+	}
+	if !appUI.middlePinnedBottom || appUI.middleList.Position.BeforeEnd {
+		t.Fatalf("expected down-arrow button click to re-attach and reach bottom, pinned=%v pos=%+v",
+			appUI.middlePinnedBottom, appUI.middleList.Position)
+	}
+}
+
+func TestMarkdownParserAndNativePureGioRenderer(t *testing.T) {
+	sample := strings.Join([]string{
+		"Short answer: **inbound PQC is only enforceable at the nginx/OpenSSL layer — `Waitress` never terminates TLS.**",
+		"",
+		"## What the code *actually* does with TLS",
+		"",
+		"- **No Python file imports `ssl` or touches TLS.** Zero hits for `ssl_context`, `_preferred_kex`, or `after_request`.",
+		"  - Nested detail with ***bold italic***, **bold *and italic***, *italic **and bold***, and ~~legacy TLS 1.0~~.",
+		"- [x] Enforce TLS 1.3 + `X25519_MLKEM768`",
+		"- [ ] Split `/acs/media` VHost",
+		"",
+		"1. Check [Gio documentation](https://gioui.org/doc/architecture_(overview))",
+		"2. Multiply 2 * 3 * 4 without turning `3` italic, while _standalone underscore italic_ works.",
+		"",
+		"`design_docs/deployment.md` already has:",
+		"```nginx",
+		"ssl_protocols TLSv1.2 TLSv1.3;",
+		"ssl_ecdh_curve X25519MLKEM768:SecP384r1MLKEM1024:X25519;",
+		"```",
+		"",
+		"> **Note:** Hybrid ML-KEM is *preferred* by default.",
+		"",
+		"| Layer | Pipe in Code | Enforced? |",
+		"| :--- | :---: | ---: |",
+		"| nginx | `a | b` | **Yes** |",
+		"| Python | `c \\| d` | No |",
+		"",
+		"---",
+		"```go",
+		"// Unclosed streaming fence must still render as a code block",
+		"func streaming() {}",
+	}, "\n")
+
+	doc := parseMarkdown(sample)
+	if len(doc.Blocks) < 9 {
+		t.Fatalf("expected >= 9 parsed Markdown blocks, got %d: %+v", len(doc.Blocks), doc.Blocks)
+	}
+
+	// Verify intraword underscores in snake_case stay literal (not Italic) while _standalone_ is Italic.
+	snakeSpans := parseInlineSpans("vars ssl_protocols and _preferred_kex vs _real italic_ and 2 * 3 * 4")
+	foundItalic := false
+	for _, sp := range snakeSpans {
+		if strings.Contains(sp.Text, "ssl_protocols") && sp.Italic {
+			t.Fatalf("intraword snake_case 'ssl_protocols' must not become italic: %+v", snakeSpans)
+		}
+		if strings.Contains(sp.Text, "2 * 3 * 4") && sp.Italic {
+			t.Fatalf("arithmetic '2 * 3 * 4' must not become italic: %+v", snakeSpans)
+		}
+		if sp.Text == "real italic" && sp.Italic {
+			foundItalic = true
+		}
+	}
+	if !foundItalic {
+		t.Fatalf("expected '_real italic_' parsed as Italic, got %+v", snakeSpans)
+	}
+
+	// Verify nested **bold *and italic*** and `code` inside **bold**.
+	nested := parseInlineSpans("**bold `code` and *both***")
+	if len(nested) != 4 ||
+		!(nested[0].Bold && !nested[0].Code && !nested[0].Italic) ||
+		!(nested[1].Bold && nested[1].Code) ||
+		!(nested[3].Bold && nested[3].Italic && nested[3].Text == "both") {
+		t.Fatalf("unexpected nested inline spans: %+v", nested)
+	}
+
+	// Verify GFM pipe table preserved `a | b` inside backticks without splitting the cell.
+	var tbl *mdBlock
+	for i := range doc.Blocks {
+		if doc.Blocks[i].Kind == mdBlockTable {
+			tbl = &doc.Blocks[i]
+			break
+		}
+	}
+	if tbl == nil || len(tbl.TableHead) != 3 || len(tbl.TableRows) != 2 {
+		t.Fatalf("expected 3-col x 2-row GFM table, got %+v", tbl)
+	}
+	if len(tbl.TableRows[0]) != 3 || len(tbl.TableRows[0][1]) != 1 || !tbl.TableRows[0][1][0].Code || tbl.TableRows[0][1][0].Text != "a | b" {
+		t.Fatalf("expected backtick pipe cell `a | b` intact, got %+v", tbl.TableRows[0])
+	}
+
+	// Render across wide, narrow, and ultra-narrow widths to verify layout stability and AST cache reuse.
+	harnessDir := t.TempDir()
+	store, err := session.Create(harnessDir, "sess-ui-md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng, err := engine.New(engine.Config{
+		WorkspaceDir:   t.TempDir(),
+		HarnessDir:     harnessDir,
+		MainModel:      "m",
+		MainEffort:     "low",
+		ReviewerModel:  "r",
+		ReviewerEffort: "low",
+		Client:         noopClient{},
+		Store:          store,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	appUI := NewApp(eng)
+
+	var ops op.Ops
+	var router input.Router
+	for _, width := range []int{900, 220, 12} {
+		ops.Reset()
+		gtx := layout.Context{
+			Ops:         &ops,
+			Source:      router.Source(),
+			Metric:      unit.Metric{PxPerDp: 2, PxPerSp: 2},
+			Constraints: layout.Constraints{Max: image.Pt(width, 10_000)},
+		}
+		dims := appUI.layoutMarkdown(gtx, "test:md:1", sample, defaultMDTheme())
+		if dims.Size.X <= 0 || dims.Size.Y <= 0 {
+			t.Fatalf("expected positive Markdown dimensions at width=%d, got %v", width, dims.Size)
+		}
+	}
+	if _, cached := appUI.mdCache["test:md:1"]; !cached {
+		t.Fatal("expected parsed Markdown AST cached under key 'test:md:1'")
+	}
+
+	// Verify multi-span line shaping wraps strictly on UAX#14 word boundaries
+	// (never splitting ordinary words mid-word on line 1) while stripping leading
+	// fence indentation and ignoring 4-space-indented inner fences.
+	wrapGtx := layout.Context{
+		Ops:         &ops,
+		Source:      router.Source(),
+		Metric:      unit.Metric{PxPerDp: 1, PxPerSp: 1},
+		Constraints: layout.Constraints{Max: image.Pt(180, 1000)},
+	}
+	prose := "alpha bravo charlie delta echo foxtrot golf hotel"
+	ops.Reset()
+	_, fitRunes := appUI.shapeSingleLineSpan(wrapGtx, mdSpan{Text: prose}, unit.Sp(16), uiPalette.Text, 180, 0, true)
+	if fitRunes <= 0 || fitRunes >= len(prose) {
+		t.Fatalf("expected partial line fit on prose, got fitRunes=%d of %d", fitRunes, len(prose))
+	}
+	cutPrefix := prose[:runeIndexToByteOffset(prose, fitRunes)]
+	if !strings.HasSuffix(cutPrefix, " ") {
+		t.Fatalf("expected wrapped line break strictly at word boundary (ending in space), got mid-word split %q", cutPrefix)
+	}
+
+	indentedFence := "  ```go\n  x := 1\n      ```\n  return x\n  ```"
+	fencedDoc := parseMarkdown(indentedFence)
+	if len(fencedDoc.Blocks) != 1 || fencedDoc.Blocks[0].Kind != mdBlockCode {
+		t.Fatalf("expected single fenced code block, got %+v", fencedDoc.Blocks)
+	}
+	if want := "x := 1\n    ```\nreturn x"; fencedDoc.Blocks[0].CodeText != want {
+		t.Fatalf("expected stripped fence indent and inner 6-col fence preserved, got %q want %q", fencedDoc.Blocks[0].CodeText, want)
+	}
+}
+
+func TestBottomBarRollingTPSAndFileDropURIValidation(t *testing.T) {
+	harnessDir := t.TempDir()
+	workDir := t.TempDir()
+	store, err := session.Create(harnessDir, "sess-ui-tps-drop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng, err := engine.New(engine.Config{
+		WorkspaceDir:   workDir,
+		HarnessDir:     harnessDir,
+		MainModel:      "m",
+		MainEffort:     "high",
+		ReviewerModel:  "r",
+		ReviewerEffort: "low",
+		Client:         noopClient{},
+		Store:          store,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	appUI := NewApp(eng)
+
+	var ops op.Ops
+	var router input.Router
+	for _, tps := range []float64{0, 123.4} {
+		ops.Reset()
+		gtx := layout.Context{
+			Ops:         &ops,
+			Source:      router.Source(),
+			Metric:      unit.Metric{PxPerDp: 1, PxPerSp: 1},
+			Constraints: layout.Exact(image.Pt(1380, 48)),
+		}
+		dims := appUI.layoutBottomBar(gtx, engine.Telemetry{
+			MainModel:          "deepseek/deepseek-v4.1",
+			MainEffort:         "high",
+			ReviewerModel:      "openai/gpt-5-mini",
+			ReviewerEffort:     "low",
+			TokensPerSec:       tps,
+			CurrentInputTokens: 24_500,
+		}, true)
+		if dims.Size.X != 1380 || dims.Size.Y <= 0 {
+			t.Fatalf("unexpected bottom bar dimensions for tps=%v: %v", tps, dims.Size)
+		}
+	}
+
+	// Verify file:// URI drop accepts regular workspace PNGs (including literal "%20" in filename
+	// and file://localhost/... authority) without double-unescaping, and rejects ~/.ace_harness files.
+	validPath := filepath.Join(workDir, "drop 100%20zoom.png")
+	if err := os.WriteFile(validPath, []byte("\x89PNG\r\n\x1a\nfake"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	secretPath := filepath.Join(harnessDir, config.ConfigFileName)
+	if err := os.WriteFile(secretPath, []byte(`{"api_key":"sk-secret"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	toFileURI := func(host, p string) string {
+		slashed := filepath.ToSlash(p)
+		if runtime.GOOS == "windows" && len(slashed) >= 2 && slashed[1] == ':' {
+			slashed = "/" + slashed
+		}
+		u := url.URL{Scheme: "file", Host: host, Path: slashed}
+		return u.String()
+	}
+
+	uriList := toFileURI("localhost", validPath) + "\r\n" + toFileURI("", secretPath) + "\r\n"
+	appUI.handleComposerFileDrop(io.NopCloser(strings.NewReader(uriList)))
+
+	appUI.mu.Lock()
+	gotCount := len(appUI.pendingAttachments)
+	gotName := ""
+	if gotCount > 0 {
+		gotName = appUI.pendingAttachments[0].Filename
+	}
+	gotErr := appUI.attachErr
+	appUI.mu.Unlock()
+
+	if gotCount != 1 || gotName != "drop 100%20zoom.png" {
+		t.Fatalf("expected valid workspace PNG with literal '%%20' attached intact, got count=%d name=%q", gotCount, gotName)
+	}
+	if !strings.Contains(gotErr, "prohibited") {
+		t.Fatalf("expected protected ~/.ace_harness drop rejected with prohibited error, got %q", gotErr)
 	}
 }

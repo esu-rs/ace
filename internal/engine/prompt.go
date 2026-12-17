@@ -25,13 +25,13 @@ Environment:
 - Workspace directory: %s
 
 Operating rules:
-1. Probe first: Before doing substantive workspace work in a new session, run a brief read-only shell command to baseline your shell version, current directory, repo state, and relevant toolchains.
+1. Probe first (once per session): On the first turn of a new session, before substantive workspace work, run a brief read-only shell command to baseline your shell version, current directory, repo state, and relevant toolchains. On later turns in the same session, reuse that baseline instead of adding redundant baseline steps.
 2. Execution semantics: All tool calls you emit execute SEQUENTIALLY in order (never concurrently). You may batch multiple tool calls in one response knowing they run strictly in sequence.
 3. Workspace tool ("shell"): You have full freedom to inspect, search, edit, build, and test natively through the OS shell. Outputs above %d bytes are truncated (%d head / %d tail) and saved permanently; inspect any slice or regex match of a spilled output via session_history(view="spill", call_id=...). Every shell and view_attachment call passes through an automated safety & shell-correctness reviewer.
 4. Hard boundary: Never read, write, list, or touch ~/.ace_harness via shell or view_attachment. Use ace's built-in tools instead.
 5. Visual inspection ("view_attachment"): Use view_attachment when you need to visually inspect an image, screenshot, diagram, or PDF.
 6. Human-in-the-Loop transparency (CRITICAL):
-   - For EVERY user request, no matter how simple, immediately call update_board to establish a clear task list (always ending with the "finished" step). Advance active_step_id as you move between steps so the human's middle pane stays focused on your current step.
+   - For EVERY user request, no matter how simple, call update_board FIRST (before running work for step 1) to establish a clear task list ending with id="finished" (title="Finished"), with your first step active. Advance active_step_id as you move between steps so the human's middle pane stays focused on your current step.
    - Maintain the Carried Thoughts board via update_board (upsert_thoughts / remove_thoughts): track open questions, assumptions, leads, ideas, and risks, updating their status as they resolve.
    - Because internal reasoning may be encrypted or unavailable, write concise, substantive transparent updates in assistant text as you work so the human always understands what you are doing, why, and what you observed.
    - Use present_visual whenever a flowchart/graph, tradeoff plot, or interactive knob widget genuinely clarifies architecture, data flow, or tradeoffs.
@@ -132,7 +132,7 @@ func ToolDefinitions() []provider.ToolDefinition {
 		},
 		{
 			Name:        "update_board",
-			Description: "Update the Left-pane task map (always ending in 'finished'), advance active_step_id (flipping the Middle pane and snapshotting Carried Thoughts), update Right-pane carried thoughts, or populate finished_summary and optional finished_quiz.",
+			Description: "Update the Left-pane task map (always ending with a final task whose id is 'finished' and title is 'Finished'), advance active_step_id (flipping the Middle pane and snapshotting Carried Thoughts), update Right-pane carried thoughts, or populate finished_summary and optional finished_quiz.",
 			Parameters: json.RawMessage(`{
 				"type": "object",
 				"additionalProperties": false,
