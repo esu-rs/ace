@@ -1,0 +1,792 @@
+package hitl
+
+import (
+	"encoding/json"
+	"fmt"
+	"strings"
+)
+
+// TaskStatus tracks a task item in the Left pane map/timeline.
+type TaskStatus string
+
+const (
+	TaskPending TaskStatus = "pending"
+	TaskActive  TaskStatus = "active"
+	TaskDone    TaskStatus = "done"
+	TaskSkipped TaskStatus = "skipped"
+)
+
+const FinishedStepID = "finished"
+
+// TaskItem is one row in a request's Left-pane task list.
+type TaskItem struct {
+	ID          string     `json:"id"`
+	Title       string     `json:"title"`
+	Description string     `json:"description,omitempty"`
+	Status      TaskStatus `json:"status"`
+}
+
+// ThoughtKind categorizes an entry in the Right pane (Carried Thoughts).
+type ThoughtKind string
+
+const (
+	ThoughtQuestion   ThoughtKind = "question"
+	ThoughtAssumption ThoughtKind = "assumption"
+	ThoughtLead       ThoughtKind = "lead"
+	ThoughtIdea       ThoughtKind = "idea"
+	ThoughtRisk       ThoughtKind = "risk"
+)
+
+// ThoughtStatus tracks the lifecycle of a carried thought.
+type ThoughtStatus string
+
+const (
+	ThoughtOpen     ThoughtStatus = "open"
+	ThoughtResolved ThoughtStatus = "resolved"
+	ThoughtDropped  ThoughtStatus = "dropped"
+)
+
+// CarriedThought is one item in the Right-pane live mental-model board.
+type CarriedThought struct {
+	ID     string        `json:"id"`
+	Kind   ThoughtKind   `json:"kind"`
+	Text   string        `json:"text"`
+	Status ThoughtStatus `json:"status"`
+	Note   string        `json:"note,omitempty"`
+}
+
+// NarrationEntry captures one transparent update or collapsible reasoning block
+// inside a step's Middle pane.
+type NarrationEntry struct {
+	Kind string `json:"kind"` // "narration" | "reasoning" | "notice" | "compaction"
+	Text string `json:"text"`
+}
+
+// ToolCard summarizes a tool invocation inside a step's Middle pane.
+type ToolCard struct {
+	CallID               string `json:"call_id"`
+	ToolName             string `json:"tool_name"`
+	Arguments            string `json:"arguments"`
+	Summary              string `json:"summary"`
+	Status               string `json:"status"` // reviewing | awaiting_approval | running | done | rejected | denied | canceled | error
+	ReviewerVerdict      string `json:"reviewer_verdict,omitempty"`
+	ReviewerReason       string `json:"reviewer_reason,omitempty"`
+	ReviewerSuggestedFix string `json:"reviewer_suggested_fix,omitempty"`
+	FailClosed           bool   `json:"fail_closed,omitempty"`
+	ExitCode             int    `json:"exit_code,omitempty"`
+	Truncated            bool   `json:"truncated,omitempty"`
+	HasSpill             bool   `json:"has_spill,omitempty"`
+	Output               string `json:"output,omitempty"`
+}
+
+// QAPair records one pre-decision clarifying question and answer inside a decision card.
+type QAPair struct {
+	Question string `json:"question"`
+	Answer   string `json:"answer"`
+}
+
+// DecisionCard tracks a blocking decision_prompt rendered inside a step's Middle pane.
+type DecisionCard struct {
+	CallID    string         `json:"call_id"`
+	Spec      DecisionSpec   `json:"spec"`
+	QA        []QAPair       `json:"qa,omitempty"`
+	Pending   bool           `json:"pending"`
+	Submitted bool           `json:"submitted"`
+	Answers   map[string]any `json:"answers,omitempty"`
+	Note      string         `json:"note,omitempty"`
+}
+
+// StepSnapshot holds all Middle-pane and Right-pane state bound to one step
+// for live rendering and immutable time-travel inspection.
+type StepSnapshot struct {
+	TurnID           int              `json:"turn_id"`
+	StepID           string           `json:"step_id"`
+	Title            string           `json:"title"`
+	Description      string           `json:"description,omitempty"`
+	Status           TaskStatus       `json:"status"`
+	Narrations       []NarrationEntry `json:"narrations,omitempty"`
+	Tools            []ToolCard       `json:"tools,omitempty"`
+	Visuals          []VisualPanel    `json:"visuals,omitempty"`
+	Decisions        []DecisionCard   `json:"decisions,omitempty"`
+	FinishedSummary  string           `json:"finished_summary,omitempty"`
+	FinishedQuiz     *QuizSpec        `json:"finished_quiz,omitempty"`
+	ThoughtsSnapshot []CarriedThought `json:"thoughts_snapshot,omitempty"`
+}
+
+// TurnBoard groups all tasks and step snapshots belonging to one user request.
+type TurnBoard struct {
+	TurnID      int                      `json:"turn_id"`
+	UserRequest string                   `json:"user_request"`
+	Tasks       []TaskItem               `json:"tasks"`
+	Steps       map[string]*StepSnapshot `json:"steps"`
+}
+
+// BoardUpdate is the payload accepted by the update_board tool.
+type BoardUpdate struct {
+	Tasks           []TaskItem       `json:"tasks,omitempty"`
+	ActiveStepID    string           `json:"active_step_id,omitempty"`
+	UpsertThoughts  []CarriedThought `json:"upsert_thoughts,omitempty"`
+	RemoveThoughts  []string         `json:"remove_thoughts,omitempty"`
+	FinishedSummary string           `json:"finished_summary,omitempty"`
+	FinishedQuiz    *QuizSpec        `json:"finished_quiz,omitempty"`
+}
+
+// Board manages the complete multi-turn Left/Middle/Right state and time-travel snapshots.
+type Board struct {
+	Turns        []*TurnBoard     `json:"turns"`
+	ActiveTurnID int              `json:"active_turn_id"`
+	ActiveStepID string           `json:"active_step_id"`
+	LiveThoughts []CarriedThought `json:"live_thoughts"`
+}
+
+// NewBoard creates an empty workspace board.
+func NewBoard() *Board {
+	return &Board{}
+}
+
+// StartTurn begins a new user request, clearing the live Right pane (while
+// preserving all prior step snapshots verbatim) and creating an initial default
+// task + terminal Finished entry.
+func (b *Board) StartTurn(turnID int, userRequest string) *TurnBoard {
+	// Clear carried thoughts upon each new request; historical step snapshots keep theirs.
+	b.LiveThoughts = nil
+
+	initStep := TaskItem{
+		ID:          "step-1",
+		Title:       "Understand request & plan",
+		Description: "Analyze workspace context and establish the execution plan.",
+		Status:      TaskActive,
+	}
+	finStep := TaskItem{
+		ID:          FinishedStepID,
+		Title:       "Finished",
+		Description: "Summary and optional comprehension check.",
+		Status:      TaskPending,
+	}
+
+	tb := &TurnBoard{
+		TurnID:      turnID,
+		UserRequest: userRequest,
+		Tasks:       []TaskItem{initStep, finStep},
+		Steps: map[string]*StepSnapshot{
+			initStep.ID: {
+				TurnID:      turnID,
+				StepID:      initStep.ID,
+				Title:       initStep.Title,
+				Description: initStep.Description,
+				Status:      TaskActive,
+			},
+			finStep.ID: {
+				TurnID:      turnID,
+				StepID:      finStep.ID,
+				Title:       finStep.Title,
+				Description: finStep.Description,
+				Status:      TaskPending,
+			},
+		},
+	}
+	b.Turns = append(b.Turns, tb)
+	b.ActiveTurnID = turnID
+	b.ActiveStepID = initStep.ID
+	return tb
+}
+
+// CurrentTurn returns the active TurnBoard, if any.
+func (b *Board) CurrentTurn() *TurnBoard {
+	for i := len(b.Turns) - 1; i >= 0; i-- {
+		if b.Turns[i].TurnID == b.ActiveTurnID {
+			return b.Turns[i]
+		}
+	}
+	if len(b.Turns) > 0 {
+		return b.Turns[len(b.Turns)-1]
+	}
+	return nil
+}
+
+// Step returns the StepSnapshot for (turnID, stepID), if found.
+func (b *Board) Step(turnID int, stepID string) *StepSnapshot {
+	for _, tb := range b.Turns {
+		if tb.TurnID == turnID {
+			return tb.Steps[stepID]
+		}
+	}
+	return nil
+}
+
+// ActiveStep returns the currently live StepSnapshot.
+func (b *Board) ActiveStep() *StepSnapshot {
+	return b.Step(b.ActiveTurnID, b.ActiveStepID)
+}
+
+// ApplyUpdate applies an update_board tool call to the active turn, enforcing
+// that the Finished terminator always sits at the bottom and snapshotting the
+// Right pane across step transitions.
+func (b *Board) ApplyUpdate(upd BoardUpdate) (stepFlipped bool, err error) {
+	tb := b.CurrentTurn()
+	if tb == nil {
+		return false, fmt.Errorf("no active turn to update")
+	}
+
+	// Pre-validate quiz and active_step_id BEFORE mutating any board state so a
+	// rejected update leaves Board completely untouched.
+	var validatedQuiz *QuizSpec
+	if upd.FinishedQuiz != nil {
+		qCopy := cloneQuizSpec(*upd.FinishedQuiz)
+		if err := ValidateQuizSpec(&qCopy); err != nil {
+			return false, fmt.Errorf("invalid finished_quiz: %w", err)
+		}
+		validatedQuiz = &qCopy
+	}
+
+	requestedActive := strings.TrimSpace(upd.ActiveStepID)
+	if strings.EqualFold(requestedActive, FinishedStepID) {
+		requestedActive = FinishedStepID
+	}
+	if requestedActive != "" && requestedActive != FinishedStepID {
+		if len(upd.Tasks) == 0 {
+			if _, ok := tb.Steps[requestedActive]; !ok {
+				return false, fmt.Errorf("unknown active_step_id %q", upd.ActiveStepID)
+			}
+		} else {
+			found := false
+			for _, t := range upd.Tasks {
+				if strings.TrimSpace(t.ID) == requestedActive {
+					found = true
+					break
+				}
+			}
+			if !found {
+				for _, existing := range tb.Tasks {
+					if existing.Status == TaskDone && existing.ID == requestedActive {
+						found = true
+						break
+					}
+				}
+			}
+			if !found {
+				return false, fmt.Errorf("active_step_id %q does not match any task in tasks", upd.ActiveStepID)
+			}
+		}
+	}
+
+	prevActive := b.ActiveStepID
+	// Snapshot the outgoing step's Right pane before mutating thoughts/tasks.
+	if prev := tb.Steps[prevActive]; prev != nil {
+		prev.ThoughtsSnapshot = cloneThoughts(b.LiveThoughts)
+	}
+
+	// Apply carried-thought mutations first so the newly active step inherits them.
+	if len(upd.RemoveThoughts) > 0 {
+		removeSet := make(map[string]bool, len(upd.RemoveThoughts))
+		for _, id := range upd.RemoveThoughts {
+			removeSet[id] = true
+		}
+		kept := b.LiveThoughts[:0]
+		for _, th := range b.LiveThoughts {
+			if !removeSet[th.ID] {
+				kept = append(kept, th)
+			}
+		}
+		b.LiveThoughts = kept
+	}
+	for _, th := range upd.UpsertThoughts {
+		th.ID = strings.TrimSpace(th.ID)
+		th.Text = strings.TrimSpace(th.Text)
+		if th.ID == "" || th.Text == "" {
+			continue
+		}
+		if th.Kind == "" {
+			th.Kind = ThoughtLead
+		}
+		if th.Status == "" {
+			th.Status = ThoughtOpen
+		}
+		updated := false
+		for i := range b.LiveThoughts {
+			if b.LiveThoughts[i].ID == th.ID {
+				b.LiveThoughts[i] = th
+				updated = true
+				break
+			}
+		}
+		if !updated {
+			b.LiveThoughts = append(b.LiveThoughts, th)
+		}
+	}
+
+	// Update task list while keeping completed steps immutable and Finished at the end.
+	if len(upd.Tasks) > 0 {
+		doneLocked := make(map[string]TaskItem)
+		for _, existing := range tb.Tasks {
+			if existing.Status == TaskDone && existing.ID != FinishedStepID {
+				doneLocked[existing.ID] = existing
+			}
+		}
+
+		var nextTasks []TaskItem
+		seen := make(map[string]bool)
+		var finishedTask *TaskItem
+
+		// Preserve already-completed steps in order first if omitted by caller.
+		for _, existing := range tb.Tasks {
+			if existing.Status == TaskDone && existing.ID != FinishedStepID {
+				found := false
+				for _, cand := range upd.Tasks {
+					if cand.ID == existing.ID {
+						found = true
+						break
+					}
+				}
+				if !found {
+					nextTasks = append(nextTasks, existing)
+					seen[existing.ID] = true
+				}
+			}
+		}
+
+		for _, t := range upd.Tasks {
+			t.ID = strings.TrimSpace(t.ID)
+			if t.ID == "" || seen[t.ID] {
+				continue
+			}
+			if t.Status == "" {
+				t.Status = TaskPending
+			}
+			if strings.EqualFold(t.ID, FinishedStepID) {
+				t.ID = FinishedStepID
+				if t.Title == "" {
+					t.Title = "Finished"
+				}
+				cp := t
+				finishedTask = &cp
+				continue
+			}
+			if locked, isLocked := doneLocked[t.ID]; isLocked {
+				t = locked
+			}
+			seen[t.ID] = true
+			nextTasks = append(nextTasks, t)
+		}
+
+		if finishedTask == nil {
+			ft := TaskItem{
+				ID:          FinishedStepID,
+				Title:       "Finished",
+				Description: "Summary and optional comprehension check.",
+				Status:      TaskPending,
+			}
+			if existingFin, ok := tb.Steps[FinishedStepID]; ok {
+				ft.Status = existingFin.Status
+				if existingFin.Description != "" {
+					ft.Description = existingFin.Description
+				}
+			}
+			finishedTask = &ft
+		}
+		nextTasks = append(nextTasks, *finishedTask)
+		tb.Tasks = nextTasks
+
+		// Sync StepSnapshots map.
+		inTasks := make(map[string]bool, len(tb.Tasks))
+		for _, t := range tb.Tasks {
+			inTasks[t.ID] = true
+			snap, ok := tb.Steps[t.ID]
+			if !ok {
+				snap = &StepSnapshot{
+					TurnID: tb.TurnID,
+					StepID: t.ID,
+				}
+				tb.Steps[t.ID] = snap
+			}
+			if snap.Status != TaskDone || t.ID == FinishedStepID {
+				snap.Title = t.Title
+				snap.Description = t.Description
+				snap.Status = t.Status
+			}
+		}
+		// Determine which task is taking over as active before migrating any replaced placeholder step.
+		targetActive := b.ActiveStepID
+		if requestedActive != "" && inTasks[requestedActive] {
+			targetActive = requestedActive
+		} else {
+			foundExplicitActive := false
+			for _, t := range tb.Tasks {
+				if t.Status == TaskActive {
+					targetActive = t.ID
+					foundExplicitActive = true
+					break
+				}
+			}
+			if !foundExplicitActive && !inTasks[targetActive] {
+				for _, t := range tb.Tasks {
+					if t.Status != TaskDone && t.Status != TaskSkipped {
+						targetActive = t.ID
+						break
+					}
+				}
+				if !inTasks[targetActive] && len(tb.Tasks) > 0 {
+					targetActive = tb.Tasks[len(tb.Tasks)-1].ID
+				}
+			}
+		}
+		b.ActiveStepID = targetActive
+
+		if !inTasks[prevActive] && prevActive != targetActive {
+			// Migrate any narrations, tool cards, visuals, or decisions recorded on an
+			// outgoing placeholder step (such as initial "step-1") before it was replaced
+			// by custom task IDs so zero user-visible work vanishes.
+			if oldSnap := tb.Steps[prevActive]; oldSnap != nil {
+				if targetSnap := tb.Steps[targetActive]; targetSnap != nil {
+					if len(oldSnap.Narrations) > 0 {
+						targetSnap.Narrations = append(append([]NarrationEntry(nil), oldSnap.Narrations...), targetSnap.Narrations...)
+					}
+					if len(oldSnap.Tools) > 0 {
+						targetSnap.Tools = append(append([]ToolCard(nil), oldSnap.Tools...), targetSnap.Tools...)
+					}
+					if len(oldSnap.Visuals) > 0 {
+						migratedVis := make([]VisualPanel, len(oldSnap.Visuals))
+						for vi, vp := range oldSnap.Visuals {
+							migratedVis[vi] = cloneVisualPanel(vp)
+						}
+						targetSnap.Visuals = append(migratedVis, targetSnap.Visuals...)
+					}
+					if len(oldSnap.Decisions) > 0 {
+						migratedDec := make([]DecisionCard, len(oldSnap.Decisions))
+						for di, dc := range oldSnap.Decisions {
+							migratedDec[di] = cloneDecisionCard(dc)
+						}
+						targetSnap.Decisions = append(migratedDec, targetSnap.Decisions...)
+					}
+				}
+			}
+		}
+		// Purge any removed non-done steps from tb.Steps so ghost step IDs never persist.
+		for stepID := range tb.Steps {
+			if !inTasks[stepID] {
+				delete(tb.Steps, stepID)
+			}
+		}
+	}
+
+	// Determine active step.
+	newActive := requestedActive
+	if newActive == "" {
+		for _, t := range tb.Tasks {
+			if t.Status == TaskActive {
+				newActive = t.ID
+				break
+			}
+		}
+		if newActive == "" && b.ActiveStepID != "" {
+			if cur := tb.Steps[b.ActiveStepID]; cur != nil && cur.Status == TaskPending {
+				newActive = b.ActiveStepID
+			}
+		}
+	}
+	if newActive != "" {
+		if _, exists := tb.Steps[newActive]; exists {
+			b.ActiveStepID = newActive
+			for i := range tb.Tasks {
+				id := tb.Tasks[i].ID
+				if id == newActive {
+					if tb.Tasks[i].Status != TaskDone && tb.Tasks[i].Status != TaskSkipped {
+						tb.Tasks[i].Status = TaskActive
+					}
+					if s := tb.Steps[newActive]; s != nil && s.Status != TaskDone && s.Status != TaskSkipped {
+						s.Status = TaskActive
+					}
+				} else if tb.Tasks[i].Status == TaskActive {
+					// Only auto-complete the outgoing prevActive step; demote any accidentally
+					// duplicated future TaskActive items back to TaskPending rather than locking them Done.
+					nextStatus := TaskPending
+					if id == prevActive {
+						nextStatus = TaskDone
+					}
+					tb.Tasks[i].Status = nextStatus
+					if s := tb.Steps[id]; s != nil {
+						s.Status = nextStatus
+					}
+				}
+			}
+		}
+	}
+
+	if upd.FinishedSummary != "" || validatedQuiz != nil {
+		if fin := tb.Steps[FinishedStepID]; fin != nil {
+			if upd.FinishedSummary != "" {
+				fin.FinishedSummary = upd.FinishedSummary
+			}
+			if validatedQuiz != nil {
+				fin.FinishedQuiz = validatedQuiz
+			}
+		}
+	}
+
+	// Always snapshot LiveThoughts onto the current active step.
+	if cur := tb.Steps[b.ActiveStepID]; cur != nil {
+		cur.ThoughtsSnapshot = cloneThoughts(b.LiveThoughts)
+	}
+
+	return b.ActiveStepID != prevActive, nil
+}
+
+// MarkTurnFinished transitions the active turn cleanly to the Finished step.
+func (b *Board) MarkTurnFinished(summary string, quiz *QuizSpec) {
+	tb := b.CurrentTurn()
+	if tb == nil {
+		return
+	}
+	if cur := tb.Steps[b.ActiveStepID]; cur != nil {
+		cur.ThoughtsSnapshot = cloneThoughts(b.LiveThoughts)
+	}
+	for i := range tb.Tasks {
+		if tb.Tasks[i].ID == FinishedStepID {
+			tb.Tasks[i].Status = TaskDone
+		} else if tb.Tasks[i].Status == TaskActive {
+			tb.Tasks[i].Status = TaskDone
+		}
+		if s := tb.Steps[tb.Tasks[i].ID]; s != nil {
+			s.Status = tb.Tasks[i].Status
+		}
+	}
+	if fin := tb.Steps[FinishedStepID]; fin != nil {
+		fin.Status = TaskDone
+		if strings.TrimSpace(summary) != "" {
+			fin.FinishedSummary = summary
+		}
+		if quiz != nil {
+			qCopy := cloneQuizSpec(*quiz)
+			fin.FinishedQuiz = &qCopy
+		}
+		fin.ThoughtsSnapshot = cloneThoughts(b.LiveThoughts)
+	}
+	b.ActiveStepID = FinishedStepID
+}
+
+// Clone returns a fast, allocation-safe deep copy of Board without JSON
+// round-trip overhead so streaming deltas can snapshot cheaply.
+func (b *Board) Clone() *Board {
+	if b == nil {
+		return NewBoard()
+	}
+	cp := &Board{
+		ActiveTurnID: b.ActiveTurnID,
+		ActiveStepID: b.ActiveStepID,
+		LiveThoughts: cloneThoughts(b.LiveThoughts),
+	}
+	if len(b.Turns) > 0 {
+		cp.Turns = make([]*TurnBoard, len(b.Turns))
+		for i, tb := range b.Turns {
+			if tb == nil {
+				continue
+			}
+			tCopy := &TurnBoard{
+				TurnID:      tb.TurnID,
+				UserRequest: tb.UserRequest,
+				Tasks:       append([]TaskItem(nil), tb.Tasks...),
+				Steps:       make(map[string]*StepSnapshot, len(tb.Steps)),
+			}
+			for k, st := range tb.Steps {
+				if st == nil {
+					continue
+				}
+				sCopy := *st
+				if len(st.Narrations) > 0 {
+					sCopy.Narrations = append([]NarrationEntry(nil), st.Narrations...)
+				}
+				if len(st.Tools) > 0 {
+					sCopy.Tools = append([]ToolCard(nil), st.Tools...)
+				}
+				if len(st.Visuals) > 0 {
+					sCopy.Visuals = make([]VisualPanel, len(st.Visuals))
+					for vi, vp := range st.Visuals {
+						sCopy.Visuals[vi] = cloneVisualPanel(vp)
+					}
+				}
+				if len(st.Decisions) > 0 {
+					sCopy.Decisions = make([]DecisionCard, len(st.Decisions))
+					for di, dc := range st.Decisions {
+						sCopy.Decisions[di] = cloneDecisionCard(dc)
+					}
+				}
+				if st.FinishedQuiz != nil {
+					qCopy := cloneQuizSpec(*st.FinishedQuiz)
+					sCopy.FinishedQuiz = &qCopy
+				}
+				sCopy.ThoughtsSnapshot = cloneThoughts(st.ThoughtsSnapshot)
+				tCopy.Steps[k] = &sCopy
+			}
+			cp.Turns[i] = tCopy
+		}
+	}
+	return cp
+}
+
+func cloneVisualPanel(vp VisualPanel) VisualPanel {
+	out := vp
+	if vp.State != nil {
+		out.State = cloneAnyMap(vp.State)
+	}
+	if vp.Computed != nil {
+		out.Computed = make(map[string]string, len(vp.Computed))
+		for k, v := range vp.Computed {
+			out.Computed[k] = v
+		}
+	}
+	out.Root = cloneUINode(vp.Root)
+	return out
+}
+
+func cloneUINode(n UINode) UINode {
+	out := n
+	if len(n.Options) > 0 {
+		out.Options = append([]Option(nil), n.Options...)
+	}
+	if len(n.Columns) > 0 {
+		out.Columns = append([]string(nil), n.Columns...)
+	}
+	if len(n.Rows) > 0 {
+		out.Rows = make([][]string, len(n.Rows))
+		for i, r := range n.Rows {
+			out.Rows[i] = append([]string(nil), r...)
+		}
+	}
+	if len(n.DiffLines) > 0 {
+		out.DiffLines = append([]string(nil), n.DiffLines...)
+	}
+	if n.Graph != nil {
+		g := *n.Graph
+		g.Nodes = append([]GraphNode(nil), g.Nodes...)
+		g.Edges = append([]GraphEdge(nil), g.Edges...)
+		out.Graph = &g
+	}
+	if n.Plot != nil {
+		p := *n.Plot
+		p.Series = make([]PlotSeries, len(p.Series))
+		for i, s := range n.Plot.Series {
+			sCopy := s
+			sCopy.Points = append([]PlotPoint(nil), s.Points...)
+			p.Series[i] = sCopy
+		}
+		out.Plot = &p
+	}
+	if n.Canvas != nil {
+		c := *n.Canvas
+		c.Shapes = make([]CanvasShape, len(c.Shapes))
+		for i, sh := range n.Canvas.Shapes {
+			shCopy := sh
+			shCopy.Points = append([][2]float64(nil), sh.Points...)
+			c.Shapes[i] = shCopy
+		}
+		out.Canvas = &c
+	}
+	if len(n.Children) > 0 {
+		out.Children = make([]UINode, len(n.Children))
+		for i, ch := range n.Children {
+			out.Children[i] = cloneUINode(ch)
+		}
+	}
+	return out
+}
+
+// CloneDecisionCard returns a deep copy of dc without JSON round-trip type loss.
+func CloneDecisionCard(dc DecisionCard) DecisionCard {
+	return cloneDecisionCard(dc)
+}
+
+func cloneDecisionCard(dc DecisionCard) DecisionCard {
+	out := dc
+	if len(dc.QA) > 0 {
+		out.QA = append([]QAPair(nil), dc.QA...)
+	}
+	if dc.Answers != nil {
+		out.Answers = cloneAnyMap(dc.Answers)
+	}
+	if dc.Spec.Visual != nil {
+		v := cloneVisualPanel(*dc.Spec.Visual)
+		out.Spec.Visual = &v
+	}
+	if len(dc.Spec.Questions) > 0 {
+		out.Spec.Questions = make([]DecisionQuestion, len(dc.Spec.Questions))
+		for i, q := range dc.Spec.Questions {
+			qCopy := q
+			qCopy.Options = append([]Option(nil), q.Options...)
+			qCopy.Default = cloneAnyValue(q.Default)
+			out.Spec.Questions[i] = qCopy
+		}
+	}
+	return out
+}
+
+func cloneQuizSpec(q QuizSpec) QuizSpec {
+	out := q
+	if len(q.Questions) > 0 {
+		out.Questions = make([]QuizQuestion, len(q.Questions))
+		for i, qq := range q.Questions {
+			qqCopy := qq
+			qqCopy.Options = append([]Option(nil), qq.Options...)
+			out.Questions[i] = qqCopy
+		}
+	}
+	return out
+}
+
+// CloneAnyMap returns a recursive deep copy of a JSON-like state/answers map.
+func CloneAnyMap(m map[string]any) map[string]any {
+	return cloneAnyMap(m)
+}
+
+func cloneAnyMap(m map[string]any) map[string]any {
+	if m == nil {
+		return nil
+	}
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		out[k] = cloneAnyValue(v)
+	}
+	return out
+}
+
+func cloneAnyValue(v any) any {
+	switch tv := v.(type) {
+	case map[string]any:
+		return cloneAnyMap(tv)
+	case map[string]bool:
+		mb := make(map[string]bool, len(tv))
+		for mk, mv := range tv {
+			mb[mk] = mv
+		}
+		return mb
+	case []string:
+		return append([]string(nil), tv...)
+	case []float64:
+		return append([]float64(nil), tv...)
+	case []any:
+		cp := make([]any, len(tv))
+		for i, elem := range tv {
+			cp[i] = cloneAnyValue(elem)
+		}
+		return cp
+	default:
+		return v
+	}
+}
+
+// CloneJSON serializes a deep snapshot of Board for durable session logging.
+func (b *Board) CloneJSON() (json.RawMessage, error) {
+	raw, err := json.Marshal(b)
+	if err != nil {
+		return nil, err
+	}
+	return raw, nil
+}
+
+func cloneThoughts(in []CarriedThought) []CarriedThought {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]CarriedThought, len(in))
+	copy(out, in)
+	return out
+}
