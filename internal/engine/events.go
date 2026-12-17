@@ -1,0 +1,86 @@
+package engine
+
+import (
+	"time"
+
+	"github.com/esu-rs/ace/internal/hitl"
+	"github.com/esu-rs/ace/internal/provider"
+)
+
+// Telemetry holds live bottom-bar operational metrics.
+type Telemetry struct {
+	MainModel            string             `json:"main_model"`
+	MainEffort           string             `json:"main_effort"`
+	ReviewerModel        string             `json:"reviewer_model"`
+	ReviewerEffort       string             `json:"reviewer_effort"`
+	WorkspaceDir         string             `json:"workspace_dir"`
+	SessionID            string             `json:"session_id"`
+	CurrentInputTokens   int                `json:"current_input_tokens"`
+	AutoCompactThreshold int                `json:"auto_compact_threshold"`
+	CachedTokens         int                `json:"cached_tokens"`
+	TotalOutputTokens    int                `json:"total_output_tokens"`
+	TotalReasoningTokens int                `json:"total_reasoning_tokens"`
+	TotalCostUSD         float64            `json:"total_cost_usd"`
+	TLSStatus            provider.TLSStatus `json:"tls_status"`
+	MainModelTime        time.Duration      `json:"main_model_time"`
+	ReviewerModelTime    time.Duration      `json:"reviewer_model_time"`
+	WallClockTime        time.Duration      `json:"wall_clock_time"`
+	Busy                 bool               `json:"busy"`
+	WaitingForHuman      bool               `json:"waiting_for_human"`
+	Phase                string             `json:"phase"`
+	SteeringQueued       int                `json:"steering_queued"`
+}
+
+// ApprovalPrompt describes a blocking command/attachment escalation in the GUI.
+type ApprovalPrompt struct {
+	CallID           string
+	ToolName         string
+	Command          string
+	CWD              string
+	ResolvedCWD      string
+	FilePath         string
+	ResolvedFilePath string
+	Reason           string
+	SuggestedFix     string
+	FailClosed       bool
+}
+
+// TLSDowngradePrompt requests explicit user approval to proceed without TLS 1.3 + PQC.
+type TLSDowngradePrompt struct {
+	Observed provider.TLSStatus
+	Reason   string
+}
+
+// EventKind identifies typed engine events sent to GUI/CLI/test subscribers.
+type EventKind string
+
+const (
+	EventSnapshot            EventKind = "snapshot"
+	EventTelemetry           EventKind = "telemetry"
+	EventApprovalRequested   EventKind = "approval_requested"
+	EventApprovalCleared     EventKind = "approval_cleared"
+	EventDecisionRequested   EventKind = "decision_requested"
+	EventDecisionCleared     EventKind = "decision_cleared"
+	EventTLSDowngrade        EventKind = "tls_downgrade"
+	EventTLSDowngradeCleared EventKind = "tls_downgrade_cleared"
+	EventStepFlipped         EventKind = "step_flipped"
+	EventNotice              EventKind = "notice"
+	EventError               EventKind = "error"
+	EventTurnStarted         EventKind = "turn_started"
+	EventTurnFinished        EventKind = "turn_finished"
+	EventTurnCanceled        EventKind = "turn_canceled"
+)
+
+// Event is pushed asynchronously to UI subscribers.
+type Event struct {
+	Kind         EventKind
+	TurnID       int
+	StepID       string
+	Message      string
+	Err          error
+	Board        *hitl.Board
+	Telemetry    *Telemetry
+	Approval     *ApprovalPrompt
+	Decision     *hitl.DecisionCard
+	TLSDowngrade *TLSDowngradePrompt
+}
