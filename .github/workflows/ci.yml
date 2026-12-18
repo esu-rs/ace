@@ -95,7 +95,7 @@ jobs:
       - name: Lint (golangci-lint)
         uses: golangci/golangci-lint-action@v9
         with:
-          version: v2
+          version: v2.16
 
       - name: Ensure MinGW GCC for Windows race detector
         if: runner.os == 'Windows'
