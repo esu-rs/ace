@@ -1,0 +1,87 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install Linux Gio dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc \
+            pkg-config \
+            libwayland-dev \
+            libx11-dev \
+            libx11-xcb-dev \
+            libxkbcommon-x11-dev \
+            libgles2-mesa-dev \
+            libegl1-mesa-dev \
+            libffi-dev \
+            libxcursor-dev \
+            libvulkan-dev
+
+      - name: Build binary
+        id: build_unix
+        if: runner.os != 'Windows'
+        env:
+          CGO_ENABLED: "1"
+        run: |
+          goos=$(go env GOOS)
+          goarch=$(go env GOARCH)
+          out="$RUNNER_TEMP/ace"
+          go build -trimpath -o "$out" ./cmd/ace
+          echo "artifact_name=ace-${goos}-${goarch}" >> "$GITHUB_OUTPUT"
+          echo "artifact_path=$out" >> "$GITHUB_OUTPUT"
+
+      - name: Build pure-Go Windows binary (CGO_ENABLED=0)
+        id: build_windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $goos = (go env GOOS).Trim()
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $goarch = (go env GOARCH).Trim()
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $out = Join-Path $env:RUNNER_TEMP 'ace.exe'
+          go build -trimpath -o $out ./cmd/ace
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "artifact_name=ace-$goos-$goarch" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8NoBOM -Append
+          "artifact_path=$out" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8NoBOM -Append
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.build_unix.outputs.artifact_name || steps.build_windows.outputs.artifact_name }}
+          path: ${{ steps.build_unix.outputs.artifact_path || steps.build_windows.outputs.artifact_path }}
+          if-no-files-found: error
