@@ -2,7 +2,8 @@ package ui
 
 import (
 	"bytes"
-	"encoding/base64"
+	"container/list"
+	"context"
 	"errors"
 	"fmt"
 	"image"
@@ -12,7 +13,6 @@ import (
 	_ "image/png"
 	"io"
 	"math"
-	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -21,6 +21,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"gioui.org/app"
 	"gioui.org/font"
@@ -35,8 +37,10 @@ import (
 	"gioui.org/unit"
 	"gioui.org/widget"
 	"gioui.org/widget/material"
+	"golang.org/x/image/draw"
 	_ "golang.org/x/image/webp"
 
+	"github.com/esu-rs/ace/internal/config"
 	"github.com/esu-rs/ace/internal/engine"
 	"github.com/esu-rs/ace/internal/hitl"
 	"github.com/esu-rs/ace/internal/session"
@@ -46,22 +50,118 @@ import (
 const (
 	spillPageLines        = 200
 	maxComposerAttachByte = 20 * 1000 * 1000 // 20 MB
+	maxURIListBytes       = 64 * 1024
 	maxInlineImageDim     = 8192
 	maxInlineImagePixels  = 25_000_000 // 25 MP decompression-bomb guard (~100 MB RGBA max)
 	maxInlinePreviewDp    = 300
+	maxLocalImageBytes    = 20 * 1000 * 1000 // 20 MB
+
+	// maxPreviewSide bounds the long side, in pixels, of decoded image
+	// previews; larger images are downscaled with a Catmull-Rom filter.
+	maxPreviewSide = 2048
+	// previewCacheBudget bounds the decoded RGBA pixel bytes held by the
+	// preview LRU cache.
+	previewCacheBudget = 256 << 20
+	// failedPreviewCost is the nominal LRU cost of a cached failure, so the
+	// cache also bounds how many failures it remembers.
+	failedPreviewCost = 1 << 10
+	// maxConcurrentDecodes bounds simultaneous background image decodes and
+	// therefore their peak transient memory.
+	maxConcurrentDecodes = 2
+	// localImageRecheckInterval is the minimum time between background
+	// re-stats of a displayed local Markdown image, which pick up changes on
+	// disk without touching the filesystem on every frame.
+	localImageRecheckInterval = 2 * time.Second
+	// reasoningAnchorBytes is how much leading text of a reasoning trace is
+	// remembered when it is expanded (see layoutNarrationBlock).
+	reasoningAnchorBytes = 64
 )
 
-type cachedToolImage struct {
-	byteLen int
-	ready   bool
-	op      paint.ImageOp
-	width   int
-	height  int
-	errMsg  string
+// toolCardKey identifies one tool card across frames. A card with a call seq
+// (the seq of its tool_call record, unique within the session) is keyed by it
+// alone, so its state survives the step's items being renumbered. Older cards
+// without one are keyed by turn, step, step-scoped Order, and call ID, since
+// call IDs alone can repeat across turns.
+type toolCardKey struct {
+	callSeq int64
+	turn    int
+	step    string
+	order   int
+	callID  string
 }
 
+func newToolCardKey(turnID int, stepID string, tc hitl.ToolCard) toolCardKey {
+	if tc.CallSeq > 0 {
+		return toolCardKey{callSeq: tc.CallSeq}
+	}
+	return toolCardKey{turn: turnID, step: stepID, order: tc.Order, callID: tc.CallID}
+}
+
+func (k toolCardKey) String() string {
+	if k.callSeq > 0 {
+		return fmt.Sprintf("seq:%d", k.callSeq)
+	}
+	return fmt.Sprintf("%d:%q:%d:%q", k.turn, k.step, k.order, k.callID)
+}
+
+// narrationKey identifies one narration block across frames by its step and
+// step-scoped chronological Order, which (unlike its slice index) does not
+// change when entries are inserted before it. Legacy entries without an Order
+// fall back to their slice index.
+type narrationKey struct {
+	turn  int
+	step  string
+	order int
+	index int
+}
+
+func (k narrationKey) String() string {
+	return fmt.Sprintf("%d:%q:%d:%d", k.turn, k.step, k.order, k.index)
+}
+
+// decisionOptionKey identifies one option button of a decision question.
+// Struct keys avoid the collisions that joining IDs with a separator causes
+// when the IDs themselves contain that separator.
+type decisionOptionKey struct {
+	question string
+	option   string
+}
+
+// quizQuestionKey identifies one comprehension-quiz question of a turn.
+type quizQuestionKey struct {
+	turn     int
+	question string
+}
+
+// quizOptionKey identifies one option button of a comprehension-quiz question.
+type quizOptionKey struct {
+	turn     int
+	question string
+	option   string
+}
+
+// spillPos is a position in a spilled log: a 1-based line and a byte offset
+// into that line (nonzero only when resuming a line longer than one page).
+type spillPos struct {
+	line int
+	byte int
+}
+
+// spillNav is the paging action that produced a spill page request.
+type spillNav uint8
+
+const (
+	spillFirst spillNav = iota
+	spillNext
+	spillPrev
+)
+
+// spillViewState holds the paged view of one tool card's spilled log. It is
+// owned by the UI goroutine; background page reads publish through postUI.
 type spillViewState struct {
 	active     bool
+	loading    bool
+	reqGen     uint64
 	text       string
 	startLine  int
 	endLine    int
@@ -69,10 +169,34 @@ type spillViewState struct {
 	totalBytes int
 	hasMore    bool
 	err        string
+	// pageStarts records where every page loaded so far began, ending with
+	// the current page. Pages are capped by bytes as well as lines (and a long
+	// line can span pages), so Prev must return to a recorded start rather
+	// than step back a fixed number of lines.
+	pageStarts []spillPos
+	// next is where the page after the current one begins.
+	next       spillPos
 	loadBtn    widget.Clickable
 	prevBtn    widget.Clickable
 	nextBtn    widget.Clickable
 	previewBtn widget.Clickable
+}
+
+// localImageKey identifies one on-disk version of a local image file.
+type localImageKey struct {
+	path    string
+	modTime int64 // UnixNano
+	size    int64
+}
+
+// localImageRef tracks the file a Markdown image destination resolves to.
+// It is owned by the UI goroutine.
+type localImageRef struct {
+	key       localImageKey
+	info      os.FileInfo // stat of the file version key names, once validated
+	err       string
+	checking  bool
+	checkedAt time.Time
 }
 
 // App renders ace's 4-panel HITL Gio interface strictly decoupled from core logic.
@@ -81,6 +205,25 @@ type App struct {
 	th     *material.Theme
 	win    *app.Window
 	picker *filePicker
+
+	// workspaceDir resolves relative local Markdown image paths; harnessDir
+	// is the protected ~/.ace_harness directory those images may never read.
+	workspaceDir string
+	harnessDir   string
+
+	// submitUserInput sends composer input to the engine.
+	submitUserInput func(text string, attachments []session.ContentPart) error
+	// openExternal hands a validated link to the operating system (openURL);
+	// tests replace it so no real handler is launched.
+	openExternal func(rawURL string) error
+	// redraw requests a new frame from any goroutine; it is a no-op until
+	// Run attaches a window.
+	redraw func()
+
+	// uiQueue holds results published by background workers, applied on the
+	// UI goroutine at the start of the next frame (see postUI).
+	uiQueueMu sync.Mutex
+	uiQueue   []func()
 
 	mu                   sync.Mutex
 	board                *hitl.Board
@@ -92,7 +235,11 @@ type App struct {
 	pendingAttachmentIDs []uint64
 	nextAttachID         uint64
 	pickingFile          bool
-	attachErr            string
+	pickCancel           context.CancelFunc
+	attachLoading        int
+	attachErrs           []string
+	submitErr            string
+	linkErr              string
 	lastErr              string
 
 	// Live-follow vs. time-travel snapshot navigation & Middle-pane smooth auto-scroll.
@@ -122,16 +269,22 @@ type App struct {
 	jumpLiveBtn     widget.Clickable
 	stepClicks      map[string]*widget.Clickable
 	turnClicks      map[int]*widget.Clickable
-	toolExpanded    map[string]bool
-	toolToggleClick map[string]*widget.Clickable
-	toolSpillViews  map[string]*spillViewState
-	toolImages      map[string]*cachedToolImage
-	reasonExpanded  map[string]bool
-	reasonClick     map[string]*widget.Clickable
+	toolExpanded    map[toolCardKey]bool
+	toolToggleClick map[toolCardKey]*widget.Clickable
+	toolSpillViews  map[toolCardKey]*spillViewState
+	// reasonExpanded maps an expanded reasoning trace to the leading text it
+	// had when expanded (see layoutNarrationBlock).
+	reasonExpanded  map[narrationKey]string
+	reasonClick     map[narrationKey]*widget.Clickable
 	copyClicks      map[string]*widget.Clickable
 	selectables     map[string]*widget.Selectable
 	mdCache         map[string]cachedMarkdown
 	composerDropTag struct{}
+
+	// Decoded image previews (tool cards and local Markdown images).
+	previews    *previewCache
+	decodeSlots chan struct{}
+	localImages map[string]*localImageRef
 
 	// Blocking card controls.
 	approveBtn            widget.Clickable
@@ -144,7 +297,7 @@ type App struct {
 	decisionNoteEd        widget.Editor
 	decisionSubBtn        widget.Clickable
 	decisionAnswers       map[string]any
-	decisionClicks        map[string]*widget.Clickable
+	decisionClicks        map[decisionOptionKey]*widget.Clickable
 	decisionSliders       map[string]*widget.Float
 	decisionEditors       map[string]*widget.Editor
 	activeApprovalCallID  string
@@ -155,17 +308,25 @@ type App struct {
 	// Optional Finished comprehension quiz state.
 	quizExpanded  map[int]bool
 	quizToggleBtn map[int]*widget.Clickable
-	quizPicked    map[string]string
-	quizOptClicks map[string]*widget.Clickable
+	quizPicked    map[quizQuestionKey]string
+	quizOptClicks map[quizOptionKey]*widget.Clickable
 	panelRuntimes map[string]*panelRuntime
 }
 
 // NewApp constructs a Gio UI controller attached to eng.
 func NewApp(eng *engine.Engine) *App {
 	b, tel, appP, decP, tlsP := eng.Snapshot()
+	// The protected harness directory the engine guards; the UI consults it
+	// only for local Markdown images.
+	harnessDir := eng.HarnessDir()
 	return &App{
 		eng:                eng,
 		th:                 newAceTheme(),
+		workspaceDir:       tel.WorkspaceDir,
+		harnessDir:         harnessDir,
+		submitUserInput:    eng.SubmitUserInput,
+		openExternal:       openURL,
+		redraw:             func() {},
 		board:              b,
 		telemetry:          tel,
 		pendingApproval:    appP,
@@ -182,30 +343,81 @@ func NewApp(eng *engine.Engine) *App {
 		attachDelClicks:    make(map[uint64]*widget.Clickable),
 		stepClicks:         make(map[string]*widget.Clickable),
 		turnClicks:         make(map[int]*widget.Clickable),
-		toolExpanded:       make(map[string]bool),
-		toolToggleClick:    make(map[string]*widget.Clickable),
-		toolSpillViews:     make(map[string]*spillViewState),
-		toolImages:         make(map[string]*cachedToolImage),
-		reasonExpanded:     make(map[string]bool),
-		reasonClick:        make(map[string]*widget.Clickable),
+		toolExpanded:       make(map[toolCardKey]bool),
+		toolToggleClick:    make(map[toolCardKey]*widget.Clickable),
+		toolSpillViews:     make(map[toolCardKey]*spillViewState),
+		reasonExpanded:     make(map[narrationKey]string),
+		reasonClick:        make(map[narrationKey]*widget.Clickable),
 		copyClicks:         make(map[string]*widget.Clickable),
 		selectables:        make(map[string]*widget.Selectable),
 		mdCache:            make(map[string]cachedMarkdown),
+		previews:           newPreviewCache(previewCacheBudget),
+		decodeSlots:        make(chan struct{}, maxConcurrentDecodes),
+		localImages:        make(map[string]*localImageRef),
 		decisionAnswers:    make(map[string]any),
-		decisionClicks:     make(map[string]*widget.Clickable),
+		decisionClicks:     make(map[decisionOptionKey]*widget.Clickable),
 		decisionSliders:    make(map[string]*widget.Float),
 		decisionEditors:    make(map[string]*widget.Editor),
 		quizExpanded:       make(map[int]bool),
 		quizToggleBtn:      make(map[int]*widget.Clickable),
-		quizPicked:         make(map[string]string),
-		quizOptClicks:      make(map[string]*widget.Clickable),
+		quizPicked:         make(map[quizQuestionKey]string),
+		quizOptClicks:      make(map[quizOptionKey]*widget.Clickable),
 		panelRuntimes:      make(map[string]*panelRuntime),
+	}
+}
+
+// mdTheme returns th with the Markdown hooks attached: clicked http, https,
+// and mailto links open with the system handler (see openLink), and local
+// images are loaded through markdownLocalImage. Remote images are never
+// loaded; the renderer does not pass them to the Image hook.
+func (a *App) mdTheme(th mdThemeOpts) mdThemeOpts {
+	th.OpenLink = a.openLink
+	th.Image = a.markdownImage
+	return th
+}
+
+// markdownImage adapts markdownLocalImage to the Markdown renderer's Image
+// hook. It runs on the UI goroutine.
+func (a *App) markdownImage(dest string) MarkdownImage {
+	imgOp, size, ready, failed, errMsg := a.markdownLocalImage(dest)
+	return MarkdownImage{Ready: ready, Failed: failed, Err: errMsg, Op: imgOp, Size: size}
+}
+
+// requestRedraw asks for a new frame. It is safe to call from any goroutine.
+func (a *App) requestRedraw() {
+	if a.redraw != nil {
+		a.redraw()
+	}
+}
+
+// postUI queues fn to run on the UI goroutine at the start of the next frame.
+// Background workers publish results this way so UI-owned state is never
+// shared across goroutines. If redraw is true a new frame is requested;
+// otherwise fn runs with the next frame drawn for any other reason.
+func (a *App) postUI(fn func(), redraw bool) {
+	a.uiQueueMu.Lock()
+	a.uiQueue = append(a.uiQueue, fn)
+	a.uiQueueMu.Unlock()
+	if redraw {
+		a.requestRedraw()
+	}
+}
+
+// runUIQueue applies results queued by postUI. It must run on the UI goroutine.
+func (a *App) runUIQueue() {
+	a.uiQueueMu.Lock()
+	queued := a.uiQueue
+	a.uiQueue = nil
+	a.uiQueueMu.Unlock()
+	for _, fn := range queued {
+		fn()
 	}
 }
 
 // Run opens the foreground Gio window and pumps engine events until closed.
 func (a *App) Run(w *app.Window) error {
 	a.win = w
+	a.redraw = w.Invalidate
 	a.picker = newFilePicker()
 
 	w.Option(
@@ -247,6 +459,13 @@ func (a *App) Run(w *app.Window) error {
 		a.picker.listenEvents(evt)
 		switch e := evt.(type) {
 		case app.DestroyEvent:
+			// Close a portal file chooser that is still open for this window.
+			a.mu.Lock()
+			cancelPick := a.pickCancel
+			a.mu.Unlock()
+			if cancelPick != nil {
+				cancelPick()
+			}
 			a.eng.Cancel()
 			return e.Err
 		case app.FrameEvent:
@@ -295,6 +514,10 @@ func (a *App) handleEngineEvent(ev engine.Event) {
 }
 
 func (a *App) layoutRoot(gtx layout.Context) layout.Dimensions {
+	// Apply results published by background workers (spill pages, decoded
+	// images, local image checks) before laying out anything that reads them.
+	a.runUIQueue()
+
 	// Background fill.
 	fillRect(gtx, gtx.Constraints.Max, uiPalette.Bg)
 
@@ -371,7 +594,7 @@ func (a *App) layoutRoot(gtx layout.Context) layout.Dimensions {
 		scopeKey := decisionPanelScopeKey(*decP)
 		if !preservingDraft {
 			a.decisionAnswers = make(map[string]any)
-			a.decisionClicks = make(map[string]*widget.Clickable)
+			a.decisionClicks = make(map[decisionOptionKey]*widget.Clickable)
 			a.decisionSliders = make(map[string]*widget.Float)
 			a.decisionEditors = make(map[string]*widget.Editor)
 			a.decisionNoteEd.SetText("")
@@ -440,6 +663,7 @@ func (a *App) layoutRoot(gtx layout.Context) layout.Dimensions {
 		}
 		if ke, ok := ev.(key.Event); ok && ke.State == key.Press && !a.isBlockingEditorFocused(gtx) {
 			a.submitComposer()
+			gtx.Execute(op.InvalidateCmd{})
 		}
 	}
 
@@ -1043,6 +1267,12 @@ func (a *App) collectOrderedStepItems(step *hitl.StepSnapshot) []orderedStepItem
 
 	for i, nar := range step.Narrations {
 		idx, n := i, nar
+		nk := narrationKey{turn: step.TurnID, step: step.StepID}
+		if n.Order > 0 {
+			nk.order = n.Order
+		} else {
+			nk.index = idx
+		}
 		seq++
 		items = append(items, orderedStepItem{
 			hasOrder: n.Order > 0,
@@ -1050,13 +1280,13 @@ func (a *App) collectOrderedStepItems(step *hitl.StepSnapshot) []orderedStepItem
 			seq:      seq,
 			kind:     fmt.Sprintf("%s#%d", n.Kind, idx),
 			widget: func(gtx layout.Context) layout.Dimensions {
-				return a.layoutNarrationBlock(gtx, fmt.Sprintf("%d:%s:%d", step.TurnID, step.StepID, idx), n)
+				return a.layoutNarrationBlock(gtx, nk, n)
 			},
 		})
 	}
 	for _, vis := range step.Visuals {
 		v := vis
-		scopeKey := fmt.Sprintf("step:%d:%s:%s", step.TurnID, step.StepID, v.ID)
+		scopeKey := stepPanelScopeKey(step.TurnID, step.StepID, v.ID)
 		seq++
 		items = append(items, orderedStepItem{
 			hasOrder: v.Order > 0,
@@ -1070,6 +1300,7 @@ func (a *App) collectOrderedStepItems(step *hitl.StepSnapshot) []orderedStepItem
 	}
 	for _, tc := range step.Tools {
 		c := tc
+		ck := newToolCardKey(step.TurnID, step.StepID, c)
 		seq++
 		items = append(items, orderedStepItem{
 			hasOrder: c.Order > 0,
@@ -1077,7 +1308,7 @@ func (a *App) collectOrderedStepItems(step *hitl.StepSnapshot) []orderedStepItem
 			seq:      seq,
 			kind:     "tool:" + c.CallID,
 			widget: func(gtx layout.Context) layout.Dimensions {
-				return a.layoutToolCard(gtx, c)
+				return a.layoutToolCard(gtx, ck, c)
 			},
 		})
 	}
@@ -1114,13 +1345,26 @@ func (a *App) collectOrderedStepItems(step *hitl.StepSnapshot) []orderedStepItem
 	return items
 }
 
-func (a *App) layoutNarrationBlock(gtx layout.Context, key string, n hitl.NarrationEntry) layout.Dimensions {
+func (a *App) layoutNarrationBlock(gtx layout.Context, nk narrationKey, n hitl.NarrationEntry) layout.Dimensions {
+	key := nk.String()
 	if n.Kind == "reasoning" {
-		clk := a.reasonToggleClick(key)
+		clk := a.reasonToggleClick(nk)
+		// Expansion state is remembered together with the trace's leading text.
+		// Streaming only appends to a trace, so the anchor stays a prefix of it;
+		// if the step's items are renumbered (work from a replaced placeholder
+		// step is prepended and existing Orders shift), a different trace that
+		// inherits this key fails the prefix check and stays collapsed instead
+		// of opening unexpectedly.
+		anchor, wasExpanded := a.reasonExpanded[nk]
+		expanded := wasExpanded && strings.HasPrefix(n.Text, anchor)
 		if clk.Clicked(gtx) {
-			a.reasonExpanded[key] = !a.reasonExpanded[key]
+			expanded = !expanded
+			if expanded {
+				a.reasonExpanded[nk] = truncateUTF8(n.Text, reasoningAnchorBytes)
+			} else {
+				delete(a.reasonExpanded, nk)
+			}
 		}
-		expanded := a.reasonExpanded[key]
 		label := "Reasoning trace (click to expand)"
 		if expanded {
 			label = "Reasoning trace"
@@ -1146,12 +1390,12 @@ func (a *App) layoutNarrationBlock(gtx layout.Context, key string, n hitl.Narrat
 			if expanded {
 				parts = append(parts, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 					return layout.Inset{Top: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-						return a.layoutMarkdown(gtx, "reason:"+key, n.Text, mdThemeOpts{
+						return a.layoutMarkdown(gtx, "reason:"+key, n.Text, a.mdTheme(mdThemeOpts{
 							BaseSize:  unit.Sp(14.5),
 							TextColor: uiPalette.TextMuted,
 							MutedCol:  uiPalette.TextMuted,
 							CodeBg:    uiPalette.Card,
-						})
+						}))
 					})
 				}))
 			}
@@ -1172,14 +1416,14 @@ func (a *App) layoutNarrationBlock(gtx layout.Context, key string, n hitl.Narrat
 	}
 
 	// Standard transparent narration block (rendered Markdown + Copy button).
-	cpClk := a.copyClick(key)
+	cpClk := a.copyClick("nar:" + key)
 	if cpClk.Clicked(gtx) {
 		copyToClipboard(gtx, n.Text)
 	}
 	return fillRoundedCard(gtx, uiPalette.Card, uiPalette.Border, unit.Dp(8), unit.Dp(12), func(gtx layout.Context) layout.Dimensions {
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				return a.layoutMarkdown(gtx, "nar:"+key, n.Text, defaultMDTheme())
+				return a.layoutMarkdown(gtx, "nar:"+key, n.Text, a.mdTheme(defaultMDTheme()))
 			}),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				return layout.Inset{Top: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
@@ -1192,72 +1436,38 @@ func (a *App) layoutNarrationBlock(gtx layout.Context, key string, n hitl.Narrat
 	})
 }
 
-func (a *App) isToolExpanded(tc hitl.ToolCard) bool {
-	if exp, exists := a.toolExpanded[tc.CallID]; exists {
+func (a *App) isToolExpanded(key toolCardKey, tc hitl.ToolCard) bool {
+	if exp, exists := a.toolExpanded[key]; exists {
 		return exp
 	}
 	return tc.ToolName == "view_attachment" && len(tc.ImageBytes) > 0
 }
 
-func (a *App) resolveToolImage(callID string, raw []byte) *cachedToolImage {
+// toolImageKey identifies a tool card's decoded inline image in the preview
+// cache.
+type toolImageKey struct {
+	card    toolCardKey
+	byteLen int
+}
+
+// toolImagePreview returns the inline preview for a view_attachment card's
+// image bytes, starting a background decode on first use. It never decodes on
+// the calling (UI) goroutine.
+func (a *App) toolImagePreview(key toolCardKey, raw []byte) *cachedPreview {
 	if len(raw) == 0 {
 		return nil
 	}
-	if cached, ok := a.toolImages[callID]; ok && cached.byteLen == len(raw) {
-		return cached
-	}
-	cfg, _, err := image.DecodeConfig(bytes.NewReader(raw))
-	if err != nil {
-		entry := &cachedToolImage{
-			byteLen: len(raw),
-			errMsg:  "Inline preview unavailable: " + err.Error(),
-		}
-		a.toolImages[callID] = entry
-		return entry
-	}
-	if cfg.Width <= 0 || cfg.Height <= 0 ||
-		cfg.Width > maxInlineImageDim || cfg.Height > maxInlineImageDim ||
-		int64(cfg.Width)*int64(cfg.Height) > maxInlineImagePixels {
-		entry := &cachedToolImage{
-			byteLen: len(raw),
-			width:   cfg.Width,
-			height:  cfg.Height,
-			errMsg:  fmt.Sprintf("Inline preview skipped (%d×%d exceeds %d MP inline preview cap).", cfg.Width, cfg.Height, maxInlineImagePixels/1_000_000),
-		}
-		a.toolImages[callID] = entry
-		return entry
-	}
-	decoded, _, err := image.Decode(bytes.NewReader(raw))
-	if err != nil {
-		entry := &cachedToolImage{
-			byteLen: len(raw),
-			width:   cfg.Width,
-			height:  cfg.Height,
-			errMsg:  "Inline preview decode failed: " + err.Error(),
-		}
-		a.toolImages[callID] = entry
-		return entry
-	}
-	imgOp := paint.NewImageOp(decoded)
-	imgOp.Filter = paint.FilterLinear
-	b := decoded.Bounds()
-	entry := &cachedToolImage{
-		byteLen: len(raw),
-		ready:   true,
-		op:      imgOp,
-		width:   b.Dx(),
-		height:  b.Dy(),
-	}
-	a.toolImages[callID] = entry
-	return entry
+	return a.requestPreview(toolImageKey{card: key, byteLen: len(raw)}, func() decodedPreview {
+		return decodePreviewImage(raw, maxPreviewSide)
+	})
 }
 
-func (a *App) layoutToolCard(gtx layout.Context, tc hitl.ToolCard) layout.Dimensions {
-	clk := a.toolClick(tc.CallID)
-	expanded := a.isToolExpanded(tc)
+func (a *App) layoutToolCard(gtx layout.Context, key toolCardKey, tc hitl.ToolCard) layout.Dimensions {
+	clk := a.toolClick(key)
+	expanded := a.isToolExpanded(key, tc)
 	if clk.Clicked(gtx) {
 		expanded = !expanded
-		a.toolExpanded[tc.CallID] = expanded
+		a.toolExpanded[key] = expanded
 	}
 	stFg, stBg := toneColors(tc.Status)
 
@@ -1271,14 +1481,17 @@ func (a *App) layoutToolCard(gtx layout.Context, tc hitl.ToolCard) layout.Dimens
 					}),
 					layout.Rigid(layout.Spacer{Width: unit.Dp(5)}.Layout),
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						lbl := material.Caption(a.th, tc.ToolName)
+						lbl := material.Caption(a.th, escapeInvisibleRunes(tc.ToolName))
 						lbl.Font.Typeface = fonts.MonoTypeface
 						lbl.Font.Weight = font.Bold
 						lbl.Color = uiPalette.Accent
 						return layout.Inset{Right: unit.Dp(8)}.Layout(gtx, lbl.Layout)
 					}),
 					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-						lbl := material.Caption(a.th, tc.Summary)
+						// The summary is usually the command awaiting
+						// approval, so it gets the same escaping as the
+						// approval card.
+						lbl := material.Caption(a.th, escapeInvisibleRunes(tc.Summary))
 						lbl.Font.Typeface = fonts.MonoTypeface
 						lbl.Color = uiPalette.Text
 						lbl.MaxLines = 1
@@ -1303,67 +1516,15 @@ func (a *App) layoutToolCard(gtx layout.Context, tc hitl.ToolCard) layout.Dimens
 		}))
 
 		if expanded {
-			var imgEntry *cachedToolImage
+			var preview *cachedPreview
 			if tc.ToolName == "view_attachment" && len(tc.ImageBytes) > 0 {
-				imgEntry = a.resolveToolImage(tc.CallID, tc.ImageBytes)
+				preview = a.toolImagePreview(key, tc.ImageBytes)
 			}
-			if imgEntry != nil {
+			if preview != nil {
 				rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 					return layout.Inset{Top: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 						return fillRoundedCard(gtx, uiPalette.Bg, uiPalette.Border, unit.Dp(6), unit.Dp(8), func(gtx layout.Context) layout.Dimensions {
-							if !imgEntry.ready {
-								lbl := material.Caption(a.th, imgEntry.errMsg)
-								lbl.Color = uiPalette.Warn
-								return lbl.Layout(gtx)
-							}
-							maxH := gtx.Dp(unit.Dp(maxInlinePreviewDp))
-							if maxH < 64 {
-								maxH = 64
-							}
-							scale := float32(1.0)
-							if gtx.Metric.PxPerDp > 0 {
-								scale = 1.0 / gtx.Metric.PxPerDp
-							}
-							return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									c := gtx
-									c.Constraints.Min = image.Point{}
-									if c.Constraints.Max.Y > maxH || c.Constraints.Max.Y <= 0 {
-										c.Constraints.Max.Y = maxH
-									}
-									imWidget := widget.Image{
-										Src:      imgEntry.op,
-										Fit:      widget.ScaleDown,
-										Position: layout.W,
-										Scale:    scale,
-									}
-									m := op.Record(c.Ops)
-									dims := imWidget.Layout(c)
-									call := m.Stop()
-									if dims.Size.X > 0 && dims.Size.Y > 0 {
-										cl := clip.UniformRRect(image.Rect(0, 0, dims.Size.X, dims.Size.Y), c.Dp(unit.Dp(4))).Push(c.Ops)
-										call.Add(c.Ops)
-										cl.Pop()
-									}
-									return dims
-								}),
-								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									var meta []string
-									if tc.ImageFilename != "" {
-										meta = append(meta, tc.ImageFilename)
-									}
-									meta = append(meta, fmt.Sprintf("%d×%d", imgEntry.width, imgEntry.height))
-									if tc.ImageMIME != "" {
-										meta = append(meta, tc.ImageMIME)
-									}
-									meta = append(meta, formatDecimalK(len(tc.ImageBytes))+" B")
-									lbl := material.Caption(a.th, strings.Join(meta, " • "))
-									lbl.Font.Typeface = fonts.MonoTypeface
-									lbl.TextSize = unit.Sp(12.5)
-									lbl.Color = uiPalette.TextMuted
-									return layout.Inset{Top: unit.Dp(6)}.Layout(gtx, lbl.Layout)
-								}),
-							)
+							return a.layoutToolImagePreview(gtx, tc, preview)
 						})
 					})
 				}))
@@ -1377,113 +1538,196 @@ func (a *App) layoutToolCard(gtx layout.Context, tc hitl.ToolCard) layout.Dimens
 					})
 				}))
 			}
-			showTextOutput := (tc.Output != "" || tc.HasSpill) && (imgEntry == nil || !imgEntry.ready)
+			// The text output is replaced by the image preview while it decodes
+			// or displays, and shown again if the preview fails.
+			showTextOutput := (tc.Output != "" || tc.HasSpill) && (preview == nil || preview.state == previewFailed)
 			if showTextOutput {
-				sv := a.spillView(tc.CallID)
-				if tc.HasSpill {
-					if sv.loadBtn.Clicked(gtx) {
-						a.loadSpillPage(sv, tc.CallID, 1)
-					}
-					if sv.prevBtn.Clicked(gtx) && sv.startLine > 1 {
-						prevStart := sv.startLine - spillPageLines
-						if prevStart < 1 {
-							prevStart = 1
-						}
-						a.loadSpillPage(sv, tc.CallID, prevStart)
-					}
-					if sv.nextBtn.Clicked(gtx) && sv.hasMore {
-						a.loadSpillPage(sv, tc.CallID, sv.endLine+1)
-					}
-					if sv.previewBtn.Clicked(gtx) {
-						sv.active = false
-					}
-				}
-
-				displayText := tc.Output
-				if sv.active {
-					if sv.err != "" {
-						displayText = "Error loading spilled log: " + sv.err
-					} else {
-						displayText = sv.text
-					}
-				}
-
-				cpClk := a.copyClick("tool:" + tc.CallID)
-				if cpClk.Clicked(gtx) {
-					copyToClipboard(gtx, displayText)
-				}
-				rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					return layout.Inset{Top: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-						return fillRoundedCard(gtx, uiPalette.Bg, uiPalette.Border, unit.Dp(4), unit.Dp(6), func(gtx layout.Context) layout.Dimensions {
-							return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									lbl := material.Caption(a.th, displayText)
-									lbl.State = a.selectable("tool:" + tc.CallID)
-									lbl.Font.Typeface = fonts.MonoTypeface
-									lbl.TextSize = unit.Sp(13)
-									lbl.Color = uiPalette.Text
-									return lbl.Layout(gtx)
-								}),
-								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									return layout.Inset{Top: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-										var footer []layout.FlexChild
-										if tc.HasSpill {
-											if !sv.active {
-												footer = append(footer, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-													return drawActionButton(gtx, a.th, &sv.loadBtn, fmt.Sprintf("Page full log (%d lines/page)", spillPageLines), uiPalette.Accent, uiPalette.AccentSoft)
-												}))
-											} else {
-												footer = append(footer,
-													layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-														info := fmt.Sprintf("Spill lines %d–%d of %d (%s B)", sv.startLine, sv.endLine, sv.totalLines, formatDecimalK(sv.totalBytes))
-														lbl := material.Caption(a.th, info)
-														lbl.Color = uiPalette.TextMuted
-														return layout.Inset{Right: unit.Dp(8)}.Layout(gtx, lbl.Layout)
-													}),
-												)
-												if sv.startLine > 1 {
-													footer = append(footer,
-														layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-															return drawActionButton(gtx, a.th, &sv.prevBtn, "Prev", uiPalette.Text, uiPalette.Card)
-														}),
-														layout.Rigid(layout.Spacer{Width: unit.Dp(4)}.Layout),
-													)
-												}
-												if sv.hasMore {
-													footer = append(footer,
-														layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-															return drawActionButton(gtx, a.th, &sv.nextBtn, "Next", uiPalette.Text, uiPalette.Card)
-														}),
-														layout.Rigid(layout.Spacer{Width: unit.Dp(4)}.Layout),
-													)
-												}
-												footer = append(footer, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-													return drawActionButton(gtx, a.th, &sv.previewBtn, "Preview", uiPalette.TextMuted, uiPalette.Card)
-												}))
-											}
-										}
-										footer = append(footer,
-											layout.Flexed(1, func(gtx layout.Context) layout.Dimensions { return layout.Dimensions{} }),
-											layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-												return drawActionButton(gtx, a.th, cpClk, "Copy", uiPalette.TextMuted, uiPalette.Card)
-											}),
-										)
-										return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, footer...)
-									})
-								}),
-							)
-						})
-					})
-				}))
+				rows = append(rows, a.toolOutputRow(gtx, key, tc))
 			}
 		}
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx, rows...)
 	})
 }
 
+// layoutToolImagePreview renders a view_attachment card's inline preview, or
+// its decoding or failure state.
+func (a *App) layoutToolImagePreview(gtx layout.Context, tc hitl.ToolCard, p *cachedPreview) layout.Dimensions {
+	switch p.state {
+	case previewLoading:
+		lbl := material.Caption(a.th, "Decoding image preview…")
+		lbl.Color = uiPalette.TextMuted
+		return lbl.Layout(gtx)
+	case previewFailed:
+		lbl := material.Caption(a.th, "Inline preview unavailable: "+p.errMsg)
+		lbl.Color = uiPalette.Warn
+		return lbl.Layout(gtx)
+	}
+	maxH := gtx.Dp(unit.Dp(maxInlinePreviewDp))
+	if maxH < 64 {
+		maxH = 64
+	}
+	scale := float32(1.0)
+	if gtx.Metric.PxPerDp > 0 {
+		scale = 1.0 / gtx.Metric.PxPerDp
+	}
+	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			c := gtx
+			c.Constraints.Min = image.Point{}
+			if c.Constraints.Max.Y > maxH || c.Constraints.Max.Y <= 0 {
+				c.Constraints.Max.Y = maxH
+			}
+			imWidget := widget.Image{
+				Src:      p.op,
+				Fit:      widget.ScaleDown,
+				Position: layout.W,
+				Scale:    scale,
+			}
+			m := op.Record(c.Ops)
+			dims := imWidget.Layout(c)
+			call := m.Stop()
+			if dims.Size.X > 0 && dims.Size.Y > 0 {
+				cl := clip.UniformRRect(image.Rect(0, 0, dims.Size.X, dims.Size.Y), c.Dp(unit.Dp(4))).Push(c.Ops)
+				call.Add(c.Ops)
+				cl.Pop()
+			}
+			return dims
+		}),
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			var meta []string
+			if tc.ImageFilename != "" {
+				meta = append(meta, tc.ImageFilename)
+			}
+			meta = append(meta, fmt.Sprintf("%d×%d", p.srcSize.X, p.srcSize.Y))
+			if tc.ImageMIME != "" {
+				meta = append(meta, tc.ImageMIME)
+			}
+			meta = append(meta, formatDecimalK(len(tc.ImageBytes))+" B")
+			lbl := material.Caption(a.th, strings.Join(meta, " • "))
+			lbl.Font.Typeface = fonts.MonoTypeface
+			lbl.TextSize = unit.Sp(12.5)
+			lbl.Color = uiPalette.TextMuted
+			return layout.Inset{Top: unit.Dp(6)}.Layout(gtx, lbl.Layout)
+		}),
+	)
+}
+
+// toolOutputRow renders a tool card's text output with spilled-log paging.
+// Page reads run in the background; while one is in flight the current text
+// stays visible, paging clicks are ignored, and the footer shows its progress.
+func (a *App) toolOutputRow(gtx layout.Context, key toolCardKey, tc hitl.ToolCard) layout.FlexChild {
+	sv := a.spillView(key)
+	if tc.HasSpill {
+		if !sv.loading {
+			if sv.loadBtn.Clicked(gtx) {
+				a.requestSpillPage(sv, tc, spillFirst)
+			}
+			if sv.prevBtn.Clicked(gtx) {
+				a.requestSpillPage(sv, tc, spillPrev)
+			}
+			if sv.nextBtn.Clicked(gtx) {
+				a.requestSpillPage(sv, tc, spillNext)
+			}
+		}
+		if sv.previewBtn.Clicked(gtx) {
+			sv.active = false
+			sv.loading = false
+			sv.err = ""
+			sv.reqGen++ // Discard any page read still in flight.
+		}
+	}
+
+	displayText := tc.Output
+	if sv.active {
+		switch {
+		case sv.err != "":
+			displayText = "Error loading spilled log: " + sv.err
+		case len(sv.pageStarts) > 0:
+			displayText = sv.text
+		}
+	}
+
+	cpClk := a.copyClick("tool:" + key.String())
+	if cpClk.Clicked(gtx) {
+		copyToClipboard(gtx, displayText)
+	}
+	return layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+		return layout.Inset{Top: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			return fillRoundedCard(gtx, uiPalette.Bg, uiPalette.Border, unit.Dp(4), unit.Dp(6), func(gtx layout.Context) layout.Dimensions {
+				return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						// Tabs are expanded for display (Gio draws a tab as a
+						// single space); Copy still copies the original text.
+						lbl := material.Caption(a.th, expandTabs(displayText, mdTabWidth))
+						lbl.State = a.selectable("tool:" + key.String())
+						lbl.Font.Typeface = fonts.MonoTypeface
+						lbl.TextSize = unit.Sp(13)
+						lbl.Color = uiPalette.Text
+						return lbl.Layout(gtx)
+					}),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return layout.Inset{Top: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, a.spillFooter(sv, tc, cpClk)...)
+						})
+					}),
+				)
+			})
+		})
+	})
+}
+
+// spillFooter builds the paging controls and Copy button under a tool output.
+func (a *App) spillFooter(sv *spillViewState, tc hitl.ToolCard, cpClk *widget.Clickable) []layout.FlexChild {
+	var footer []layout.FlexChild
+	button := func(btn *widget.Clickable, label string, fg, bg color.NRGBA) {
+		footer = append(footer,
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return drawActionButton(gtx, a.th, btn, label, fg, bg)
+			}),
+			layout.Rigid(layout.Spacer{Width: unit.Dp(4)}.Layout),
+		)
+	}
+	if tc.HasSpill {
+		if !sv.active {
+			// Pages are also capped by bytes, so long lines yield fewer lines.
+			button(&sv.loadBtn, fmt.Sprintf("Page full log (up to %d lines/page)", spillPageLines), uiPalette.Accent, uiPalette.AccentSoft)
+		} else {
+			info := ""
+			switch {
+			case sv.loading:
+				info = "Loading spilled log…"
+			case sv.err == "" && len(sv.pageStarts) > 0:
+				info = fmt.Sprintf("Spill lines %d–%d of %d (%s B)", sv.startLine, sv.endLine, sv.totalLines, formatDecimalK(sv.totalBytes))
+			}
+			if info != "" {
+				footer = append(footer, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					lbl := material.Caption(a.th, info)
+					lbl.Color = uiPalette.TextMuted
+					return layout.Inset{Right: unit.Dp(8)}.Layout(gtx, lbl.Layout)
+				}))
+			}
+			if !sv.loading {
+				if len(sv.pageStarts) > 1 {
+					button(&sv.prevBtn, "Prev", uiPalette.Text, uiPalette.Card)
+				}
+				if sv.hasMore && len(sv.pageStarts) > 0 {
+					button(&sv.nextBtn, "Next", uiPalette.Text, uiPalette.Card)
+				}
+			}
+			button(&sv.previewBtn, "Preview", uiPalette.TextMuted, uiPalette.Card)
+		}
+	}
+	return append(footer,
+		layout.Flexed(1, func(gtx layout.Context) layout.Dimensions { return layout.Dimensions{} }),
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			return drawActionButton(gtx, a.th, cpClk, "Copy", uiPalette.TextMuted, uiPalette.Card)
+		}),
+	)
+}
+
 func (a *App) layoutTLSDowngradeCard(gtx layout.Context, p engine.TLSDowngradePrompt) layout.Dimensions {
 	if a.tlsApproveBtn.Clicked(gtx) {
-		a.eng.ResolveTLSDowngrade(true, p.Observed.Version < 0x0304)
+		a.eng.ResolveTLSDowngrade(true, p.Observed.Version != 0 && p.Observed.Version < 0x0304)
 	}
 	if a.tlsAbortBtn.Clicked(gtx) {
 		a.eng.ResolveTLSDowngrade(false, false)
@@ -1498,7 +1742,7 @@ func (a *App) layoutTLSDowngradeCard(gtx layout.Context, p engine.TLSDowngradePr
 			}),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				msg := fmt.Sprintf("%s\nObserved: %s • Key exchange: %s\nNo HTTP headers or API key bytes were sent.",
-					p.Reason, p.Observed.VersionName, p.Observed.CurveName)
+					escapeInvisibleRunes(p.Reason), escapeInvisibleRunes(p.Observed.VersionName), escapeInvisibleRunes(p.Observed.CurveName))
 				lbl := material.Body2(a.th, msg)
 				lbl.Color = uiPalette.Text
 				return layout.Inset{Top: unit.Dp(6), Bottom: unit.Dp(10)}.Layout(gtx, lbl.Layout)
@@ -1530,15 +1774,10 @@ func (a *App) layoutApprovalCard(gtx layout.Context, p engine.ApprovalPrompt) la
 		a.eng.ResolveApproval(p.CallID, false, note)
 	}
 
-	target := p.Command
-	if p.ToolName == "view_attachment" {
-		target = p.FilePath
-	}
-
 	return fillRoundedCard(gtx, uiPalette.WarnBg, uiPalette.Warn, unit.Dp(8), unit.Dp(12), func(gtx layout.Context) layout.Dimensions {
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				title := fmt.Sprintf("Human Approval Required — %s", p.ToolName)
+				title := fmt.Sprintf("Human Approval Required — %s", escapeInvisibleRunes(p.ToolName))
 				if p.FailClosed {
 					title += " (Fail-Closed Escalation)"
 				}
@@ -1548,9 +1787,9 @@ func (a *App) layoutApprovalCard(gtx layout.Context, p engine.ApprovalPrompt) la
 				return lbl.Layout(gtx)
 			}),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				txt := "Reviewer: " + p.Reason
+				txt := "Reviewer: " + escapeInvisibleRunes(p.Reason)
 				if p.SuggestedFix != "" {
-					txt += "\nSuggested fix: " + p.SuggestedFix
+					txt += "\nSuggested fix: " + escapeInvisibleRunes(p.SuggestedFix)
 				}
 				lbl := material.Body2(a.th, txt)
 				lbl.Color = uiPalette.Text
@@ -1558,11 +1797,7 @@ func (a *App) layoutApprovalCard(gtx layout.Context, p engine.ApprovalPrompt) la
 			}),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				return fillRoundedCard(gtx, uiPalette.Card, uiPalette.Border, unit.Dp(6), unit.Dp(8), func(gtx layout.Context) layout.Dimensions {
-					body := target
-					if p.CWD != "" {
-						body = fmt.Sprintf("cwd: %s\n%s", p.CWD, target)
-					}
-					lbl := material.Caption(a.th, body)
+					lbl := material.Caption(a.th, approvalTargetText(p))
 					lbl.Font.Typeface = fonts.MonoTypeface
 					lbl.Color = uiPalette.Text
 					return lbl.Layout(gtx)
@@ -1591,6 +1826,84 @@ func (a *App) layoutApprovalCard(gtx layout.Context, p engine.ApprovalPrompt) la
 			}),
 		)
 	})
+}
+
+// approvalTargetText is the monospace body of an approval card: the command
+// (or attachment path) awaiting approval, preceded by its working directory.
+// Invisible and bidi characters are shown as visible escapes so the text
+// cannot display differently from the bytes that would run; the prompt that
+// is approved is never modified.
+func approvalTargetText(p engine.ApprovalPrompt) string {
+	target := p.Command
+	if p.ToolName == "view_attachment" {
+		target = p.FilePath
+	}
+	target = escapeInvisibleRunes(target)
+	if p.CWD != "" {
+		return fmt.Sprintf("cwd: %s\n%s", escapeInvisibleRunes(p.CWD), target)
+	}
+	return target
+}
+
+// Delimiters of visible escapes. IBM Plex lacks U+27E8/U+27E9, so the single
+// guillemets U+2039/U+203A are used; literal occurrences of them are escaped
+// too, which keeps the escaping unambiguous.
+const (
+	escapeOpen  = '‹'
+	escapeClose = '›'
+)
+
+// escapeInvisibleRunes returns s for display with every character that could
+// make the rendered text differ from its bytes replaced by a visible escape
+// such as ‹U+202E›. That covers bidi controls (U+202A–U+202E, U+2066–U+2069,
+// U+200E, U+200F, U+061C) and every other format character, control
+// characters other than newline and tab, line and paragraph separators,
+// non-ASCII spaces (which look like a space but do not split shell words),
+// variation selectors and invisible fillers, the escape delimiters
+// themselves, and invalid UTF-8 bytes (shown as ‹0xFF›).
+func escapeInvisibleRunes(s string) string {
+	clean := true
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if (r == utf8.RuneError && size == 1) || needsVisibleEscape(r) {
+			clean = false
+			break
+		}
+		i += size
+	}
+	if clean {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s) + 16)
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		switch {
+		case r == utf8.RuneError && size == 1:
+			fmt.Fprintf(&b, "%c0x%02X%c", escapeOpen, s[i], escapeClose)
+		case needsVisibleEscape(r):
+			fmt.Fprintf(&b, "%cU+%04X%c", escapeOpen, r, escapeClose)
+		default:
+			b.WriteString(s[i : i+size])
+		}
+		i += size
+	}
+	return b.String()
+}
+
+func needsVisibleEscape(r rune) bool {
+	switch r {
+	case '\n', '\t', ' ':
+		return false
+	case escapeOpen, escapeClose,
+		'\u034F',           // combining grapheme joiner
+		'\u115F', '\u1160', // Hangul choseong/jungseong fillers
+		'\u17B4', '\u17B5', // Khmer inherent vowels
+		'\u3164', '\uFFA0': // Hangul fillers
+		return true
+	}
+	return unicode.IsControl(r) ||
+		unicode.In(r, unicode.Cf, unicode.Zs, unicode.Zl, unicode.Zp, unicode.Variation_Selector)
 }
 
 func (a *App) layoutDecisionCard(gtx layout.Context, d hitl.DecisionCard) layout.Dimensions {
@@ -1627,12 +1940,12 @@ func (a *App) layoutDecisionCard(gtx layout.Context, d hitl.DecisionCard) layout
 		if d.Spec.Context != "" {
 			rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				return layout.Inset{Top: unit.Dp(6), Bottom: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-					return a.layoutMarkdown(gtx, "decctx:"+d.CallID, d.Spec.Context, mdThemeOpts{
+					return a.layoutMarkdown(gtx, "decctx:"+d.CallID, d.Spec.Context, a.mdTheme(mdThemeOpts{
 						BaseSize:  unit.Sp(15.25),
 						TextColor: uiPalette.Text,
 						MutedCol:  uiPalette.TextMuted,
 						CodeBg:    uiPalette.Card,
-					})
+					}))
 				})
 			}))
 		}
@@ -1665,12 +1978,12 @@ func (a *App) layoutDecisionCard(gtx layout.Context, d hitl.DecisionCard) layout
 							if pair.Answer != "" {
 								qaParts = append(qaParts, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 									return layout.Inset{Top: unit.Dp(4)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-										return a.layoutMarkdown(gtx, fmt.Sprintf("decqa:%s:%d", d.CallID, qIdx), pair.Answer, mdThemeOpts{
+										return a.layoutMarkdown(gtx, fmt.Sprintf("decqa:%s:%d", d.CallID, qIdx), pair.Answer, a.mdTheme(mdThemeOpts{
 											BaseSize:  unit.Sp(14),
 											TextColor: uiPalette.TextMuted,
 											MutedCol:  uiPalette.TextMuted,
 											CodeBg:    uiPalette.CardAlt,
-										})
+										}))
 									})
 								}))
 							}
@@ -1750,7 +2063,7 @@ func (a *App) layoutDecisionQuestion(gtx layout.Context, q hitl.DecisionQuestion
 		cur, _ := a.decisionAnswers[q.ID].(string)
 		for _, opt := range q.Options {
 			o := opt
-			clk := a.decisionClick(q.ID + ":" + o.ID)
+			clk := a.decisionClick(decisionOptionKey{question: q.ID, option: o.ID})
 			if clk.Clicked(gtx) && cur != o.ID {
 				a.decisionAnswers[q.ID] = o.ID
 				cur = o.ID
@@ -1804,7 +2117,7 @@ func (a *App) layoutDecisionQuestion(gtx layout.Context, q hitl.DecisionQuestion
 		a.decisionAnswers[q.ID] = sel
 		for _, opt := range q.Options {
 			o := opt
-			clk := a.decisionClick(q.ID + ":" + o.ID)
+			clk := a.decisionClick(decisionOptionKey{question: q.ID, option: o.ID})
 			if clk.Clicked(gtx) {
 				sel[o.ID] = !sel[o.ID]
 				gtx.Execute(op.InvalidateCmd{})
@@ -1873,19 +2186,9 @@ func (a *App) layoutDecisionQuestion(gtx layout.Context, q hitl.DecisionQuestion
 		norm := safeNormRange(cur, minV, maxV)
 		sl := a.decisionSlider(q.ID, norm)
 		if sl.Update(gtx) {
-			val := lerpRange(minV, maxV, float64(sl.Value))
-			if q.Step > 0 && !math.IsNaN(q.Step) && !math.IsInf(q.Step, 0) {
-				steps := math.Round((val - minV) / q.Step)
-				if !math.IsNaN(steps) && !math.IsInf(steps, 0) {
-					val = minV + steps*q.Step
-				}
-			}
-			if val < minV {
-				val = minV
-			}
-			if val > maxV {
-				val = maxV
-			}
+			// Snap to the step grid without leaving it at either end (rounding
+			// and then clamping could land on maxV between grid points).
+			val := snapSliderValue(sl.Value, minV, maxV, q.Step)
 			cur = val
 			norm = safeNormRange(cur, minV, maxV)
 			a.decisionAnswers[q.ID] = val
@@ -1937,7 +2240,7 @@ func (a *App) resetDecisionDrafts() {
 	a.activeDecCallID = ""
 	a.activeDecTitle = ""
 	a.decisionAnswers = make(map[string]any)
-	a.decisionClicks = make(map[string]*widget.Clickable)
+	a.decisionClicks = make(map[decisionOptionKey]*widget.Clickable)
 	a.decisionSliders = make(map[string]*widget.Float)
 	a.decisionEditors = make(map[string]*widget.Editor)
 	a.decisionNoteEd.SetText("")
@@ -2094,11 +2397,19 @@ func (a *App) collectDecisionAnswers(d hitl.DecisionCard) map[string]any {
 	return out
 }
 
+// decisionPanelScopeKey scopes the runtime state of a decision's embedded
+// visual. Components are quoted so IDs containing ':' cannot collide.
 func decisionPanelScopeKey(d hitl.DecisionCard) string {
 	if d.Spec.Visual == nil {
 		return ""
 	}
-	return fmt.Sprintf("decision:%s:%s", d.Spec.Title, d.Spec.Visual.ID)
+	return fmt.Sprintf("decision:%q:%q", d.Spec.Title, d.Spec.Visual.ID)
+}
+
+// stepPanelScopeKey scopes the runtime state of a visual presented in a step.
+// Components are quoted so IDs containing ':' cannot collide.
+func stepPanelScopeKey(turnID int, stepID, visualID string) string {
+	return fmt.Sprintf("step:%d:%q:%q", turnID, stepID, visualID)
 }
 
 func (a *App) isBlockingEditorFocused(gtx layout.Context) bool {
@@ -2146,12 +2457,12 @@ func (a *App) layoutFinishedSummary(gtx layout.Context, turnID int, summary stri
 				return layout.Inset{Bottom: unit.Dp(6)}.Layout(gtx, lbl.Layout)
 			}),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				return a.layoutMarkdown(gtx, fmt.Sprintf("fin:%d", turnID), summary, mdThemeOpts{
+				return a.layoutMarkdown(gtx, fmt.Sprintf("fin:%d", turnID), summary, a.mdTheme(mdThemeOpts{
 					BaseSize:  unit.Sp(15.75),
 					TextColor: uiPalette.Text,
 					MutedCol:  uiPalette.TextMuted,
 					CodeBg:    uiPalette.Card,
-				})
+				}))
 			}),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				return layout.Inset{Top: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
@@ -2203,7 +2514,7 @@ func (a *App) layoutComprehensionQuiz(gtx layout.Context, turnID int, q hitl.Qui
 			}
 			for _, qq := range q.Questions {
 				item := qq
-				qKey := fmt.Sprintf("%d:%s", turnID, item.ID)
+				qKey := quizQuestionKey{turn: turnID, question: item.ID}
 				picked := a.quizPicked[qKey]
 				rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 					return layout.Inset{Top: unit.Dp(6), Bottom: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
@@ -2216,7 +2527,7 @@ func (a *App) layoutComprehensionQuiz(gtx layout.Context, turnID int, q hitl.Qui
 						}))
 						for _, opt := range item.Options {
 							o := opt
-							oClk := a.quizOptClick(qKey + ":" + o.ID)
+							oClk := a.quizOptClick(quizOptionKey{turn: turnID, question: item.ID, option: o.ID})
 							if oClk.Clicked(gtx) && picked != o.ID {
 								a.quizPicked[qKey] = o.ID
 								picked = o.ID
@@ -2269,52 +2580,54 @@ func (a *App) layoutComprehensionQuiz(gtx layout.Context, turnID int, q hitl.Qui
 	})
 }
 
+// composerStatus is one status line shown above the composer input.
+type composerStatus struct {
+	text  string
+	color color.NRGBA
+}
+
+// composerView is the composer state drawn in one frame.
+type composerView struct {
+	attachments []session.ContentPart
+	ids         []uint64
+	picking     bool
+	status      []composerStatus
+}
+
+func (a *App) snapshotComposer() composerView {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.syncAttachmentIDsLocked()
+	v := composerView{
+		attachments: append([]session.ContentPart(nil), a.pendingAttachments...),
+		ids:         append([]uint64(nil), a.pendingAttachmentIDs...),
+		picking:     a.pickingFile,
+	}
+	if a.attachLoading > 0 {
+		v.status = append(v.status, composerStatus{"Attaching…", uiPalette.TextMuted})
+	}
+	for _, msg := range a.attachErrs {
+		v.status = append(v.status, composerStatus{"Attachment error: " + msg, uiPalette.Danger})
+	}
+	if a.submitErr != "" {
+		v.status = append(v.status, composerStatus{"Send failed: " + a.submitErr, uiPalette.Danger})
+	}
+	if a.linkErr != "" {
+		v.status = append(v.status, composerStatus{"Could not open link: " + a.linkErr, uiPalette.Danger})
+	}
+	return v
+}
+
 func (a *App) layoutComposer(gtx layout.Context, tel engine.Telemetry) layout.Dimensions {
+	// Handle every input before snapshotting state so the outcome of this
+	// frame's actions, including an error from an Enter submit, is drawn in
+	// this same frame.
 	if a.attachBtn.Clicked(gtx) {
-		a.launchAttachmentPicker()
+		a.toggleAttachmentPicker()
 	}
 	if a.sendBtn.Clicked(gtx) {
 		a.submitComposer()
 	}
-
-	a.mu.Lock()
-	for len(a.pendingAttachmentIDs) < len(a.pendingAttachments) {
-		a.nextAttachID++
-		a.pendingAttachmentIDs = append(a.pendingAttachmentIDs, a.nextAttachID)
-	}
-	if len(a.pendingAttachmentIDs) > len(a.pendingAttachments) {
-		a.pendingAttachmentIDs = a.pendingAttachmentIDs[:len(a.pendingAttachments)]
-	}
-	attachments := append([]session.ContentPart(nil), a.pendingAttachments...)
-	attachmentIDs := append([]uint64(nil), a.pendingAttachmentIDs...)
-	picking := a.pickingFile
-	attachErr := a.attachErr
-	a.mu.Unlock()
-
-	// Process remove clicks on pending attachment chips using monotonic chip IDs
-	// so deleting chip 0 never aliases chip 1's widget.Clickable on the same frame.
-	var removeID uint64
-	for _, id := range attachmentIDs {
-		if a.attachDelClick(id).Clicked(gtx) {
-			removeID = id
-		}
-	}
-	if removeID != 0 {
-		delete(a.attachDelClicks, removeID)
-		a.mu.Lock()
-		for i, id := range a.pendingAttachmentIDs {
-			if id == removeID && i < len(a.pendingAttachments) {
-				a.pendingAttachments = append(a.pendingAttachments[:i], a.pendingAttachments[i+1:]...)
-				a.pendingAttachmentIDs = append(a.pendingAttachmentIDs[:i], a.pendingAttachmentIDs[i+1:]...)
-				break
-			}
-		}
-		attachments = append([]session.ContentPart(nil), a.pendingAttachments...)
-		attachmentIDs = append([]uint64(nil), a.pendingAttachmentIDs...)
-		a.mu.Unlock()
-		gtx.Execute(op.InvalidateCmd{})
-	}
-
 	for {
 		ev, ok := a.composer.Update(gtx)
 		if !ok {
@@ -2336,8 +2649,26 @@ func (a *App) layoutComposer(gtx layout.Context, tel engine.Telemetry) layout.Di
 		}
 		if de, isData := ev.(transfer.DataEvent); isData && de.Type == "text/uri-list" && de.Open != nil {
 			a.handleComposerFileDrop(de.Open())
-			gtx.Execute(op.InvalidateCmd{})
 		}
+	}
+
+	// Process remove clicks on pending attachment chips using monotonic chip IDs
+	// so deleting chip 0 never aliases chip 1's widget.Clickable on the same frame.
+	a.mu.Lock()
+	a.syncAttachmentIDsLocked()
+	chipIDs := append([]uint64(nil), a.pendingAttachmentIDs...)
+	a.mu.Unlock()
+	for _, id := range chipIDs {
+		if a.attachDelClick(id).Clicked(gtx) {
+			a.removePendingAttachment(id)
+		}
+	}
+
+	view := a.snapshotComposer()
+	if tel.ShellWarning != "" {
+		// Shell setup problems found at startup (for example, no PowerShell 7
+		// or no process containment) stay visible for the whole session.
+		view.status = append([]composerStatus{{"Shell warning: " + tel.ShellWarning, uiPalette.Warn}}, view.status...)
 	}
 
 	hint := "Describe a task or ask ace... (Enter to send, Shift+Enter for newline)"
@@ -2352,36 +2683,41 @@ func (a *App) layoutComposer(gtx layout.Context, tel engine.Telemetry) layout.Di
 		btnBg = uiPalette.Warn
 	}
 	attachLabel := "Attach"
-	if picking {
-		attachLabel = "Picking..."
+	if view.picking {
+		// The button cancels the open picker request (see toggleAttachmentPicker).
+		attachLabel = "Cancel Picking"
 	}
 
 	m := op.Record(gtx.Ops)
 	dims := layout.Inset{Top: unit.Dp(12), Bottom: unit.Dp(12), Left: unit.Dp(18), Right: unit.Dp(18)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 		var rows []layout.FlexChild
-		if attachErr != "" {
+		for _, st := range view.status {
+			line := st
 			rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				lbl := material.Caption(a.th, "Attachment error: "+attachErr)
-				lbl.Color = uiPalette.Danger
+				lbl := material.Caption(a.th, line.text)
+				lbl.Color = line.color
 				return layout.Inset{Bottom: unit.Dp(4)}.Layout(gtx, lbl.Layout)
 			}))
 		}
-		if len(attachments) > 0 {
+		if len(view.attachments) > 0 {
 			rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				return layout.Inset{Bottom: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-					return a.attachChipsList.Layout(gtx, len(attachments), func(gtx layout.Context, idx int) layout.Dimensions {
-						part := attachments[idx]
+					return a.attachChipsList.Layout(gtx, len(view.attachments), func(gtx layout.Context, idx int) layout.Dimensions {
+						part := view.attachments[idx]
 						name := part.Filename
 						if name == "" {
 							name = string(part.Kind)
 						}
-						label := fmt.Sprintf("%s (%s) ×", name, part.MIMEType)
+						label := fmt.Sprintf("%s ×", name)
+						if part.MIMEType != "" {
+							label = fmt.Sprintf("%s (%s) ×", name, part.MIMEType)
+						}
 						inset := layout.Inset{}
 						if idx > 0 {
 							inset.Left = unit.Dp(6)
 						}
 						return inset.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-							return drawActionButton(gtx, a.th, a.attachDelClick(attachmentIDs[idx]), label, uiPalette.Accent, uiPalette.AccentSoft)
+							return drawActionButton(gtx, a.th, a.attachDelClick(view.ids[idx]), label, uiPalette.Accent, uiPalette.AccentSoft)
 						})
 					})
 				})
@@ -2425,49 +2761,228 @@ func (a *App) layoutComposer(gtx layout.Context, tel engine.Telemetry) layout.Di
 	return dims
 }
 
+// syncAttachmentIDsLocked keeps exactly one chip ID per pending attachment,
+// assigning IDs to attachments added without one. a.mu must be held.
+func (a *App) syncAttachmentIDsLocked() {
+	for len(a.pendingAttachmentIDs) < len(a.pendingAttachments) {
+		a.nextAttachID++
+		a.pendingAttachmentIDs = append(a.pendingAttachmentIDs, a.nextAttachID)
+	}
+	if len(a.pendingAttachmentIDs) > len(a.pendingAttachments) {
+		a.pendingAttachmentIDs = a.pendingAttachmentIDs[:len(a.pendingAttachments)]
+	}
+}
+
+// addPendingAttachmentLocked appends part with a fresh chip ID. a.mu must be held.
+func (a *App) addPendingAttachmentLocked(part session.ContentPart) {
+	a.syncAttachmentIDsLocked()
+	a.nextAttachID++
+	a.pendingAttachments = append(a.pendingAttachments, part)
+	a.pendingAttachmentIDs = append(a.pendingAttachmentIDs, a.nextAttachID)
+}
+
+// removePendingAttachment drops the pending attachment with chip ID id.
+func (a *App) removePendingAttachment(id uint64) {
+	a.mu.Lock()
+	a.syncAttachmentIDsLocked()
+	for i, pid := range a.pendingAttachmentIDs {
+		if pid == id {
+			copy(a.pendingAttachments[i:], a.pendingAttachments[i+1:])
+			a.pendingAttachments[len(a.pendingAttachments)-1] = session.ContentPart{}
+			a.pendingAttachments = a.pendingAttachments[:len(a.pendingAttachments)-1]
+			a.pendingAttachmentIDs = append(a.pendingAttachmentIDs[:i], a.pendingAttachmentIDs[i+1:]...)
+			break
+		}
+	}
+	a.mu.Unlock()
+	delete(a.attachDelClicks, id)
+}
+
+// handleComposerFileDrop attaches the local files named by a dropped
+// text/uri-list. Reading the list, opening the files, and harness validation
+// all run on a background goroutine, so a slow source (a FIFO or a hung
+// network mount) can never stall the frame loop; the composer shows
+// "Attaching…" until the drop has been processed. Every rejected file gets
+// its own error line.
 func (a *App) handleComposerFileDrop(rc io.ReadCloser) {
 	if rc == nil {
 		return
 	}
-	defer rc.Close()
-	raw, err := io.ReadAll(io.LimitReader(rc, 64*1024))
-	if err != nil {
-		a.mu.Lock()
-		a.attachErr = "drop read failed: " + err.Error()
-		a.mu.Unlock()
-		return
+	a.mu.Lock()
+	a.clearSettledAttachErrsLocked()
+	a.attachLoading++
+	a.mu.Unlock()
+
+	go func() {
+		defer a.finishAttachLoad()
+		paths, err := readDroppedFilePaths(rc)
+		if err != nil {
+			a.recordAttachErr(err.Error())
+			return
+		}
+		for _, p := range paths {
+			a.attachFromPath(p)
+		}
+	}()
+}
+
+// clearSettledAttachErrsLocked clears the errors of finished attachment
+// batches when a new action begins. While a batch is still loading its errors
+// stay, so that every per-file failure remains visible. a.mu must be held.
+func (a *App) clearSettledAttachErrsLocked() {
+	if a.attachLoading == 0 {
+		a.attachErrs = nil
 	}
+}
+
+// readDroppedFilePaths reads a bounded text/uri-list and returns the local
+// file paths it names, skipping comments and non-file URIs.
+func readDroppedFilePaths(rc io.ReadCloser) ([]string, error) {
+	defer rc.Close()
+	raw, err := io.ReadAll(io.LimitReader(rc, maxURIListBytes))
+	if err != nil {
+		return nil, fmt.Errorf("read dropped file list: %w", err)
+	}
+	var paths []string
 	for _, line := range strings.Split(string(raw), "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		path, ok := parseFileURIPath(line)
-		if !ok {
-			continue
+		if p, ok := parseFileURIPath(line); ok {
+			paths = append(paths, p)
 		}
-		f, err := os.Open(path)
-		if err != nil {
-			a.mu.Lock()
-			a.attachErr = err.Error()
-			a.mu.Unlock()
-			continue
-		}
-		part, valErr := a.readValidatedAttachment(f)
-		_ = f.Close()
-		if valErr != nil {
-			a.mu.Lock()
-			a.attachErr = valErr.Error()
-			a.mu.Unlock()
-			continue
-		}
-		a.mu.Lock()
-		a.nextAttachID++
-		a.pendingAttachments = append(a.pendingAttachments, part)
-		a.pendingAttachmentIDs = append(a.pendingAttachmentIDs, a.nextAttachID)
-		a.attachErr = ""
-		a.mu.Unlock()
 	}
+	return paths, nil
+}
+
+func (a *App) finishAttachLoad() {
+	a.mu.Lock()
+	a.attachLoading--
+	a.mu.Unlock()
+	a.requestRedraw()
+}
+
+func (a *App) recordAttachErr(msg string) {
+	a.mu.Lock()
+	a.attachErrs = append(a.attachErrs, msg)
+	a.mu.Unlock()
+	a.requestRedraw()
+}
+
+// attachFromPath loads one file as a pending attachment, or records an error
+// naming the file if it is rejected. It performs blocking filesystem I/O and
+// must not run on the UI goroutine.
+func (a *App) attachFromPath(path string) {
+	part, err := a.loadAttachmentFromPath(path)
+	if err != nil {
+		var pathErr *os.PathError
+		if errors.As(err, &pathErr) {
+			err = pathErr.Err // The file name is already part of the message.
+		}
+		a.recordAttachErr(fmt.Sprintf("%s: %v", filepath.Base(path), err))
+		return
+	}
+	a.mu.Lock()
+	a.addPendingAttachmentLocked(part)
+	a.mu.Unlock()
+	a.requestRedraw()
+}
+
+// loadAttachmentFromPath turns path into a composer attachment. The file is
+// stat'ed first and must be a non-empty regular file that passes the engine's
+// ~/.ace_harness guard, so FIFOs and devices are never opened. A PNG, JPEG,
+// GIF, or WebP image of at most 20 MB is attached as an image; any other file
+// (including PDFs) is attached as a text reference to its absolute path,
+// without its contents, so the agent opens it with its own tools (see
+// engine.ComposerAttachmentPart).
+func (a *App) loadAttachmentFromPath(path string) (session.ContentPart, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return session.ContentPart{}, err
+	}
+	check := func(info os.FileInfo) error {
+		if a.eng == nil {
+			return nil
+		}
+		return a.eng.ValidateAttachmentFile(abs, info)
+	}
+	info, err := os.Stat(abs)
+	if err != nil {
+		return session.ContentPart{}, err
+	}
+	if info.Mode().IsRegular() && info.Size() > maxComposerAttachByte {
+		// Too large to send as an image, so it can only be a path reference.
+		if err := check(info); err != nil {
+			return session.ContentPart{}, err
+		}
+		return engine.ComposerAttachmentPart(abs, nil), nil
+	}
+	f, _, err := openVerifiedRegularFile(abs, maxComposerAttachByte, check)
+	if err != nil {
+		if errors.Is(err, errFileTooLarge) {
+			// File grew past 20 MB between the pre-stat and open: attach as a path reference.
+			if info2, statErr := os.Stat(abs); statErr == nil && info2.Mode().IsRegular() {
+				if err := check(info2); err != nil {
+					return session.ContentPart{}, err
+				}
+				return engine.ComposerAttachmentPart(abs, nil), nil
+			}
+		}
+		return session.ContentPart{}, err
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, maxComposerAttachByte+1))
+	if err != nil {
+		return session.ContentPart{}, fmt.Errorf("read file: %w", err)
+	}
+	if len(raw) > maxComposerAttachByte {
+		return engine.ComposerAttachmentPart(abs, nil), nil
+	}
+	return engine.ComposerAttachmentPart(abs, raw), nil
+}
+
+var errFileTooLarge = errors.New("file exceeds size limit")
+
+// openVerifiedRegularFile stats path without opening it and requires a
+// non-empty regular file of at most maxBytes, so directories, FIFOs, and
+// devices are rejected before an open could block on them. check, if
+// non-nil, vets the pre-open FileInfo. After opening, the handle is stat'ed
+// again and must still be the same regular file, which rejects a file
+// swapped in between the two steps.
+func openVerifiedRegularFile(path string, maxBytes int64, check func(os.FileInfo) error) (*os.File, os.FileInfo, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, nil, errors.New("not a regular file")
+	}
+	if info.Size() == 0 {
+		return nil, nil, errors.New("file is empty")
+	}
+	if info.Size() > maxBytes {
+		return nil, nil, fmt.Errorf("%w (%d MB limit)", errFileTooLarge, maxBytes/1_000_000)
+	}
+	if check != nil {
+		if err := check(info); err != nil {
+			return nil, nil, err
+		}
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	opened, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, fmt.Errorf("inspect opened file: %w", err)
+	}
+	if !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
+		_ = f.Close()
+		return nil, nil, errors.New("file changed while it was being opened")
+	}
+	return f, opened, nil
 }
 
 func parseFileURIPath(rawURI string) (string, bool) {
@@ -2497,186 +3012,106 @@ func parseFileURIPath(rawURI string) (string, bool) {
 	return p, p != ""
 }
 
+// toggleAttachmentPicker opens the native file picker, or cancels the
+// request if a picker is already open (the Attach button reads "Cancel
+// Picking" meanwhile).
+func (a *App) toggleAttachmentPicker() {
+	a.mu.Lock()
+	picking, cancel := a.pickingFile, a.pickCancel
+	a.mu.Unlock()
+	if picking {
+		if cancel != nil {
+			cancel()
+		}
+		return
+	}
+	a.launchAttachmentPicker()
+}
+
+// launchAttachmentPicker shows the native file picker on a background
+// goroutine and attaches the chosen file through the same Stat-before-Open
+// path as drag and drop.
 func (a *App) launchAttachmentPicker() {
 	if a.picker == nil {
 		return
 	}
+	ctx, cancel := context.WithCancel(context.Background())
 	a.mu.Lock()
 	if a.pickingFile {
 		a.mu.Unlock()
+		cancel()
 		return
 	}
 	a.pickingFile = true
-	a.attachErr = ""
+	a.pickCancel = cancel
+	a.clearSettledAttachErrsLocked()
 	a.mu.Unlock()
 
 	go func() {
-		defer func() {
-			a.mu.Lock()
-			a.pickingFile = false
-			a.mu.Unlock()
-			if a.win != nil {
-				a.win.Invalidate()
-			}
-		}()
-
-		rc, err := a.picker.chooseFile(".png", ".jpg", ".jpeg", ".webp", ".gif", ".pdf")
-		if err != nil {
-			if errors.Is(err, errFilePickerCanceled) {
-				return
-			}
-			a.mu.Lock()
-			a.attachErr = err.Error()
-			a.mu.Unlock()
-			return
-		}
-		defer rc.Close()
-
-		part, err := a.readValidatedAttachment(rc)
-		if err != nil {
-			a.mu.Lock()
-			a.attachErr = err.Error()
-			a.mu.Unlock()
-			return
-		}
-
+		path, err := a.picker.chooseFile(ctx, ".png", ".jpg", ".jpeg", ".webp", ".gif", ".pdf")
+		cancel()
 		a.mu.Lock()
-		a.nextAttachID++
-		a.pendingAttachments = append(a.pendingAttachments, part)
-		a.pendingAttachmentIDs = append(a.pendingAttachmentIDs, a.nextAttachID)
-		a.attachErr = ""
+		a.pickingFile = false
+		a.pickCancel = nil
+		switch {
+		case err == nil:
+			a.attachLoading++
+		case !errors.Is(err, errFilePickerCanceled):
+			a.attachErrs = append(a.attachErrs, "file picker: "+err.Error())
+		}
 		a.mu.Unlock()
-	}()
-}
-
-func (a *App) readValidatedAttachment(rc io.ReadCloser) (session.ContentPart, error) {
-	return readAttachmentWithValidator(rc, func(rawPath string, info os.FileInfo) error {
-		if a.eng == nil {
-			return nil
-		}
-		return a.eng.ValidateAttachmentFile(rawPath, info)
-	})
-}
-
-func readAttachmentFromReader(rc io.ReadCloser) (session.ContentPart, error) {
-	return readAttachmentWithValidator(rc, nil)
-}
-
-func readAttachmentWithValidator(rc io.ReadCloser, validate func(rawPath string, info os.FileInfo) error) (session.ContentPart, error) {
-	var rawPath string
-	if named, ok := rc.(interface{ Name() string }); ok {
-		rawPath = strings.TrimSpace(named.Name())
-	}
-	var info os.FileInfo
-	if statter, ok := rc.(interface{ Stat() (os.FileInfo, error) }); ok {
-		st, err := statter.Stat()
+		a.requestRedraw()
 		if err != nil {
-			return session.ContentPart{}, fmt.Errorf("inspect file: %w", err)
+			return
 		}
-		info = st
-		if info.IsDir() || !info.Mode().IsRegular() {
-			return session.ContentPart{}, errors.New("selected attachment must be a regular file")
-		}
-		if info.Size() == 0 {
-			return session.ContentPart{}, errors.New("selected file is empty")
-		}
-		if info.Size() > maxComposerAttachByte {
-			return session.ContentPart{}, fmt.Errorf("file exceeds %d MB limit", maxComposerAttachByte/1_000_000)
-		}
-	}
-	if validate != nil {
-		if err := validate(rawPath, info); err != nil {
-			return session.ContentPart{}, err
-		}
-	}
-
-	raw, err := io.ReadAll(io.LimitReader(rc, maxComposerAttachByte+1))
-	if err != nil {
-		return session.ContentPart{}, fmt.Errorf("read file: %w", err)
-	}
-	if len(raw) == 0 {
-		return session.ContentPart{}, errors.New("selected file is empty")
-	}
-	if len(raw) > maxComposerAttachByte {
-		return session.ContentPart{}, fmt.Errorf("file exceeds %d MB limit", maxComposerAttachByte/1_000_000)
-	}
-
-	filename := "attachment"
-	if rawPath != "" {
-		filename = filepath.Base(rawPath)
-	}
-
-	mime := sniffComposerMIME(filename, raw)
-	kind := session.PartFile
-	if strings.HasPrefix(mime, "image/") && !strings.EqualFold(mime, "image/svg+xml") {
-		kind = session.PartImage
-	}
-	return session.ContentPart{
-		Kind:       kind,
-		MIMEType:   mime,
-		DataBase64: base64.StdEncoding.EncodeToString(raw),
-		Filename:   filename,
-	}, nil
-}
-
-func sniffComposerMIME(filename string, raw []byte) string {
-	detected := ""
-	if len(raw) > 0 {
-		detected = http.DetectContentType(raw)
-		if semi := strings.IndexByte(detected, ';'); semi >= 0 {
-			detected = strings.TrimSpace(detected[:semi])
-		}
-		switch detected {
-		case "image/png", "image/jpeg", "image/gif", "image/webp", "application/pdf":
-			return detected
-		}
-	}
-	switch strings.ToLower(filepath.Ext(filename)) {
-	case ".png":
-		return "image/png"
-	case ".jpg", ".jpeg":
-		return "image/jpeg"
-	case ".webp":
-		return "image/webp"
-	case ".gif":
-		return "image/gif"
-	case ".pdf":
-		return "application/pdf"
-	case ".svg":
-		return "image/svg+xml"
-	}
-	if detected != "" {
-		return detected
-	}
-	return "application/octet-stream"
+		defer a.finishAttachLoad()
+		a.attachFromPath(path)
+	}()
 }
 
 func (a *App) submitComposer() {
 	txt := strings.TrimSpace(a.composer.Text())
 	a.mu.Lock()
+	a.syncAttachmentIDsLocked()
 	attachments := append([]session.ContentPart(nil), a.pendingAttachments...)
-	if txt == "" && len(attachments) == 0 {
-		a.mu.Unlock()
-		return
-	}
+	sentIDs := append([]uint64(nil), a.pendingAttachmentIDs...)
 	a.mu.Unlock()
-
-	if err := a.eng.SubmitUserInput(txt, attachments); err != nil {
-		a.mu.Lock()
-		a.attachErr = err.Error()
-		a.mu.Unlock()
+	if txt == "" && len(attachments) == 0 {
 		return
 	}
 
+	if err := a.submitUserInput(txt, attachments); err != nil {
+		a.mu.Lock()
+		a.submitErr = err.Error()
+		a.mu.Unlock()
+		a.requestRedraw()
+		return
+	}
+
+	// Remove only the attachments that were sent. A picker or drop that
+	// finished while SubmitUserInput ran keeps its attachment pending for the
+	// next message instead of losing it.
+	sent := make(map[uint64]bool, len(sentIDs))
+	for _, id := range sentIDs {
+		sent[id] = true
+	}
 	a.mu.Lock()
-	clearedIDs := append([]uint64(nil), a.pendingAttachmentIDs...)
-	a.pendingAttachments = nil
-	a.pendingAttachmentIDs = nil
-	a.attachErr = ""
+	keptParts := make([]session.ContentPart, 0, len(a.pendingAttachments))
+	keptIDs := make([]uint64, 0, len(a.pendingAttachmentIDs))
+	for i, id := range a.pendingAttachmentIDs {
+		if !sent[id] {
+			keptParts = append(keptParts, a.pendingAttachments[i])
+			keptIDs = append(keptIDs, id)
+		}
+	}
+	a.pendingAttachments = keptParts
+	a.pendingAttachmentIDs = keptIDs
+	a.clearSettledAttachErrsLocked()
+	a.submitErr = ""
 	a.lastErr = ""
 	a.mu.Unlock()
 
-	for _, id := range clearedIDs {
+	for _, id := range sentIDs {
 		delete(a.attachDelClicks, id)
 	}
 
@@ -2852,6 +3287,573 @@ func (a *App) layoutBottomBar(gtx layout.Context, tel engine.Telemetry, hasHisto
 	)
 }
 
+// --- Image previews: background decode, downscale, and bounded LRU cache ---
+
+// previewState is the lifecycle of one cached image preview.
+type previewState uint8
+
+const (
+	previewLoading previewState = iota
+	previewReady
+	previewFailed
+)
+
+// cachedPreview is one decoded image preview, or a cached decode failure.
+type cachedPreview struct {
+	key     any
+	state   previewState
+	op      paint.ImageOp
+	size    image.Point // pixel size of op, after any downscaling
+	srcSize image.Point // dimensions of the encoded source image
+	errMsg  string
+	cost    int64
+	elem    *list.Element
+}
+
+// decodedPreview is the result of a background decode.
+type decodedPreview struct {
+	img     *image.RGBA
+	srcSize image.Point
+	err     error
+}
+
+// previewCache holds decoded previews under a byte budget of decoded pixels
+// with least-recently-used eviction. Failures are cached too, at a small
+// nominal cost, so a broken image is not decoded again on every frame.
+// Entries still decoding cost nothing and are never evicted. The cache is
+// owned by the UI goroutine.
+type previewCache struct {
+	budget  int64
+	used    int64
+	entries map[any]*cachedPreview
+	lru     list.List // Front is most recently used.
+}
+
+func newPreviewCache(budget int64) *previewCache {
+	return &previewCache{budget: budget, entries: make(map[any]*cachedPreview)}
+}
+
+// get returns the entry for key, marking it most recently used.
+func (c *previewCache) get(key any) *cachedPreview {
+	p := c.entries[key]
+	if p != nil {
+		c.lru.MoveToFront(p.elem)
+	}
+	return p
+}
+
+func (c *previewCache) add(p *cachedPreview) {
+	c.entries[p.key] = p
+	p.elem = c.lru.PushFront(p)
+	c.used += p.cost
+	c.evict()
+}
+
+// complete records the outcome of p's decode, if p is still cached.
+func (c *previewCache) complete(p *cachedPreview, res decodedPreview) {
+	if c.entries[p.key] != p {
+		return
+	}
+	p.srcSize = res.srcSize
+	if res.err != nil {
+		p.state = previewFailed
+		p.errMsg = res.err.Error()
+		p.cost = failedPreviewCost
+	} else {
+		p.state = previewReady
+		p.op = paint.NewImageOp(res.img)
+		p.op.Filter = paint.FilterLinear
+		p.size = res.img.Bounds().Size()
+		p.cost = int64(p.size.X) * int64(p.size.Y) * 4
+	}
+	c.used += p.cost
+	if p.elem != nil {
+		c.lru.MoveToFront(p.elem)
+	}
+	c.evict()
+}
+
+// evict drops least recently used finished entries until the cache fits its
+// budget. The most recently used entry is always kept.
+func (c *previewCache) evict() {
+	for e := c.lru.Back(); e != nil && c.used > c.budget && e != c.lru.Front(); {
+		prev := e.Prev()
+		if p := e.Value.(*cachedPreview); p.state != previewLoading {
+			c.lru.Remove(e)
+			delete(c.entries, p.key)
+			c.used -= p.cost
+		}
+		e = prev
+	}
+}
+
+// requestPreview returns the cached preview for key, starting load on a
+// background goroutine if there is none. The calling (UI) goroutine never
+// decodes; the result is published through postUI, which also requests a
+// redraw so the preview appears as soon as it is ready.
+func (a *App) requestPreview(key any, load func() decodedPreview) *cachedPreview {
+	if p := a.previews.get(key); p != nil {
+		return p
+	}
+	p := &cachedPreview{key: key, state: previewLoading}
+	a.previews.add(p)
+	go func() {
+		a.decodeSlots <- struct{}{}
+		res := load()
+		<-a.decodeSlots
+		a.postUI(func() { a.previews.complete(p, res) }, true)
+	}()
+	return p
+}
+
+// decodePreviewImage decodes PNG, JPEG, GIF, or WebP bytes into an RGBA
+// preview. Dimensions are checked before any pixels are allocated
+// (decompression-bomb guard), and images whose long side exceeds maxSide are
+// downscaled with a Catmull-Rom filter. It is CPU-heavy and must not run on
+// the UI goroutine.
+func decodePreviewImage(raw []byte, maxSide int) decodedPreview {
+	cfg, format, err := image.DecodeConfig(bytes.NewReader(raw))
+	if err != nil {
+		return decodedPreview{err: fmt.Errorf("unrecognized or corrupt image data: %w", err)}
+	}
+	src := image.Pt(cfg.Width, cfg.Height)
+	switch format {
+	case "png", "jpeg", "gif", "webp":
+	default:
+		return decodedPreview{srcSize: src, err: fmt.Errorf("unsupported image format %q", format)}
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 ||
+		cfg.Width > maxInlineImageDim || cfg.Height > maxInlineImageDim ||
+		int64(cfg.Width)*int64(cfg.Height) > maxInlineImagePixels {
+		return decodedPreview{srcSize: src, err: fmt.Errorf("%d×%d exceeds the %d MP preview limit", cfg.Width, cfg.Height, maxInlineImagePixels/1_000_000)}
+	}
+	decoded, _, err := image.Decode(bytes.NewReader(raw))
+	if err != nil {
+		return decodedPreview{srcSize: src, err: fmt.Errorf("decode %s: %w", format, err)}
+	}
+	return decodedPreview{img: scaleToRGBA(decoded, maxSide), srcSize: src}
+}
+
+// scaleToRGBA converts img to a zero-origin RGBA image whose long side is at
+// most maxSide pixels, downscaling with a Catmull-Rom filter when needed.
+func scaleToRGBA(img image.Image, maxSide int) *image.RGBA {
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	dw, dh := w, h
+	if w > maxSide || h > maxSide {
+		if w >= h {
+			dw = maxSide
+			dh = max(1, int(math.Round(float64(h)*float64(maxSide)/float64(w))))
+		} else {
+			dh = maxSide
+			dw = max(1, int(math.Round(float64(w)*float64(maxSide)/float64(h))))
+		}
+	}
+	if rgba, ok := img.(*image.RGBA); ok && dw == w && dh == h && b.Min == (image.Point{}) {
+		return rgba
+	}
+	dst := image.NewRGBA(image.Rect(0, 0, dw, dh))
+	if dw == w && dh == h {
+		draw.Draw(dst, dst.Bounds(), img, b.Min, draw.Src)
+	} else {
+		draw.CatmullRom.Scale(dst, dst.Bounds(), img, b, draw.Src, nil)
+	}
+	return dst
+}
+
+// --- Local Markdown images ---
+
+var errHarnessImage = errors.New("images inside the protected ~/.ace_harness directory are not displayed")
+
+// markdownLocalImage returns the preview of a local image referenced by a
+// Markdown image destination: a file:// URL or a plain path, with relative
+// paths resolved against the workspace directory. It is called on the UI
+// goroutine and never blocks on the filesystem: resolving, validating, and
+// decoding all happen in the background, and the window is redrawn when a
+// result is ready. Until then it reports neither ready nor failed. Failures
+// are cached (keyed by resolved path, modification time, and size, and
+// rechecked at most every localImageRecheckInterval) so a broken image is
+// not reread on every frame.
+//
+// Any local regular file of at most 20 MB in PNG, JPEG, GIF, or WebP format
+// may be shown, except files inside (or hard-linked from) the protected
+// ~/.ace_harness directory. Other URL schemes and network paths (starting
+// with "//", or UNC paths on Windows) are rejected.
+func (a *App) markdownLocalImage(dest string) (imgOp paint.ImageOp, size image.Point, ready, failed bool, errMsg string) {
+	ref := a.localImages[dest]
+	if ref == nil {
+		ref = &localImageRef{}
+		a.localImages[dest] = ref
+		a.checkLocalImage(dest, ref)
+	} else if !ref.checking && time.Since(ref.checkedAt) >= localImageRecheckInterval {
+		a.checkLocalImage(dest, ref)
+	}
+	if ref.err != "" {
+		return paint.ImageOp{}, image.Point{}, false, true, ref.err
+	}
+	if ref.key == (localImageKey{}) {
+		return paint.ImageOp{}, image.Point{}, false, false, ""
+	}
+	key, harnessDir := ref.key, a.harnessDir
+	p := a.requestPreview(key, func() decodedPreview {
+		return loadLocalPreview(key, harnessDir)
+	})
+	switch p.state {
+	case previewReady:
+		return p.op, p.size, true, false, ""
+	case previewFailed:
+		return paint.ImageOp{}, image.Point{}, false, true, p.errMsg
+	}
+	return paint.ImageOp{}, image.Point{}, false, false, ""
+}
+
+// checkLocalImage re-resolves and re-stats dest on a background goroutine
+// and publishes the resulting file version (or error) to ref.
+func (a *App) checkLocalImage(dest string, ref *localImageRef) {
+	ref.checking = true
+	prevKey, prevInfo, prevErr := ref.key, ref.info, ref.err
+	workspaceDir, harnessDir := a.workspaceDir, a.harnessDir
+	go func() {
+		key, info, err := statLocalImage(dest, workspaceDir, harnessDir, prevKey, prevInfo)
+		errMsg := ""
+		if err != nil {
+			key, info, errMsg = localImageKey{}, nil, err.Error()
+		}
+		changed := key != prevKey || errMsg != prevErr
+		a.postUI(func() {
+			ref.checking = false
+			ref.checkedAt = time.Now()
+			ref.key, ref.info, ref.err = key, info, errMsg
+		}, changed)
+	}()
+}
+
+// statLocalImage resolves dest and returns the identity of the file version
+// it names after the harness guard and regular-file checks. The harness
+// guard walks the whole harness directory (to find hard links), so it is
+// skipped when the file is still the version knownKey and knownInfo describe:
+// the same file at the same resolved path, unmodified since it was validated.
+func statLocalImage(dest, workspaceDir, harnessDir string, knownKey localImageKey, knownInfo os.FileInfo) (localImageKey, os.FileInfo, error) {
+	p, err := resolveLocalImagePath(dest, workspaceDir)
+	if err != nil {
+		return localImageKey{}, nil, err
+	}
+	clean := filepath.Clean(p)
+	resolved, err := filepath.EvalSymlinks(clean)
+	if err != nil {
+		if config.IsInsideHarnessDir(harnessDir, clean) {
+			return localImageKey{}, nil, errHarnessImage
+		}
+		return localImageKey{}, nil, err
+	}
+	info, err := os.Stat(resolved)
+	if err != nil {
+		return localImageKey{}, nil, err
+	}
+	key := localImageKey{path: resolved, modTime: info.ModTime().UnixNano(), size: info.Size()}
+	if knownInfo != nil && key == knownKey && os.SameFile(info, knownInfo) {
+		return key, info, nil
+	}
+	if config.IsInsideHarnessDir(harnessDir, clean) || config.IsInsideHarnessDir(harnessDir, resolved) {
+		return localImageKey{}, nil, errHarnessImage
+	}
+	if !info.Mode().IsRegular() {
+		return localImageKey{}, nil, errors.New("not a regular file")
+	}
+	if info.Size() > maxLocalImageBytes {
+		return localImageKey{}, nil, fmt.Errorf("file exceeds %d MB limit", maxLocalImageBytes/1_000_000)
+	}
+	return key, info, nil
+}
+
+// loadLocalPreview reads and decodes the file version identified by key. It
+// repeats the harness guard against the pre-open stat, so a hard link to a
+// harness file swapped in after statLocalImage is still caught, and verifies
+// that the opened handle is that file.
+func loadLocalPreview(key localImageKey, harnessDir string) decodedPreview {
+	f, _, err := openVerifiedRegularFile(key.path, maxLocalImageBytes, func(info os.FileInfo) error {
+		if config.IsInsideHarnessDir(harnessDir, key.path) || config.ReferencesHarnessFile(harnessDir, info) {
+			return errHarnessImage
+		}
+		return nil
+	})
+	if err != nil {
+		return decodedPreview{err: err}
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, maxLocalImageBytes+1))
+	if err != nil {
+		return decodedPreview{err: fmt.Errorf("read image: %w", err)}
+	}
+	if len(raw) > maxLocalImageBytes {
+		return decodedPreview{err: fmt.Errorf("file exceeds %d MB limit", maxLocalImageBytes/1_000_000)}
+	}
+	return decodePreviewImage(raw, maxPreviewSide)
+}
+
+// resolveLocalImagePath maps a Markdown image destination to an absolute
+// local path without touching the filesystem. It accepts file:// URLs with
+// an empty or "localhost" host and plain paths; relative paths resolve
+// against workspaceDir. Other schemes, network paths (leading "//", or UNC
+// and device paths on Windows), and Windows drive-relative paths are
+// rejected.
+func resolveLocalImagePath(dest, workspaceDir string) (string, error) {
+	d := strings.TrimSpace(dest)
+	if d == "" {
+		return "", errors.New("empty image path")
+	}
+	for _, r := range d {
+		if unicode.IsControl(r) {
+			return "", errors.New("image path contains control characters")
+		}
+	}
+	if isNetworkPath(d) {
+		return "", errors.New("network image paths are not loaded")
+	}
+	var p string
+	switch {
+	case isWindowsDrivePath(d):
+		if runtime.GOOS != "windows" {
+			return "", fmt.Errorf("unsupported image path %q", d)
+		}
+		p = d
+	case urlScheme(d) != "":
+		if scheme := urlScheme(d); !strings.EqualFold(scheme, "file") {
+			return "", fmt.Errorf("unsupported image source scheme %q", scheme)
+		}
+		u, err := url.Parse(d)
+		if err != nil {
+			return "", fmt.Errorf("invalid file URL: %w", err)
+		}
+		if u.Host != "" && !strings.EqualFold(u.Host, "localhost") {
+			return "", errors.New("network image paths are not loaded")
+		}
+		fp, ok := parseFileURIPath(d)
+		if !ok {
+			return "", errors.New("file URL has no path")
+		}
+		p = fp
+	default:
+		p = filepath.FromSlash(d)
+		if runtime.GOOS == "windows" && filepath.VolumeName(p) == "" && (strings.HasPrefix(p, `\`) || strings.HasPrefix(p, "/")) {
+			// Rooted without a drive: use the workspace's drive, as the engine does.
+			p = filepath.VolumeName(workspaceDir) + p
+		}
+	}
+	if isNetworkPath(p) {
+		return "", errors.New("network image paths are not loaded")
+	}
+	if !filepath.IsAbs(p) {
+		if filepath.VolumeName(p) != "" {
+			return "", fmt.Errorf("drive-relative image path %q is not supported", d)
+		}
+		if strings.TrimSpace(workspaceDir) == "" {
+			return "", errors.New("no workspace directory to resolve a relative image path")
+		}
+		p = filepath.Join(workspaceDir, p)
+	}
+	return filepath.Clean(p), nil
+}
+
+// isNetworkPath reports whether p names a network or device location:
+// anything starting with "//", plus UNC and device paths on Windows.
+func isNetworkPath(p string) bool {
+	if strings.HasPrefix(p, "//") {
+		return true
+	}
+	return runtime.GOOS == "windows" && (strings.HasPrefix(p, `\\`) || strings.HasPrefix(p, `\/`) || strings.HasPrefix(p, `/\`))
+}
+
+// isWindowsDrivePath reports whether s starts with a drive letter and colon,
+// which url.Parse would otherwise read as a one-letter URL scheme.
+func isWindowsDrivePath(s string) bool {
+	return len(s) >= 2 && s[1] == ':' && ('a' <= s[0] && s[0] <= 'z' || 'A' <= s[0] && s[0] <= 'Z')
+}
+
+// urlScheme returns the RFC 3986 scheme of s, or "" if s has none (a scheme
+// must precede any '/', '?', or '#').
+func urlScheme(s string) string {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case 'a' <= c && c <= 'z', 'A' <= c && c <= 'Z':
+		case i > 0 && ('0' <= c && c <= '9' || c == '+' || c == '-' || c == '.'):
+		case i > 0 && c == ':':
+			return s[:i]
+		default:
+			return ""
+		}
+	}
+	return ""
+}
+
+// --- External links ---
+
+// validateExternalURL returns the canonical form of rawURL if it is an
+// absolute http, https, or mailto URL that may be handed to the operating
+// system's URL handler. Anything else is rejected, including other schemes
+// (file:, javascript:, custom protocol handlers), local paths, relative
+// references, URLs containing control or invisible formatting characters,
+// and http(s) URLs with embedded credentials (a common way to disguise the
+// real host).
+func validateExternalURL(rawURL string) (string, error) {
+	s := strings.TrimSpace(rawURL)
+	if s == "" {
+		return "", errors.New("empty link")
+	}
+	for _, r := range s {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r) {
+			return "", errors.New("link contains control or invisible formatting characters")
+		}
+		if unicode.IsSpace(r) && r != ' ' {
+			return "", errors.New("link contains unsafe whitespace")
+		}
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return "", fmt.Errorf("invalid link: %w", err)
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https":
+		if u.Opaque != "" || u.Hostname() == "" {
+			return "", errors.New("http(s) links must be absolute and name a host")
+		}
+		if u.User != nil {
+			return "", errors.New("links with embedded credentials are not opened")
+		}
+	case "mailto":
+		if u.Opaque == "" {
+			return "", errors.New("mailto links must name an address")
+		}
+	case "":
+		return "", errors.New("only absolute http, https, and mailto links can be opened")
+	default:
+		return "", fmt.Errorf("only http, https, and mailto links can be opened (not %q)", u.Scheme+":")
+	}
+	u.Scheme = strings.ToLower(u.Scheme)
+	out := u.String()
+	// Go's url.URL.String() emits RawQuery and Opaque verbatim. Reject any
+	// unencoded spaces, quotes, backslashes, or shell/delimiter characters in
+	// the canonicalized output so Windows ShellExecuteW, xdg-open, and macOS
+	// /usr/bin/open cannot split arguments or misparse the URL.
+	for _, r := range out {
+		if unicode.IsSpace(r) || unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			return "", errors.New("link contains unencoded whitespace or control characters")
+		}
+		switch r {
+		case '"', '<', '>', '\\', '`', '{', '}', '|', '^':
+			return "", errors.New("link contains unsafe unencoded characters")
+		}
+	}
+	return out, nil
+}
+
+// openURL opens rawURL with the operating system's default handler after
+// validating it with validateExternalURL. It may block (for example while a
+// D-Bus service starts) and must not be called on the UI goroutine; see
+// openLink.
+func openURL(rawURL string) error {
+	u, err := validateExternalURL(rawURL)
+	if err != nil {
+		return err
+	}
+	return openURLWithOS(u)
+}
+
+// openLink opens rawURL on a background goroutine and reports any failure in
+// the composer status area. It is safe to call from the UI goroutine.
+func (a *App) openLink(rawURL string) {
+	canon, err := validateExternalURL(rawURL)
+	a.mu.Lock()
+	a.linkErr = ""
+	if err != nil {
+		a.linkErr = err.Error()
+	}
+	a.mu.Unlock()
+	a.requestRedraw()
+	if err != nil {
+		return
+	}
+	open := a.openExternal
+	if open == nil {
+		open = openURL
+	}
+	go func() {
+		if err := open(canon); err != nil {
+			a.mu.Lock()
+			a.linkErr = err.Error()
+			a.mu.Unlock()
+			a.requestRedraw()
+		}
+	}()
+}
+
+// --- Spilled-log paging ---
+
+// requestSpillPage loads a page of tc's spilled log on a background
+// goroutine. The log is identified by the card's call seq when it has one
+// (call IDs can repeat across turns) and by its call ID otherwise. nav
+// selects the page relative to the one shown: the first page, the page after
+// it, or exactly the page before it (from sv.pageStarts).
+func (a *App) requestSpillPage(sv *spillViewState, tc hitl.ToolCard, nav spillNav) {
+	start := spillPos{line: 1}
+	switch nav {
+	case spillNext:
+		if len(sv.pageStarts) == 0 || !sv.hasMore {
+			return
+		}
+		start = sv.next
+	case spillPrev:
+		if len(sv.pageStarts) < 2 {
+			return
+		}
+		start = sv.pageStarts[len(sv.pageStarts)-2]
+	}
+	sv.reqGen++
+	gen := sv.reqGen
+	sv.active = true
+	sv.loading = true
+	if nav == spillFirst {
+		sv.err = ""
+	}
+	eng := a.eng
+	callSeq, callID := tc.CallSeq, tc.CallID
+	go func() {
+		res, err := eng.ReadSpillPage(callSeq, callID, start.line, start.byte, spillPageLines)
+		a.postUI(func() { sv.applyPage(gen, nav, start, res, err) }, true)
+	}()
+}
+
+// applyPage records the result of the page request numbered gen, unless a
+// newer request or a return to the preview superseded it. A failed request
+// leaves the last loaded page and its page history intact.
+func (sv *spillViewState) applyPage(gen uint64, nav spillNav, start spillPos, res session.HistoryResult, err error) {
+	if gen != sv.reqGen {
+		return
+	}
+	sv.loading = false
+	if err != nil {
+		sv.err = err.Error()
+		return
+	}
+	sv.err = ""
+	sv.text = res.SpillText
+	sv.startLine = res.StartLine
+	sv.endLine = res.EndLine
+	sv.totalLines = res.TotalLines
+	sv.totalBytes = res.TotalBytes
+	sv.hasMore = res.HasMore
+	sv.next = spillPos{line: res.NextStartLine, byte: res.NextStartByte}
+	switch nav {
+	case spillFirst:
+		sv.pageStarts = append(sv.pageStarts[:0], start)
+	case spillNext:
+		sv.pageStarts = append(sv.pageStarts, start)
+	case spillPrev:
+		sv.pageStarts = sv.pageStarts[:len(sv.pageStarts)-1]
+	}
+}
+
 // --- Widget state accessors & formatters ---
 
 func (a *App) attachDelClick(id uint64) *widget.Clickable {
@@ -2881,43 +3883,25 @@ func (a *App) turnClick(turnID int) *widget.Clickable {
 	return c
 }
 
-func (a *App) toolClick(callID string) *widget.Clickable {
-	if c, ok := a.toolToggleClick[callID]; ok {
+func (a *App) toolClick(key toolCardKey) *widget.Clickable {
+	if c, ok := a.toolToggleClick[key]; ok {
 		return c
 	}
 	c := &widget.Clickable{}
-	a.toolToggleClick[callID] = c
+	a.toolToggleClick[key] = c
 	return c
 }
 
-func (a *App) spillView(callID string) *spillViewState {
-	if s, ok := a.toolSpillViews[callID]; ok {
+func (a *App) spillView(key toolCardKey) *spillViewState {
+	if s, ok := a.toolSpillViews[key]; ok {
 		return s
 	}
 	s := &spillViewState{}
-	a.toolSpillViews[callID] = s
+	a.toolSpillViews[key] = s
 	return s
 }
 
-func (a *App) loadSpillPage(sv *spillViewState, callID string, startLine int) {
-	res, err := a.eng.ReadSpillPage(callID, startLine, spillPageLines)
-	sv.active = true
-	if err != nil {
-		sv.err = err.Error()
-		sv.text = ""
-		sv.hasMore = false
-		return
-	}
-	sv.err = ""
-	sv.text = res.SpillText
-	sv.startLine = res.StartLine
-	sv.endLine = res.EndLine
-	sv.totalLines = res.TotalLines
-	sv.totalBytes = res.TotalBytes
-	sv.hasMore = res.HasMore
-}
-
-func (a *App) reasonToggleClick(key string) *widget.Clickable {
+func (a *App) reasonToggleClick(key narrationKey) *widget.Clickable {
 	if c, ok := a.reasonClick[key]; ok {
 		return c
 	}
@@ -2944,7 +3928,7 @@ func (a *App) selectable(key string) *widget.Selectable {
 	return s
 }
 
-func (a *App) decisionClick(key string) *widget.Clickable {
+func (a *App) decisionClick(key decisionOptionKey) *widget.Clickable {
 	if c, ok := a.decisionClicks[key]; ok {
 		return c
 	}
@@ -2983,7 +3967,7 @@ func (a *App) quizToggle(turnID int) *widget.Clickable {
 	return c
 }
 
-func (a *App) quizOptClick(key string) *widget.Clickable {
+func (a *App) quizOptClick(key quizOptionKey) *widget.Clickable {
 	if c, ok := a.quizOptClicks[key]; ok {
 		return c
 	}
@@ -3023,4 +4007,17 @@ func truncateRunes(s string, max int) string {
 		return s
 	}
 	return string(r[:max]) + "..."
+}
+
+// truncateUTF8 returns the longest prefix of s that is at most maxBytes long
+// and does not split a UTF-8 sequence.
+func truncateUTF8(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
 }

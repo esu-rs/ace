@@ -7,19 +7,19 @@ An opinionated, native-GUI agentic coding harness written in Go and [Gio](https:
 ## Core Pillars
 
 ### 1. Minimalism and Reliability
-- **One workspace tool (`shell`):** Instead of maintaining dozens of overlapping file, search, and git wrappers, `ace` gives the model direct access to the native OS shell (`pwsh` / `powershell.exe` on Windows, `bash` / `sh` on Linux, and `zsh` / `bash` on macOS) with OS process-tree cleanup (Windows Job Objects and Unix process groups).
-- **Automated safety and shell-correctness review:** No brittle regex allowlists. Every `shell` and `view_attachment` call goes through a separate structured-output reviewer model that checks both safety and shell pitfalls (quoting, newlines, encoding, and flags), returning a 3-way verdict (`allow`, `reject` back to the agent with a suggested fix, or `ask_human`), failing closed on any error and escalating after 3 consecutive auto-rejects.
-- **Strict protocol and operational-security invariants:** Sequential tool execution, guaranteed `call_id` pairing across cancellations and rejections, zero third-party LLM SDKs, mandatory OpenRouter Zero Data Retention (`zdr: true`, `data_collection: "deny"`), and **TLS 1.3+ with post-quantum hybrid key exchange** (`X25519MLKEM768`, `SecP256r1MLKEM768`, or `SecP384r1MLKEM1024`) verified *before* any HTTP headers or API key bytes leave the wire.
+- **One workspace tool (`shell`):** Instead of maintaining dozens of overlapping file, search, and git wrappers, `ace` gives the model direct access to the native OS shell (PowerShell 7 `pwsh` on Windows, falling back to Windows PowerShell 5.1 with a warning; `bash` / `sh` on Linux; and `zsh` / `bash` on macOS). Commands run non-interactively (empty stdin; pagers, editors, and credential prompts disabled) with OS process-tree cleanup: Windows Job Objects that child processes cannot break away from (checked by a startup self-test that warns if containment is unavailable), and Unix sessions and process groups.
+- **Automated safety and shell-correctness review:** No brittle regex allowlists. Every `shell` and `view_attachment` call goes through a separate structured-output reviewer model that checks both safety and shell pitfalls (quoting, newlines, encoding, and flags), returning a 3-way verdict (`allow`, `reject` back to the agent with a suggested fix, or `ask_human`). It fails closed to `ask_human` on any error, and a third consecutive reject goes to you instead of back to the agent.
+- **Strict protocol and operational-security invariants:** Sequential tool execution (a batch stops at the first call that is rejected, denied, fails with a tool error, or asks for a decision; a nonzero exit code does not stop it), guaranteed `call_id` pairing across cancellations and rejections (including providers that reuse call IDs across turns), zero third-party LLM SDKs, mandatory OpenRouter Zero Data Retention (`zdr: true`, `data_collection: "deny"`), and **TLS 1.3+ with post-quantum hybrid key exchange** (`X25519MLKEM768`, `SecP256r1MLKEM768`, or `SecP384r1MLKEM1024`) verified *before* any HTTP headers or API key bytes leave the wire.
 
 ### 2. Efficient Context Management
 - **Lossless truth vs. immutable working view:** Every item, audit record, board snapshot, and spilled shell log is stored permanently and append-only under `~/.ace_harness/sessions/<session_id>/`. Between compactions, the wire prefix sent to the model never mutates, keeping upstream prompt caches hot (for both the main model and the reviewer).
-- **Hardcoded, zero-heuristic compaction (`400k` / `100k`, `k = 1000`):** Large shell outputs cap once at ingestion (`48,000` bytes: `16,000` head / `32,000` tail) with full logs saved permanently. Autocompact triggers at `400,000` real upstream input tokens and targets `<= 100,000` tokens, verified directly against upstream usage counts rather than local tokenizer heuristics.
-- **Agent-editable fidelity and retrospective recall:** During compaction (manual, automatic, or via `compact_context`), the model rides the warm prefix cache and can choose per `seq` ID or span to `keep` verbatim, `drop` with a tombstone note, or `summarize`—retrying up to 3 times if over `100k` before falling back automatically to a full summary. Any original item, top-level message, or spilled shell log remains retrievable anytime via `session_history` with slicing and regex filtering.
+- **Hardcoded, zero-heuristic compaction (`400k` / `100k`, `k = 1000`):** Large shell outputs cap once at ingestion (`48,000` bytes: `16,000` head / `32,000` tail) with full logs saved permanently (output beyond `64 MB` keeps its first and last parts, with the gap marked). Autocompact triggers at `400,000` real upstream input tokens and targets `<= 100,000` tokens, verified directly against upstream usage counts rather than local tokenizer heuristics. `ace` assumes a main model with a context window of at least 1M tokens; it does not check this at startup. If a request still exceeds the model's window, `ace` compacts and retries once.
+- **Agent-editable fidelity and retrospective recall:** During compaction (manual, automatic, or via `compact_context`), the model rides the warm prefix cache and can choose per `seq` ID or span to `keep` verbatim, `drop` with a tombstone note, or `summarize`—retrying up to 3 times if over `100k` before falling back automatically to a full summary. The newest model response and its tool results are never compacted by default. If even the compaction request is too large for the model, a model-free fallback prunes tool traffic or drops older history (each step leaves tombstones). Any original item, top-level message, or spilled shell log remains retrievable anytime via `session_history` with slicing and regex filtering.
 
 ### 3. Human Understanding (Human-in-the-Loop)
 - **4-panel, step-scoped, time-traveling Gio GUI:** Replaces endless scrolling chat walls with a focused workspace:
 	- **Left (Task Map):** Every user request produces a live task list that always terminates in `Finished`. Clicking any earlier step time-travels both the Middle and Right panes to that step's snapshot without yanking you away while live work continues.
-	- **Middle (Largest — Active Step):** Bound to the selected step, displaying its title, description, chronologically interleaved reasoning traces, native Markdown narration, compact expandable tool/reviewer cards (with automatic inline image previews for `view_attachment`), dynamic visuals, blocking approval/decision cards, smooth bottom auto-follow scrolling, and the prompt/steering composer.
+	- **Middle (Largest — Active Step):** Bound to the selected step, displaying its title, description, chronologically interleaved reasoning traces, native Markdown narration (local images are displayed, remote images are never loaded, and `http`, `https`, and `mailto` links open in your default handler when clicked), compact expandable tool/reviewer cards (with automatic inline image previews for `view_attachment` and paging through full spilled logs), dynamic visuals, blocking approval/decision cards (with invisible and bidirectional-control characters shown as visible escapes), smooth bottom auto-follow scrolling, and the prompt/steering composer. Attached PNG, JPEG, GIF, and WebP images are sent to the model; any other attached file (including PDFs) is sent only as a reference to its path for the agent to open with its tools.
 	- **Right (Carried Thoughts):** Live list of the agent's open and resolved `question`, `assumption`, `lead`, `idea`, and `risk` items, cleared per new request while remaining snapshotted historically on every past step.
 	- **Bottom (Full-Width Bar):** Displays ZDR status, live verified TLS/PQC badge, main and reviewer model slugs and efforts, rolling main-model generation throughput (`TPS`), exact context usage (`input / 400k`), cumulative USD cost, **Model time** (main + reviewer), **Wall-clock time** (strictly excluding time blocked waiting on the human), and Cancel/Compact controls.
 - **Interactive decisions with pre-decision Q&A:** Blocking `decision_prompt` cards support single-choice, multi-choice, sliders, freeform text, and embedded interactive visuals—plus an inline **"Ask First"** loop so you can ask clarifying questions (and let the agent verify facts) *before* committing a decision.
@@ -52,7 +52,7 @@ internal/ui/           Standard Gio 4-panel interface, native Markdown & GPU vec
 | Category | Tool | Reviewed? | Purpose |
 | :--- | :--- | :---: | :--- |
 | **Workspace** | `shell` | Yes | Native OS shell execution (sequential, `48k` ingestion cap + permanent spill) |
-| **Multimodal** | `view_attachment` | Yes | Load local images/PDFs into multimodal context (`~/.ace_harness` strictly blocked) |
+| **Multimodal** | `view_attachment` | Yes | Load a local PNG, JPEG, GIF, or WebP image (decode-checked, `<= 20 MB`) into context; PDFs are rendered to PNG first (`~/.ace_harness` strictly blocked) |
 | **Context** | `session_history` | No | Paginated read-only recall (`top_level`, `user_only`, `tool_index`, `item`, `spill`) with regex |
 | **Context** | `compact_context` | No | Proactive agent-authored `keep`/`drop`/`summarize` compaction verified at `<= 100k` |
 | **HITL** | `update_board` | No | Update Left task map, advance active step, mutate Right carried thoughts, set `Finished` summary/quiz |
@@ -63,13 +63,13 @@ internal/ui/           Standard Gio 4-panel interface, native Markdown & GPU vec
 
 ## Operational Security and Wire Contract
 
-- **Configuration and storage (`~/.ace_harness`):** `ace` only writes its own state inside `~/.ace_harness`. `~/.ace_harness/config.json` stores only `api_key` and `base_url` (validated to `https://openrouter.ai/api/v1`). API keys are never read from environment variables, models and efforts are never persisted, and one main model is pinned per session. Both the reviewer policy and hard path, symlink, and hardlink guards across workspace startup (`--dir`), `shell` `cwd`, `view_attachment`, and the GUI attachment picker prohibit access to `~/.ace_harness`.
-- **Transport security:** `crypto/tls` `VerifyConnection` enforces TLS 1.3+ and a PQC hybrid key exchange (`X25519MLKEM768`, `SecP256r1MLKEM768`, or `SecP384r1MLKEM1024`) prior to transmitting any HTTP request bytes. Any downgrade aborts the handshake and requires explicit user approval in the GUI before reconnecting.
+- **Configuration and storage (`~/.ace_harness`):** `ace` only writes its own state inside `~/.ace_harness`. On first run it creates the directory with owner-only access, and it refuses to start while the directory or `config.json` is accessible to other accounts (on Linux and macOS, a group or other permission bit or another owner; on Windows, an access entry for anyone but you, `SYSTEM`, and `Administrators`), printing the commands that fix it. `~/.ace_harness/config.json` stores only `api_key` and `base_url` (validated to `https://openrouter.ai/api/v1`). API keys are never read from environment variables, models and efforts are never persisted, and one main model is pinned per session. Both the reviewer policy and hard path, symlink, and hardlink guards across workspace startup (`--dir`), `shell` `cwd`, `view_attachment`, and the GUI attachment picker prohibit access to `~/.ace_harness`.
+- **Transport security:** `crypto/tls` `VerifyConnection` enforces TLS 1.3+ and a PQC hybrid key exchange (`X25519MLKEM768`, `SecP256r1MLKEM768`, or `SecP384r1MLKEM1024`) prior to transmitting any HTTP request bytes. Any downgrade aborts the handshake and requires explicit user approval in the GUI before reconnecting. If `HTTPS_PROXY` points to a plain `http://` proxy, the `CONNECT openrouter.ai:443` request to that proxy is sent before the check (the API key and prompts are not); an `https://` proxy's own handshake is held to the same TLS rule, so a non-PQC proxy shows up as a downgrade prompt.
 - **Hardcoded OpenRouter `/api/v1/responses` contract:**
 	- Strictly stateless (no `store` or `previous_response_id`), using only `system`, `user`, and `assistant` message roles plus Responses `reasoning`, `function_call`, and `function_call_output` items.
 	- Always sends `provider: {"zdr": true, "data_collection": "deny", "allow_fallbacks": true, "require_parameters": false}` and `cache_control: {"type": "ephemeral"}`; sends `include: ["reasoning.encrypted_content"]` on main turns, `reasoning.summary: "auto"` whenever reasoning effort is not `"none"`, and `parallel_tool_calls: true` whenever tools are enabled.
 	- Omits attribution and edge-caching headers (`HTTP-Referer`, `X-Title`, `X-OpenRouter-Title`, `X-OpenRouter-Cache`) and OpenRouter plugins.
-- **Reviewer isolation:** The automated reviewer sees only its static policy/rubric, the append-only **top-level transcript** (user ↔ assistant messages, treating `user` as authoritative intent and `assistant` as lower-trust narrative), and the proposed tool call—never raw untrusted shell stdout or workspace files.
+- **Reviewer isolation:** The automated reviewer sees only its static policy/rubric, the append-only **top-level transcript** (user ↔ assistant messages plus your answers to approval and decision prompts, treating yours as authoritative intent, text you pasted as data, and `assistant` as lower-trust narrative), and the proposed tool call—never raw shell output or workspace files directly (the assistant's own messages may quote them).
 
 ---
 
@@ -83,7 +83,7 @@ internal/ui/           Standard Gio 4-panel interface, native Markdown & GPU vec
 
 ### Configuration
 
-Create `~/.ace_harness/config.json` with owner-only permissions:
+Create `~/.ace_harness/config.json`, readable only by you (on Linux and macOS, `chmod 600 ~/.ace_harness/config.json`; on Windows, files in your profile are private by default). If the permissions are too broad, `ace` refuses to start and prints the exact commands to fix them.
 
 ```json
 {
@@ -95,13 +95,14 @@ Create `~/.ace_harness/config.json` with owner-only permissions:
 ### Build and Test
 
 ```text
-go test -race ./...
+go test ./...                    # works with CGO_ENABLED=0 on Windows
+go test -race ./...              # requires cgo and a C compiler
 go build -o ace ./cmd/ace        # Windows: go build -o ace.exe ./cmd/ace
 ```
 
 ### Run
 
-`ace` launches strictly from a terminal with mandatory model and effort flags, opens the Gio GUI window, and stays attached to the foreground terminal (Ctrl+C cancels active work cleanly):
+`ace` launches strictly from a terminal with mandatory model and effort flags, opens the Gio GUI window, and stays attached to the foreground terminal (Ctrl+C cancels active work cleanly and exits with status 130):
 
 ```text
 ace \
@@ -113,6 +114,8 @@ ace \
 ```
 
 `--dir` defaults to the current working directory.
+
+**Project instructions:** The only project instruction file `ace` supports is `AGENTS.md` in the workspace directory itself. When it exists, the system prompt tells the agent to read all of it at the start of each session and follow it. This is an instruction to the model, not something `ace` enforces. The prompt doesn't mention agent-specific files such as `CLAUDE.md`, `GEMINI.md`, or `.github/copilot-instructions.md`, or `AGENTS.md` files in subdirectories; the agent may still read them on its own, like any other file.
 
 ---
 

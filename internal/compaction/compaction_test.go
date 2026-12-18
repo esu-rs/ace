@@ -118,8 +118,9 @@ func TestMaterializePlanKeepDropSummarizeIsProtocolSafe(t *testing.T) {
 	if err != nil {
 		t.Fatalf("MaterializePlan failed: %v", err)
 	}
-	if upTo != 5 {
-		t.Fatalf("expected upTo=5, got %d", upTo)
+	// The newest model response (seq 5) stays uncompacted.
+	if upTo != 4 {
+		t.Fatalf("expected upTo=4, got %d", upTo)
 	}
 	// Every materialized item must be a clean MessageItem (no dangling tool calls or encrypted reasoning).
 	var joined strings.Builder
@@ -131,7 +132,7 @@ func TestMaterializePlanKeepDropSummarizeIsProtocolSafe(t *testing.T) {
 		joined.WriteByte('\n')
 	}
 	all := joined.String()
-	if !strings.Contains(all, "Design spec v1") || !strings.Contains(all, "[Dropped seq 2..3: noisy call]") || !strings.Contains(all, "exact schema dump line 1") || !strings.Contains(all, "Done step 1.") {
+	if !strings.Contains(all, "Design spec v1") || !strings.Contains(all, "[Dropped seq 2..3: noisy call]") || !strings.Contains(all, "exact schema dump line 1") || strings.Contains(all, "Done step 1.") {
 		t.Fatalf("unexpected materialized text:\n%s", all)
 	}
 }
@@ -214,8 +215,9 @@ func TestRunAutoCompactionSucceedsOnSecondAttempt(t *testing.T) {
 	if out.UsedFallback || out.Checkpoint.Retries != 1 || out.Checkpoint.AfterTokens != 82_000 {
 		t.Fatalf("unexpected compaction outcome: %+v", out)
 	}
+	// The summary replaces seq 1..4; the newest response (seq 5) stays as is.
 	active := store.ActiveContext("You are ace.")
-	if len(active) != 2 || !strings.Contains(active[1].TextContent(), "Turn 1 distilled.") {
+	if len(active) != 3 || !strings.Contains(active[1].TextContent(), "[Summary of seq 1..4]") || active[2].TextContent() != "Done step 1." {
 		t.Fatalf("active context not updated cleanly: %+v", active)
 	}
 }
@@ -364,7 +366,7 @@ func TestCompactionKeepsToolResultAttachmentsAndAvoidsSeveredReasoningBoundary(t
 
 func TestVerifyAndCommitAgentPlanPairsInFlightToolCallsAndAvoidsSeveringAssistantBatch(t *testing.T) {
 	store := seedSession(t) // seq 1..5 completed Turn 1
-	// Turn 2 Step 1: [KindReasoning(6), KindMessage(7, commentary), KindToolCall(8, compact_context)]
+	// Turn 2: [user message (6), Step 1: KindReasoning(7), KindMessage(8, commentary), KindToolCall(9, compact_context)]
 	_, _ = store.AppendItem(2, "s2", session.Item{
 		Kind:  session.KindMessage,
 		Role:  session.RoleUser,

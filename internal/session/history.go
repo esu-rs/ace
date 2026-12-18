@@ -2,6 +2,7 @@ package session
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -93,45 +94,74 @@ func (s *Store) ActiveSequencedItems() []SequencedItem {
 // TopLevelEntry represents one entry in the top-level user <-> agent transcript
 // (excluding tool traffic and internal reasoning).
 type TopLevelEntry struct {
-	Seq             int64  `json:"seq"`
-	TurnID          int    `json:"turn_id"`
-	StepID          string `json:"step_id,omitempty"`
-	Role            Role   `json:"role"`
-	Phase           string `json:"phase,omitempty"`
+	Seq    int64  `json:"seq"`
+	TurnID int    `json:"turn_id"`
+	StepID string `json:"step_id,omitempty"`
+	Role   Role   `json:"role"`
+	Phase  string `json:"phase,omitempty"`
+	// Via names the harness control the human used (for example
+	// "decision_prompt") when the entry is direct human input that was
+	// recorded as a tool result rather than typed as a chat message.
+	Via             string `json:"via,omitempty"`
 	Text            string `json:"text"`
 	AttachmentCount int    `json:"attachment_count,omitempty"`
 }
 
-// TopLevelTranscript extracts all user -> agent and agent -> user messages
-// (including intermediate narration) from the lossless canonical log.
+// TopLevelTranscript extracts, from the lossless canonical log, all user ->
+// agent and agent -> user messages (including intermediate narration) plus
+// direct human input given through harness controls (tool results that carry
+// HumanText), in log order.
 func (s *Store) TopLevelTranscript() []TopLevelEntry {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
 	var out []TopLevelEntry
 	for _, rec := range s.records {
-		if rec.Kind != RecordItem || rec.Item == nil || rec.Item.Kind != KindMessage {
-			continue
+		if e, ok := topLevelEntryFor(rec); ok {
+			out = append(out, e)
 		}
-		if rec.Item.Role != RoleUser && rec.Item.Role != RoleAssistant {
-			continue
-		}
-		text := rec.Item.TextContent()
-		att := rec.Item.AttachmentCount()
+	}
+	return out
+}
+
+func topLevelEntryFor(rec Record) (TopLevelEntry, bool) {
+	if rec.Kind != RecordItem || rec.Item == nil {
+		return TopLevelEntry{}, false
+	}
+	it := rec.Item
+	switch {
+	case it.Kind == KindMessage && (it.Role == RoleUser || it.Role == RoleAssistant):
+		text := it.TextContent()
+		att := it.AttachmentCount()
 		if strings.TrimSpace(text) == "" && att == 0 {
-			continue
+			return TopLevelEntry{}, false
 		}
-		out = append(out, TopLevelEntry{
+		return TopLevelEntry{
 			Seq:             rec.Seq,
 			TurnID:          rec.TurnID,
 			StepID:          rec.StepID,
-			Role:            rec.Item.Role,
-			Phase:           rec.Item.Phase,
+			Role:            it.Role,
+			Phase:           it.Phase,
 			Text:            text,
 			AttachmentCount: att,
-		})
+		}, true
+	case it.Kind == KindToolResult && strings.TrimSpace(it.HumanText) != "":
+		// decision_prompt results carry the human's answers; any other tool
+		// result with HumanText carries feedback from an approval prompt.
+		via := "approval_prompt"
+		if it.ToolName == "decision_prompt" {
+			via = "decision_prompt"
+		}
+		return TopLevelEntry{
+			Seq:    rec.Seq,
+			TurnID: rec.TurnID,
+			StepID: rec.StepID,
+			Role:   RoleUser,
+			Via:    via,
+			Text:   it.HumanText,
+		}, true
 	}
-	return out
+	return TopLevelEntry{}, false
 }
 
 // ManifestEntry is a factual (zero-heuristic) descriptor of one item in the
@@ -264,6 +294,10 @@ const (
 	ViewSpill     HistoryView = "spill"
 )
 
+// MinHistoryMaxBytes is the smallest max_bytes QueryHistory honors; smaller
+// requests are raised to it so a result always has room for a capped entry.
+const MinHistoryMaxBytes = 1000
+
 // HistoryQuery defines filtering, slicing, and regex options for session_history.
 type HistoryQuery struct {
 	View      HistoryView `json:"view"`
@@ -278,46 +312,70 @@ type HistoryQuery struct {
 	Regex     string      `json:"regex,omitempty"`
 	Offset    int         `json:"offset,omitempty"`
 	Limit     int         `json:"limit,omitempty"`
-	StartLine int         `json:"start_line,omitempty"` // 1-based line offset for ViewSpill
-	MaxLines  int         `json:"max_lines,omitempty"`  // max lines for ViewSpill
+	StartLine int         `json:"start_line,omitempty"` // ViewSpill: 1-based first line
+	StartByte int         `json:"start_byte,omitempty"` // ViewSpill: byte offset into StartLine, to resume a long line
+	MaxLines  int         `json:"max_lines,omitempty"`  // ViewSpill: maximum lines returned
 	MaxBytes  int         `json:"max_bytes,omitempty"`
 }
 
 // HistoryEntry is one returned row in a session_history result.
 type HistoryEntry struct {
-	Seq        int64    `json:"seq,omitempty"`
-	ResultSeq  int64    `json:"result_seq,omitempty"`
-	TurnID     int      `json:"turn_id,omitempty"`
-	StepID     string   `json:"step_id,omitempty"`
-	Kind       ItemKind `json:"kind,omitempty"`
-	Role       Role     `json:"role,omitempty"`
-	Phase      string   `json:"phase,omitempty"`
-	CallID     string   `json:"call_id,omitempty"`
-	ToolName   string   `json:"tool_name,omitempty"`
-	Arguments  string   `json:"arguments,omitempty"`
-	Text       string   `json:"text,omitempty"`
-	IsError    bool     `json:"is_error,omitempty"`
-	Truncated  bool     `json:"truncated,omitempty"`
-	HasSpill   bool     `json:"has_spill,omitempty"`
-	TotalBytes int      `json:"total_bytes,omitempty"`
-	TotalLines int      `json:"total_lines,omitempty"`
-	Verdict    string   `json:"verdict,omitempty"`
-	LineNumber int      `json:"line_number,omitempty"`
+	Seq             int64    `json:"seq,omitempty"`
+	CallSeq         int64    `json:"call_seq,omitempty"`   // tool results: seq of the paired tool call
+	ResultSeq       int64    `json:"result_seq,omitempty"` // tool_index: seq of the paired tool result
+	TurnID          int      `json:"turn_id,omitempty"`
+	StepID          string   `json:"step_id,omitempty"`
+	Kind            ItemKind `json:"kind,omitempty"`
+	Role            Role     `json:"role,omitempty"`
+	Phase           string   `json:"phase,omitempty"`
+	Via             string   `json:"via,omitempty"`
+	CallID          string   `json:"call_id,omitempty"`
+	ToolName        string   `json:"tool_name,omitempty"`
+	Arguments       string   `json:"arguments,omitempty"`
+	Text            string   `json:"text,omitempty"`
+	AttachmentCount int      `json:"attachment_count,omitempty"`
+	IsError         bool     `json:"is_error,omitempty"`
+	Truncated       bool     `json:"truncated,omitempty"` // the tool output was truncated when it was recorded
+	HasSpill        bool     `json:"has_spill,omitempty"`
+	TotalBytes      int      `json:"total_bytes,omitempty"`
+	TotalLines      int      `json:"total_lines,omitempty"`
+	Verdict         string   `json:"verdict,omitempty"`
+	LineNumber      int      `json:"line_number,omitempty"`
+	Capped          bool     `json:"capped,omitempty"` // this entry's text fields were shortened to fit max_bytes
+
+	spillPath string // candidate spill file; HasSpill is set only after a containment check
 }
 
 // HistoryResult is the paginated, bounded response returned by QueryHistory.
 type HistoryResult struct {
-	View       HistoryView    `json:"view"`
-	TotalCount int            `json:"total_count"`
-	Returned   int            `json:"returned"`
-	HasMore    bool           `json:"has_more"`
-	NextOffset int            `json:"next_offset,omitempty"`
-	Entries    []HistoryEntry `json:"entries,omitempty"`
-	SpillText  string         `json:"spill_text,omitempty"`
-	StartLine  int            `json:"start_line,omitempty"`
-	EndLine    int            `json:"end_line,omitempty"`
-	TotalLines int            `json:"total_lines,omitempty"`
-	TotalBytes int            `json:"total_bytes,omitempty"`
+	View          HistoryView    `json:"view"`
+	TotalCount    int            `json:"total_count"`
+	Returned      int            `json:"returned"`
+	HasMore       bool           `json:"has_more"`
+	NextOffset    int            `json:"next_offset,omitempty"`
+	Entries       []HistoryEntry `json:"entries,omitempty"`
+	SpillText     string         `json:"spill_text,omitempty"`
+	StartLine     int            `json:"start_line,omitempty"`
+	EndLine       int            `json:"end_line,omitempty"`
+	NextStartLine int            `json:"next_start_line,omitempty"`
+	NextStartByte int            `json:"next_start_byte,omitempty"`
+	TotalLines    int            `json:"total_lines,omitempty"`
+	TotalBytes    int            `json:"total_bytes,omitempty"`
+}
+
+// RenderHistoryResult returns the exact text the session_history tool hands to
+// the model. QueryHistory sizes every result against this rendering, so
+// len(RenderHistoryResult(res)) <= max_bytes whenever that is achievable.
+func RenderHistoryResult(res HistoryResult) string {
+	raw, err := json.MarshalIndent(res, "", "  ")
+	if err != nil {
+		return fmt.Sprintf("{\"error\": %q}", "render session_history result: "+err.Error())
+	}
+	return string(raw)
+}
+
+func historyRenderSize(res HistoryResult) int {
+	return len(RenderHistoryResult(res))
 }
 
 // QueryHistory executes a read-only query against the lossless session log
@@ -335,6 +393,9 @@ func (s *Store) QueryHistory(q HistoryQuery) (HistoryResult, error) {
 	if maxBytes <= 0 || maxBytes > DefaultHistoryMaxBytes {
 		maxBytes = DefaultHistoryMaxBytes
 	}
+	if maxBytes < MinHistoryMaxBytes {
+		maxBytes = MinHistoryMaxBytes
+	}
 	limit := q.Limit
 	if limit <= 0 {
 		limit = DefaultHistoryLimit
@@ -342,21 +403,33 @@ func (s *Store) QueryHistory(q HistoryQuery) (HistoryResult, error) {
 	if q.Offset < 0 {
 		q.Offset = 0
 	}
+	if q.StartByte < 0 {
+		q.StartByte = 0
+	}
 
+	var (
+		res HistoryResult
+		err error
+	)
 	switch q.View {
 	case ViewTopLevel:
-		return s.queryMessages(q, false, re, limit, maxBytes), nil
+		res = s.queryMessages(q, false, re, limit, maxBytes)
 	case ViewUserOnly:
-		return s.queryMessages(q, true, re, limit, maxBytes), nil
+		res = s.queryMessages(q, true, re, limit, maxBytes)
 	case ViewToolIndex:
-		return s.queryToolIndex(q, re, limit, maxBytes), nil
+		res = s.queryToolIndex(q, re, limit, maxBytes)
 	case ViewItem:
-		return s.queryItems(q, re, limit, maxBytes)
+		res, err = s.queryItems(q, re, limit, maxBytes)
 	case ViewSpill:
 		return s.querySpill(q, re, maxBytes)
 	default:
-		return HistoryResult{}, fmt.Errorf("unsupported session_history view %q", q.View)
+		return HistoryResult{}, fmt.Errorf("unsupported session_history view %q (expected top_level, user_only, tool_index, item, or spill)", q.View)
 	}
+	if err != nil {
+		return HistoryResult{}, err
+	}
+	s.resolveSpillFlags(res.Entries)
+	return fitHistoryResult(res, maxBytes), nil
 }
 
 func matchesTurnAndSeq(rec Record, q HistoryQuery) bool {
@@ -384,37 +457,37 @@ func (s *Store) queryMessages(q HistoryQuery, userOnly bool, re *regexp.Regexp, 
 
 	var matched []HistoryEntry
 	for _, rec := range s.records {
-		if rec.Kind != RecordItem || rec.Item == nil || rec.Item.Kind != KindMessage {
-			continue
-		}
 		if !matchesTurnAndSeq(rec, q) {
 			continue
 		}
-		role := rec.Item.Role
-		if userOnly {
-			if role != RoleUser {
-				continue
-			}
-		} else {
-			if role != RoleUser && role != RoleAssistant {
-				continue
-			}
-			if q.Role != "" && role != q.Role {
-				continue
-			}
-		}
-		text := rec.Item.TextContent()
-		if re != nil && !re.MatchString(text) {
+		top, ok := topLevelEntryFor(rec)
+		if !ok {
 			continue
 		}
+		if userOnly {
+			if top.Role != RoleUser {
+				continue
+			}
+		} else if q.Role != "" && top.Role != q.Role {
+			continue
+		}
+		if re != nil && !re.MatchString(top.Text) {
+			continue
+		}
+		kind := KindMessage
+		if top.Via != "" {
+			kind = KindToolResult
+		}
 		matched = append(matched, HistoryEntry{
-			Seq:    rec.Seq,
-			TurnID: rec.TurnID,
-			StepID: rec.StepID,
-			Kind:   KindMessage,
-			Role:   role,
-			Phase:  rec.Item.Phase,
-			Text:   text,
+			Seq:             top.Seq,
+			TurnID:          top.TurnID,
+			StepID:          top.StepID,
+			Kind:            kind,
+			Role:            top.Role,
+			Phase:           top.Phase,
+			Via:             top.Via,
+			Text:            top.Text,
+			AttachmentCount: top.AttachmentCount,
 		})
 	}
 	return paginateEntries(q.View, matched, q.Offset, limit, maxBytes)
@@ -424,20 +497,11 @@ func (s *Store) queryToolIndex(q HistoryQuery, re *regexp.Regexp, limit, maxByte
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	// Collect reviewer verdicts and tool results in chronological order per call_id
-	// so providers that reuse short call IDs across turns (e.g. "call_0") stay paired accurately.
-	verdicts := make(map[string][]string)
-	type resInfo struct {
-		seq  int64
-		item Item
-	}
-	results := make(map[string][]resInfo)
+	// Reviewer verdicts keyed by the tool-call seq they judged (latest wins).
+	verdicts := make(map[int64]string)
 	for _, rec := range s.records {
-		if rec.Kind == RecordAudit && rec.Audit != nil && rec.Audit.Kind == AuditReviewer && rec.Audit.CallID != "" {
-			verdicts[rec.Audit.CallID] = append(verdicts[rec.Audit.CallID], rec.Audit.Summary)
-		}
-		if rec.Kind == RecordItem && rec.Item != nil && rec.Item.Kind == KindToolResult && rec.Item.CallID != "" {
-			results[rec.Item.CallID] = append(results[rec.Item.CallID], resInfo{seq: rec.Seq, item: *rec.Item})
+		if rec.Kind == RecordAudit && rec.Audit != nil && rec.Audit.Kind == AuditReviewer && rec.Audit.CallSeq > 0 {
+			verdicts[rec.Audit.CallSeq] = rec.Audit.Summary
 		}
 	}
 
@@ -445,16 +509,6 @@ func (s *Store) queryToolIndex(q HistoryQuery, re *regexp.Regexp, limit, maxByte
 	for _, rec := range s.records {
 		if rec.Kind != RecordItem || rec.Item == nil || rec.Item.Kind != KindToolCall {
 			continue
-		}
-		var res resInfo
-		if qList := results[rec.Item.CallID]; len(qList) > 0 {
-			res = qList[0]
-			results[rec.Item.CallID] = qList[1:]
-		}
-		var verdict string
-		if vList := verdicts[rec.Item.CallID]; len(vList) > 0 {
-			verdict = vList[0]
-			verdicts[rec.Item.CallID] = vList[1:]
 		}
 		if !matchesTurnAndSeq(rec, q) {
 			continue
@@ -465,22 +519,26 @@ func (s *Store) queryToolIndex(q HistoryQuery, re *regexp.Regexp, limit, maxByte
 		if q.CallID != "" && rec.Item.CallID != q.CallID {
 			continue
 		}
-		_, hasContainedSpill := s.resolveContainedSpillPath(res.item.SpillPath)
 		entry := HistoryEntry{
-			Seq:        rec.Seq,
-			ResultSeq:  res.seq,
-			TurnID:     rec.TurnID,
-			StepID:     rec.StepID,
-			Kind:       KindToolCall,
-			CallID:     rec.Item.CallID,
-			ToolName:   rec.Item.ToolName,
-			Arguments:  rec.Item.Arguments,
-			IsError:    res.item.IsError,
-			Truncated:  res.item.Truncated,
-			HasSpill:   hasContainedSpill == nil,
-			TotalBytes: res.item.TotalBytes,
-			TotalLines: res.item.TotalLines,
-			Verdict:    verdict,
+			Seq:       rec.Seq,
+			TurnID:    rec.TurnID,
+			StepID:    rec.StepID,
+			Kind:      KindToolCall,
+			CallID:    rec.Item.CallID,
+			ToolName:  rec.Item.ToolName,
+			Arguments: rec.Item.Arguments,
+			Verdict:   verdicts[rec.Seq],
+		}
+		if resSeq, ok := s.resultByCall[rec.Seq]; ok {
+			if idx, ok := s.bySeq[resSeq]; ok && s.records[idx].Item != nil {
+				res := s.records[idx].Item
+				entry.ResultSeq = resSeq
+				entry.IsError = res.IsError
+				entry.Truncated = res.Truncated
+				entry.TotalBytes = res.TotalBytes
+				entry.TotalLines = res.TotalLines
+				entry.spillPath = res.SpillPath
+			}
 		}
 		if re != nil && !re.MatchString(entry.ToolName) && !re.MatchString(entry.Arguments) && (entry.Verdict == "" || !re.MatchString(entry.Verdict)) {
 			continue
@@ -516,27 +574,21 @@ func (s *Store) queryItems(q HistoryQuery, re *regexp.Regexp, limit, maxBytes in
 			continue
 		}
 
-		it := *rec.Item
-		_, hasContainedSpill := s.resolveContainedSpillPath(it.SpillPath)
+		it := rec.Item
 		entry := HistoryEntry{
-			Seq:        rec.Seq,
-			TurnID:     rec.TurnID,
-			StepID:     rec.StepID,
-			Kind:       it.Kind,
-			Role:       it.Role,
-			Phase:      it.Phase,
-			CallID:     it.CallID,
-			ToolName:   it.ToolName,
-			Arguments:  it.Arguments,
-			IsError:    it.IsError,
-			Truncated:  it.Truncated,
-			HasSpill:   hasContainedSpill == nil,
-			TotalBytes: it.TotalBytes,
-			TotalLines: it.TotalLines,
+			Seq:      rec.Seq,
+			TurnID:   rec.TurnID,
+			StepID:   rec.StepID,
+			Kind:     it.Kind,
+			Role:     it.Role,
+			Phase:    it.Phase,
+			CallID:   it.CallID,
+			ToolName: it.ToolName,
 		}
 		switch it.Kind {
 		case KindMessage:
 			entry.Text = it.TextContent()
+			entry.AttachmentCount = it.AttachmentCount()
 		case KindReasoning:
 			switch {
 			case it.ReasoningText != "":
@@ -547,9 +599,18 @@ func (s *Store) queryItems(q HistoryQuery, re *regexp.Regexp, limit, maxBytes in
 				entry.Text = "[encrypted/unavailable]"
 			}
 		case KindToolCall:
-			entry.Text = it.Arguments
+			// The call's JSON arguments are the whole payload; Text stays empty
+			// so they are not returned twice.
+			entry.Arguments = it.Arguments
 		case KindToolResult:
+			entry.CallSeq = it.CallSeq
 			entry.Text = it.OutputText
+			entry.AttachmentCount = len(it.Attachments)
+			entry.IsError = it.IsError
+			entry.Truncated = it.Truncated
+			entry.TotalBytes = it.TotalBytes
+			entry.TotalLines = it.TotalLines
+			entry.spillPath = it.SpillPath
 		}
 		if re != nil && !re.MatchString(entry.Text) && (entry.Arguments == "" || !re.MatchString(entry.Arguments)) && (entry.ToolName == "" || !re.MatchString(entry.ToolName)) {
 			continue
@@ -559,27 +620,87 @@ func (s *Store) queryItems(q HistoryQuery, re *regexp.Regexp, limit, maxBytes in
 	return paginateEntries(ViewItem, matched, q.Offset, limit, maxBytes), nil
 }
 
-func (s *Store) querySpill(q HistoryQuery, re *regexp.Regexp, maxBytes int) (HistoryResult, error) {
-	s.mu.RLock()
-	var candidatePath string
+// spillCandidateLocked finds the spill file for a ViewSpill query. A seq may
+// name either the tool call or its tool result. A call_id is accepted only
+// while it is unambiguous: providers reuse IDs such as "call_0" across turns.
+func (s *Store) spillCandidateLocked(q HistoryQuery) (string, error) {
 	if q.Seq > 0 {
-		if idx, ok := s.bySeq[q.Seq]; ok {
-			rec := s.records[idx]
-			if rec.Kind == RecordItem && rec.Item != nil {
-				if rec.Item.SpillPath != "" {
-					candidatePath = rec.Item.SpillPath
-				} else if rec.Item.CallID != "" {
-					candidatePath = s.byCallSpill[rec.Item.CallID]
+		idx, ok := s.bySeq[q.Seq]
+		if !ok {
+			return "", fmt.Errorf("no session record has seq %d", q.Seq)
+		}
+		rec := s.records[idx]
+		if rec.Kind != RecordItem || rec.Item == nil {
+			return "", fmt.Errorf("seq %d is a %s record, not a tool call or tool result", q.Seq, rec.Kind)
+		}
+		it := rec.Item
+		switch it.Kind {
+		case KindToolResult:
+			if it.SpillPath == "" {
+				return "", fmt.Errorf("tool result seq %d has no spilled output (it was not truncated)", q.Seq)
+			}
+			return it.SpillPath, nil
+		case KindToolCall:
+			if resSeq, ok := s.resultByCall[q.Seq]; ok {
+				if ridx, ok := s.bySeq[resSeq]; ok && s.records[ridx].Item != nil {
+					if p := s.records[ridx].Item.SpillPath; p != "" {
+						return p, nil
+					}
+				}
+				return "", fmt.Errorf("tool call seq %d (result seq %d) has no spilled output (it was not truncated)", q.Seq, resSeq)
+			}
+			// The call is still running: its spill is readable once written, as
+			// long as it is the only unanswered call with this ID.
+			if open := s.openCalls[it.CallID]; len(open) == 1 && open[0] == q.Seq {
+				if pend := s.pendingSpill[it.CallID]; len(pend) == 1 {
+					return pend[0], nil
 				}
 			}
+			return "", fmt.Errorf("tool call seq %d has no spilled output yet", q.Seq)
+		default:
+			return "", fmt.Errorf("seq %d is a %s item, not a tool call or tool result", q.Seq, it.Kind)
 		}
-	} else if q.CallID != "" {
-		candidatePath = s.byCallSpill[q.CallID]
 	}
-	s.mu.RUnlock()
+	if q.CallID == "" {
+		return "", errors.New("spill view requires seq (preferred) or call_id")
+	}
+	results := s.spillResults[q.CallID]
+	pending := s.pendingSpill[q.CallID]
+	switch n := len(results) + len(pending); {
+	case n == 0:
+		return "", fmt.Errorf("no spilled output found for call_id %q", q.CallID)
+	case n > 1:
+		var seqs []string
+		for _, rs := range results {
+			if ridx, ok := s.bySeq[rs]; ok && s.records[ridx].Item != nil && s.records[ridx].Item.CallSeq > 0 {
+				seqs = append(seqs, fmt.Sprintf("%d", s.records[ridx].Item.CallSeq))
+			} else {
+				seqs = append(seqs, fmt.Sprintf("%d (result)", rs))
+			}
+		}
+		msg := fmt.Sprintf("call_id %q was reused and matches %d spilled outputs; query by seq instead", q.CallID, n)
+		if len(seqs) > 0 {
+			msg += " (tool-call seqs: " + strings.Join(seqs, ", ") + ")"
+		}
+		if len(pending) > 0 {
+			msg += fmt.Sprintf("; %d belong to a call that is still running", len(pending))
+		}
+		return "", errors.New(msg)
+	}
+	if len(results) == 1 {
+		if ridx, ok := s.bySeq[results[0]]; ok && s.records[ridx].Item != nil {
+			return s.records[ridx].Item.SpillPath, nil
+		}
+	}
+	return pending[0], nil
+}
 
-	if candidatePath == "" {
-		return HistoryResult{}, errors.New("no spilled output found for the requested call_id or seq")
+func (s *Store) querySpill(q HistoryQuery, re *regexp.Regexp, maxBytes int) (HistoryResult, error) {
+	s.mu.RLock()
+	candidatePath, err := s.spillCandidateLocked(q)
+	s.mu.RUnlock()
+	if err != nil {
+		return HistoryResult{}, err
 	}
 	spillPath, err := s.resolveContainedSpillPath(candidatePath)
 	if err != nil {
@@ -603,77 +724,125 @@ func (s *Store) querySpill(q HistoryQuery, re *regexp.Regexp, maxBytes int) (His
 
 	reader := bufio.NewReaderSize(f, 64*1024)
 	if re != nil {
-		limit := q.MaxLines
-		if limit <= 0 {
-			limit = q.Limit
-		}
-		if limit <= 0 {
-			limit = 200
-		}
-		entryBudget := effectiveEntryBudget(maxBytes)
-		var (
-			entries    []HistoryEntry
-			totalMatch int
-			totalLines int
-			usedBytes  int
-			matchDone  bool
-		)
-		for {
-			lineBytes, readErr := reader.ReadBytes('\n')
-			if len(lineBytes) > 0 {
-				totalLines++
-				if q.StartLine > 0 && totalLines < q.StartLine {
-					if readErr != nil {
-						if errors.Is(readErr, io.EOF) {
-							break
-						}
-						return HistoryResult{}, fmt.Errorf("read spilled output: %w", readErr)
-					}
-					continue
-				}
-				line := strings.TrimRight(string(lineBytes), "\r\n")
-				if re.MatchString(line) {
-					totalMatch++
-					if totalMatch > q.Offset && !matchDone {
-						entry := HistoryEntry{
-							LineNumber: totalLines,
-							Text:       line,
-						}
-						enc, _ := json.Marshal(entry)
-						if len(entries) == 0 && len(enc)+perEntryIndentReserve > entryBudget {
-							entry = capHistoryEntryToBudget(entry, max(64, entryBudget-perEntryIndentReserve))
-							enc, _ = json.Marshal(entry)
-						}
-						cost := len(enc) + perEntryIndentReserve
-						if len(entries) >= limit || (len(entries) > 0 && usedBytes+cost > entryBudget) {
-							matchDone = true
-						} else {
-							usedBytes += cost
-							entries = append(entries, entry)
-						}
-					}
-				}
-			}
-			if readErr != nil {
-				if errors.Is(readErr, io.EOF) {
-					break
-				}
-				return HistoryResult{}, fmt.Errorf("read spilled output: %w", readErr)
-			}
-		}
-		nextOffset := q.Offset + len(entries)
-		return HistoryResult{
-			View:       ViewSpill,
-			TotalCount: totalMatch,
-			Returned:   len(entries),
-			HasMore:    nextOffset < totalMatch,
-			NextOffset: nextOffset,
-			Entries:    entries,
-			TotalLines: totalLines,
-			TotalBytes: totalBytes,
-		}, nil
+		return querySpillRegex(reader, q, re, maxBytes, totalBytes)
 	}
+	return querySpillLines(reader, q, maxBytes, totalBytes)
+}
 
+// forEachLine calls fn with each line (without its trailing CR/LF) and returns
+// the number of lines read.
+func forEachLine(r *bufio.Reader, fn func(lineNo int, line []byte)) (int, error) {
+	n := 0
+	for {
+		raw, err := r.ReadBytes('\n')
+		if len(raw) > 0 {
+			n++
+			fn(n, bytes.TrimRight(raw, "\r\n"))
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return n, nil
+			}
+			return n, fmt.Errorf("read spilled output: %w", err)
+		}
+	}
+}
+
+func querySpillRegex(reader *bufio.Reader, q HistoryQuery, re *regexp.Regexp, maxBytes, totalBytes int) (HistoryResult, error) {
+	limit := q.MaxLines
+	if limit <= 0 {
+		limit = q.Limit
+	}
+	if limit <= 0 {
+		limit = 200
+	}
+	var (
+		entries    []HistoryEntry
+		totalMatch int
+		usedBytes  int
+		full       bool
+	)
+	totalLines, err := forEachLine(reader, func(lineNo int, line []byte) {
+		if q.StartLine > 0 && lineNo < q.StartLine {
+			return
+		}
+		if !re.Match(line) {
+			return
+		}
+		totalMatch++
+		if totalMatch <= q.Offset || full {
+			return
+		}
+		entry := HistoryEntry{LineNumber: lineNo, Text: string(line)}
+		enc, _ := json.Marshal(entry)
+		if len(entries) >= limit || (len(entries) > 0 && usedBytes+len(enc) > maxBytes) {
+			full = true
+			return
+		}
+		usedBytes += len(enc)
+		entries = append(entries, entry)
+	})
+	if err != nil {
+		return HistoryResult{}, err
+	}
+	nextOffset := q.Offset + len(entries)
+	return fitHistoryResult(HistoryResult{
+		View:       ViewSpill,
+		TotalCount: totalMatch,
+		Returned:   len(entries),
+		HasMore:    nextOffset < totalMatch,
+		NextOffset: nextOffset,
+		Entries:    entries,
+		TotalLines: totalLines,
+		TotalBytes: totalBytes,
+	}, maxBytes), nil
+}
+
+// spillSegment is one rendered piece of a spill file: a whole line, or a
+// byte range of a line that is too long to return at once.
+type spillSegment struct {
+	line      int
+	startByte int
+	text      string
+	partial   bool // the line continues after this segment
+}
+
+func (sg spillSegment) render(b *strings.Builder) {
+	if sg.startByte > 0 {
+		fmt.Fprintf(b, "%d (from byte %d): ", sg.line, sg.startByte)
+	} else {
+		fmt.Fprintf(b, "%d: ", sg.line)
+	}
+	b.WriteString(sg.text)
+	if sg.partial {
+		fmt.Fprintf(b, " [line continues at byte %d]", sg.startByte+len(sg.text))
+	}
+	b.WriteByte('\n')
+}
+
+func (sg spillSegment) renderedLen() int {
+	var b strings.Builder
+	sg.render(&b)
+	return b.Len()
+}
+
+// shortenTo cuts the segment's text to at most keep bytes on a UTF-8 boundary,
+// always keeping at least one rune so paging makes progress.
+func (sg spillSegment) shortenTo(keep int) spillSegment {
+	orig := sg.text
+	cut := truncateUTF8Bytes(orig, keep)
+	if cut == "" && orig != "" {
+		_, size := utf8.DecodeRuneInString(orig)
+		cut = orig[:size]
+	}
+	if len(cut) < len(orig) {
+		sg.text = cut
+		sg.partial = true
+	}
+	return sg
+}
+
+func querySpillLines(reader *bufio.Reader, q HistoryQuery, maxBytes, totalBytes int) (HistoryResult, error) {
 	startLine := q.StartLine
 	if startLine <= 0 {
 		startLine = 1
@@ -683,90 +852,139 @@ func (s *Store) querySpill(q HistoryQuery, re *regexp.Regexp, maxBytes int) (His
 		maxLines = 200
 	}
 
-	textBudget := effectiveEntryBudget(maxBytes)
 	var (
-		b          strings.Builder
-		totalLines int
-		endLine    = startLine - 1
-		capped     bool
+		segs []spillSegment
+		used int
+		full bool
 	)
-	for {
-		lineBytes, readErr := reader.ReadBytes('\n')
-		if len(lineBytes) > 0 {
-			totalLines++
-			if totalLines >= startLine && !capped {
-				if (totalLines - startLine) >= maxLines {
-					capped = true
-				} else {
-					line := strings.TrimRight(string(lineBytes), "\r\n")
-					lineWithNL := fmt.Sprintf("%d: %s\n", totalLines, line)
-					if b.Len()+len(lineWithNL) > textBudget {
-						if b.Len() == 0 {
-							const lineTruncSuffix = "... [line truncated to max_bytes]\n"
-							if textBudget > len(lineTruncSuffix)+16 {
-								prefix := truncateUTF8Bytes(lineWithNL, textBudget-len(lineTruncSuffix))
-								b.WriteString(prefix)
-								b.WriteString(lineTruncSuffix)
-							} else {
-								b.WriteString(truncateUTF8Bytes(lineWithNL, textBudget))
-							}
-							endLine = totalLines
-						}
-						capped = true
-					} else {
-						b.WriteString(lineWithNL)
-						endLine = totalLines
-					}
-				}
+	totalLines, err := forEachLine(reader, func(lineNo int, line []byte) {
+		if lineNo < startLine || full {
+			return
+		}
+		if len(segs) >= maxLines {
+			full = true
+			return
+		}
+		sb := 0
+		if lineNo == startLine && q.StartByte > 0 {
+			sb = min(q.StartByte, len(line))
+			for skipped := 0; skipped < utf8.UTFMax-1 && sb < len(line) && !utf8.RuneStart(line[sb]); skipped++ {
+				sb++
 			}
 		}
-		if readErr != nil {
-			if errors.Is(readErr, io.EOF) {
-				break
+		seg := spillSegment{line: lineNo, startByte: sb, text: string(line[sb:])}
+		cost := seg.renderedLen()
+		if used+cost > maxBytes {
+			if len(segs) == 0 {
+				// A single line longer than the whole budget: return its first
+				// chunk and report where it continues.
+				segs = append(segs, seg.shortenTo(maxBytes-128))
 			}
-			return HistoryResult{}, fmt.Errorf("read spilled output: %w", readErr)
+			full = true
+			return
 		}
+		used += cost
+		segs = append(segs, seg)
+	})
+	if err != nil {
+		return HistoryResult{}, err
 	}
 
-	if startLine > totalLines {
-		return HistoryResult{
+	build := func(segs []spillSegment) HistoryResult {
+		r := HistoryResult{
 			View:       ViewSpill,
 			TotalLines: totalLines,
 			TotalBytes: totalBytes,
 			StartLine:  startLine,
-			EndLine:    totalLines,
-		}, nil
+		}
+		if len(segs) == 0 {
+			r.EndLine = totalLines
+			return r
+		}
+		var b strings.Builder
+		for _, sg := range segs {
+			sg.render(&b)
+		}
+		last := segs[len(segs)-1]
+		r.SpillText = b.String()
+		r.EndLine = last.line
+		r.Returned = len(segs)
+		if last.partial {
+			r.NextStartLine = last.line
+			r.NextStartByte = last.startByte + len(last.text)
+		} else if last.line < totalLines {
+			r.NextStartLine = last.line + 1
+		}
+		r.HasMore = r.NextStartLine > 0
+		return r
 	}
 
-	return HistoryResult{
-		View:       ViewSpill,
-		TotalLines: totalLines,
-		TotalBytes: totalBytes,
-		StartLine:  startLine,
-		EndLine:    endLine,
-		Returned:   endLine - startLine + 1,
-		HasMore:    endLine < totalLines,
-		SpillText:  b.String(),
-	}, nil
+	res := build(segs)
+	for guard := 0; guard < 64; guard++ {
+		size := historyRenderSize(res)
+		if size <= maxBytes {
+			break
+		}
+		if len(segs) > 1 {
+			keep := 1
+			lo, hi := 1, len(segs)-1
+			for lo <= hi {
+				mid := (lo + hi) / 2
+				if historyRenderSize(build(segs[:mid])) <= maxBytes {
+					keep = mid
+					lo = mid + 1
+				} else {
+					hi = mid - 1
+				}
+			}
+			segs = segs[:keep]
+			res = build(segs)
+			continue
+		}
+		if len(segs) != 1 || len(segs[0].text) <= 1 {
+			break
+		}
+		sg := segs[0]
+		best := sg.shortenTo(1)
+		lo, hi := 1, len(sg.text)-1
+		for lo <= hi {
+			mid := (lo + hi) / 2
+			cand := sg.shortenTo(mid)
+			if historyRenderSize(build([]spillSegment{cand})) <= maxBytes {
+				best = cand
+				lo = mid + 1
+			} else {
+				hi = mid - 1
+			}
+		}
+		segs = []spillSegment{best}
+		res = build(segs)
+		break
+	}
+	return res, nil
 }
 
-const perEntryIndentReserve = 96
-
-func effectiveEntryBudget(maxBytes int) int {
-	reserve := 512
-	if maxBytes/4 < reserve {
-		reserve = maxBytes / 4
+func jsonEncodedLen(s string) int {
+	if s == "" {
+		return 0
 	}
-	budget := maxBytes - reserve
-	if budget < 64 {
-		budget = maxBytes
-	}
-	if budget < 32 {
-		budget = 32
-	}
-	return budget
+	enc, _ := json.Marshal(s)
+	return len(enc)
 }
 
+func (s *Store) resolveSpillFlags(entries []HistoryEntry) {
+	for i := range entries {
+		if entries[i].spillPath == "" {
+			continue
+		}
+		_, err := s.resolveContainedSpillPath(entries[i].spillPath)
+		entries[i].HasSpill = err == nil
+	}
+}
+
+// paginateEntries pre-selects the page starting at offset: up to limit entries
+// whose compact JSON fits maxBytes (at least one). fitHistoryResult then makes
+// the indented rendering fit exactly.
 func paginateEntries(view HistoryView, all []HistoryEntry, offset, limit, maxBytes int) HistoryResult {
 	total := len(all)
 	if offset >= total {
@@ -775,22 +993,15 @@ func paginateEntries(view HistoryView, all []HistoryEntry, offset, limit, maxByt
 			TotalCount: total,
 		}
 	}
-	entryBudget := effectiveEntryBudget(maxBytes)
 	var out []HistoryEntry
 	usedBytes := 0
 	for i := offset; i < total && len(out) < limit; i++ {
-		item := all[i]
-		enc, _ := json.Marshal(item)
-		if len(out) == 0 && len(enc)+perEntryIndentReserve > entryBudget {
-			item = capHistoryEntryToBudget(item, max(64, entryBudget-perEntryIndentReserve))
-			enc, _ = json.Marshal(item)
-		}
-		cost := len(enc) + perEntryIndentReserve
-		if len(out) > 0 && usedBytes+cost > entryBudget {
+		enc, _ := json.Marshal(all[i])
+		if len(out) > 0 && usedBytes+len(enc) > maxBytes {
 			break
 		}
-		usedBytes += cost
-		out = append(out, item)
+		usedBytes += len(enc)
+		out = append(out, all[i])
 	}
 	nextOffset := offset + len(out)
 	return HistoryResult{
@@ -803,61 +1014,97 @@ func paginateEntries(view HistoryView, all []HistoryEntry, offset, limit, maxByt
 	}
 }
 
-func capHistoryEntryToBudget(e HistoryEntry, targetBytes int) HistoryEntry {
-	suffix := "... [truncated to max_bytes]"
-	if targetBytes < 160 {
-		suffix = "..."
+// fitHistoryResult makes the rendered result fit maxBytes exactly: it first
+// drops trailing entries (keeping at least one and moving next_offset back),
+// then shortens the remaining entry's largest text fields, marking it capped.
+func fitHistoryResult(res HistoryResult, maxBytes int) HistoryResult {
+	if historyRenderSize(res) <= maxBytes {
+		return res
 	}
-	e.Truncated = true
-
-	// Initial coarse trim before iterative exact JSON-encoded measurement.
-	if len(e.Arguments) > targetBytes {
-		e.Arguments = truncateUTF8Bytes(e.Arguments, max(0, targetBytes/2)) + suffix
-	}
-	if len(e.Text) > targetBytes {
-		e.Text = truncateUTF8Bytes(e.Text, max(0, targetBytes)) + suffix
-	}
-
-	for step := 0; step < 12; step++ {
-		enc, _ := json.Marshal(e)
-		if len(enc) <= targetBytes || (e.Arguments == "" && e.Text == "") {
-			break
+	if len(res.Entries) > 1 {
+		keep := 1
+		lo, hi := 1, len(res.Entries)-1
+		for lo <= hi {
+			mid := (lo + hi) / 2
+			if historyRenderSize(keepEntries(res, mid)) <= maxBytes {
+				keep = mid
+				lo = mid + 1
+			} else {
+				hi = mid - 1
+			}
 		}
-		// Scale proportionally by observed JSON expansion ratio (1x..6x) so high-escape
-		// inputs retain maximum text within targetBytes rather than collapsing to empty.
-		shrinkField := func(cur string) string {
-			raw := strings.TrimSuffix(cur, suffix)
-			if len(raw) == 0 {
-				return ""
+		res = keepEntries(res, keep)
+	}
+	if len(res.Entries) == 1 {
+		res.Entries = []HistoryEntry{res.Entries[0]}
+		for historyRenderSize(res) > maxBytes {
+			if !shrinkLargestFieldToFit(&res, maxBytes) {
+				break
 			}
-			avail := targetBytes - len(suffix) - 64
-			if avail <= 0 {
-				return ""
-			}
-			scaled := int(float64(len(raw)) * float64(avail) / float64(len(enc)) * 0.9)
-			if scaled >= len(raw) {
-				scaled = len(raw) - 1
-			}
-			if scaled <= 0 {
-				return ""
-			}
-			trimmed := truncateUTF8Bytes(raw, scaled)
-			if trimmed == "" {
-				return ""
-			}
-			return trimmed + suffix
 		}
-		if len(e.Arguments) >= len(e.Text) && e.Arguments != "" {
-			e.Arguments = shrinkField(e.Arguments)
-		} else if e.Text != "" {
-			e.Text = shrinkField(e.Text)
+	}
+	return res
+}
+
+func keepEntries(res HistoryResult, keep int) HistoryResult {
+	if keep >= len(res.Entries) {
+		return res
+	}
+	dropped := len(res.Entries) - keep
+	out := res
+	out.Entries = res.Entries[:keep:keep]
+	out.Returned = keep
+	out.NextOffset = res.NextOffset - dropped
+	out.HasMore = true
+	return out
+}
+
+const capSuffix = "... [capped to fit max_bytes]"
+
+// shrinkLargestFieldToFit shortens the entry's largest JSON-encoded string
+// field via binary search until res renders within maxBytes (or empties that
+// field so the caller can proceed to the next field). It reports false when no
+// non-empty string field remains.
+func shrinkLargestFieldToFit(res *HistoryResult, maxBytes int) bool {
+	e := &res.Entries[0]
+	fields := []*string{&e.Text, &e.Arguments, &e.Verdict, &e.ToolName, &e.CallID, &e.StepID, &e.Phase, &e.Via}
+	var big *string
+	bigLen := 0
+	for _, f := range fields {
+		if *f == "" {
+			continue
+		}
+		if encLen := jsonEncodedLen(*f); encLen > bigLen {
+			big = f
+			bigLen = encLen
+		}
+	}
+	if big == nil {
+		return false
+	}
+	e.Capped = true
+	raw := strings.TrimSuffix(*big, capSuffix)
+	*big = ""
+	if historyRenderSize(*res) > maxBytes {
+		// Even clearing this entire field is not enough; leave it empty and let
+		// the outer loop shrink the next largest field.
+		return true
+	}
+	best := ""
+	lo, hi := 0, len(raw)
+	for lo <= hi {
+		mid := (lo + hi) / 2
+		cand := truncateUTF8Bytes(raw, mid) + capSuffix
+		*big = cand
+		if historyRenderSize(*res) <= maxBytes {
+			best = cand
+			lo = mid + 1
 		} else {
-			e.Arguments = ""
-			e.Text = ""
-			break
+			hi = mid - 1
 		}
 	}
-	return e
+	*big = best
+	return true
 }
 
 func truncateUTF8Bytes(s string, maxBytes int) string {
@@ -867,7 +1114,7 @@ func truncateUTF8Bytes(s string, maxBytes int) string {
 	if maxBytes <= 0 {
 		return ""
 	}
-	for maxBytes > 0 && !utf8.RuneStart(s[maxBytes]) {
+	for skipped := 0; skipped < utf8.UTFMax-1 && maxBytes > 0 && !utf8.RuneStart(s[maxBytes]); skipped++ {
 		maxBytes--
 	}
 	// Also trim any incomplete trailing multi-byte starter byte on binary/corrupt inputs.

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/esu-rs/ace/internal/session"
@@ -79,18 +80,26 @@ type StreamEvent struct {
 
 // APIError captures structured HTTP or mid-stream provider errors.
 type APIError struct {
-	StatusCode int
-	ErrorType  string
-	Message    string
-	Retryable  bool
-	RetryAfter time.Duration
+	StatusCode  int
+	ErrorType   string
+	ErrorCode   string
+	Message     string
+	UpstreamRaw string
+	Retryable   bool
+	RetryAfter  time.Duration
 }
 
 func (e *APIError) Error() string {
-	if e.ErrorType != "" {
+	switch {
+	case e.ErrorType != "" && e.ErrorCode != "" && !strings.EqualFold(e.ErrorType, e.ErrorCode):
+		return fmt.Sprintf("provider error (status %d, type %s, code %s): %s", e.StatusCode, e.ErrorType, e.ErrorCode, e.Message)
+	case e.ErrorType != "":
 		return fmt.Sprintf("provider error (status %d, type %s): %s", e.StatusCode, e.ErrorType, e.Message)
+	case e.ErrorCode != "":
+		return fmt.Sprintf("provider error (status %d, code %s): %s", e.StatusCode, e.ErrorCode, e.Message)
+	default:
+		return fmt.Sprintf("provider error (status %d): %s", e.StatusCode, e.Message)
 	}
-	return fmt.Sprintf("provider error (status %d): %s", e.StatusCode, e.Message)
 }
 
 // Client is the minimal provider abstraction consumed by the core engine,

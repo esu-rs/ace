@@ -60,13 +60,27 @@ func (ir *idleTimeoutReader) Read(p []byte) (int, error) {
 	if ir.idleTimeout <= 0 {
 		return ir.r.Read(p)
 	}
+	var (
+		mu   sync.Mutex
+		done bool
+	)
 	timer := time.AfterFunc(ir.idleTimeout, func() {
+		mu.Lock()
+		if done {
+			mu.Unlock()
+			return
+		}
 		ir.timedOut.Store(true)
+		mu.Unlock()
 		ir.abort()
 	})
 	n, err := ir.r.Read(p)
+	mu.Lock()
+	done = true
+	timedOut := ir.timedOut.Load()
+	mu.Unlock()
 	timer.Stop()
-	if err != nil && ir.timedOut.Load() {
+	if err != nil && timedOut {
 		return n, errStreamIdleTimeout
 	}
 	return n, err

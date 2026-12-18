@@ -3,6 +3,7 @@ package provider
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
 	"errors"
@@ -143,7 +144,7 @@ func (c *OpenRouterClient) rebuildHTTPClient() {
 	c.httpClient = &http.Client{
 		Transport: tr,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return errors.New("provider client refuses HTTP redirects")
+			return errRedirectRefused
 		},
 	}
 	c.httpMu.Unlock()
@@ -636,16 +637,72 @@ func (c *OpenRouterClient) StreamResponse(ctx context.Context, req Request) (<-c
 	return ch, nil
 }
 
+// errRedirectRefused is returned for any HTTP redirect from the provider.
+var errRedirectRefused = errors.New("provider client refuses HTTP redirects")
+
+// isPermanentTransportError reports transport failures that retrying cannot
+// fix: a refused redirect, a certificate that fails verification, or a
+// request the HTTP client rejects as malformed (such as an invalid header).
+func isPermanentTransportError(err error) bool {
+	if errors.Is(err, errRedirectRefused) {
+		return true
+	}
+	var (
+		unknownAuth x509.UnknownAuthorityError
+		certInvalid x509.CertificateInvalidError
+		hostname    x509.HostnameError
+		verifyErr   *tls.CertificateVerificationError
+	)
+	if errors.As(err, &unknownAuth) || errors.As(err, &certInvalid) || errors.As(err, &hostname) || errors.As(err, &verifyErr) {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "invalid header field") || strings.Contains(msg, "unsupported protocol scheme")
+}
+
 func syntheticCallID(streamID uint64, idx int) string {
 	return fmt.Sprintf("call_auto_%d_%d", streamID, idx)
 }
 
 func isContextLengthError(apiErr *APIError) bool {
-	if apiErr == nil {
+	if apiErr == nil || apiErr.Retryable {
 		return false
 	}
-	combined := strings.ToLower(apiErr.ErrorType + " " + apiErr.Message)
-	return strings.Contains(combined, "context_length") || strings.Contains(combined, "maximum context length")
+	switch apiErr.StatusCode {
+	case 0, http.StatusOK, http.StatusBadRequest, http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity:
+	default:
+		return false
+	}
+	if apiErr.StatusCode == http.StatusRequestEntityTooLarge {
+		return true
+	}
+	combined := strings.ToLower(apiErr.ErrorType + " " + apiErr.ErrorCode + " " + apiErr.Message + " " + apiErr.UpstreamRaw)
+	for _, marker := range []string{
+		"context_length",                       // OpenAI-style code: context_length_exceeded
+		"maximum context length",               // OpenRouter/OpenAI message text
+		"context window",                       // "exceeds the context window"
+		"prompt is too long",                   // Anthropic message text
+		"input is too long",                    // Bedrock/Anthropic message text
+		"too many tokens",                      // Generic/upstream token overflow text
+		"exceeds the maximum number of tokens", // Gemini message text
+		"maximum token limit",                  // Upstream token limit text
+		"token count exceeds",                  // Gemini/Vertex message text
+		"request_too_large",                    // Anthropic/OpenRouter oversized request type
+		"payload too large",                    // HTTP 413-style upstream text
+	} {
+		if strings.Contains(combined, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsContextLengthError reports whether err (or an error it wraps) is the
+// provider rejecting a request because its input exceeds the model's
+// context window.
+func IsContextLengthError(err error) bool {
+	var apiErr *APIError
+	return errors.As(err, &apiErr) && isContextLengthError(apiErr)
 }
 
 func (c *OpenRouterClient) runSingleStream(
@@ -678,13 +735,25 @@ func (c *OpenRouterClient) runSingleStream(
 			sendEvent(ctx, ch, StreamEvent{Type: EventFailed, Err: ctx.Err()})
 			return true, nil, false
 		}
+		if isPermanentTransportError(err) {
+			sendEvent(ctx, ch, StreamEvent{Type: EventFailed, Err: fmt.Errorf("request transport failure (not retried): %w", err)})
+			return true, nil, false
+		}
 		return false, fmt.Errorf("request transport failure: %w", err), false
 	}
 	defer resp.Body.Close()
 	c.tlsGuard.recordCompletedHandshake(resp.TLS, c.targetHost)
 
 	if resp.StatusCode != http.StatusOK {
-		apiErr := parseHTTPError(resp)
+		// The error body gets the same idle timeout as a stream, so a server
+		// that sends an error status and then stalls cannot hang the turn.
+		ir, stopIdle := newIdleTimeoutReader(ctx, resp.Body, c.idleTimeout, cancelReq)
+		apiErr := parseHTTPErrorFrom(resp.StatusCode, resp.Header, ir)
+		stopIdle()
+		if ctx.Err() != nil {
+			sendEvent(ctx, ch, StreamEvent{Type: EventFailed, Err: ctx.Err()})
+			return true, nil, false
+		}
 		if resp.StatusCode == http.StatusBadRequest && canMultimodalFallback && !isContextLengthError(apiErr) {
 			return false, apiErr, true
 		}
@@ -854,6 +923,9 @@ func (c *OpenRouterClient) runSingleStream(
 		if evType == "" {
 			evType = msg.Event
 		}
+		if msg.Event == "error" || msg.Event == "response.failed" {
+			evType = msg.Event
+		}
 
 		switch evType {
 		case "response.output_item.added":
@@ -988,7 +1060,13 @@ func (c *OpenRouterClient) runSingleStream(
 			})
 			return errSSEStop
 
-		case "response.failed", "error":
+		case "", "message", "response.failed", "error":
+			// Some upstreams send a bare {"error": {...}} frame with no type
+			// (or the default SSE event name); treat it as a failure. Untyped
+			// frames without a substantive error payload are ignored.
+			if (evType == "" || evType == "message") && !hasSubstantiveJSONError(env.Error) {
+				return nil
+			}
 			gotTerminal = true
 			apiErr := parseStreamFailure(env.Error, env.Response, json.RawMessage(msg.Data))
 			if apiErr.Retryable && !emittedAny {
@@ -1079,6 +1157,11 @@ func (c *OpenRouterClient) ProbeInputTokens(ctx context.Context, req Request) (U
 		if hasMM {
 			if u2, _, err2 := tryProbe(16, "none", true); err2 == nil {
 				return u2, nil
+			} else {
+				var tlsErr *TLSDowngradeError
+				if errors.As(err2, &tlsErr) || ctx.Err() != nil || IsContextLengthError(err2) {
+					return Usage{}, err2
+				}
 			}
 		}
 		// Thinking-always models may reject effort="none" or small max_output_tokens with HTTP 400.
@@ -1117,7 +1200,7 @@ func (c *OpenRouterClient) executeNonStreamingUsage(ctx context.Context, payload
 		if err != nil {
 			cancelReq()
 			var tlsErr *TLSDowngradeError
-			if errors.As(err, &tlsErr) || ctx.Err() != nil || attempt >= c.maxRetries {
+			if errors.As(err, &tlsErr) || ctx.Err() != nil || attempt >= c.maxRetries || isPermanentTransportError(err) {
 				return Usage{}, err
 			}
 			if !sleepCtx(ctx, c.computeBackoff(attempt, err)) {
@@ -1132,10 +1215,20 @@ func (c *OpenRouterClient) executeNonStreamingUsage(ctx context.Context, payload
 		cleanup()
 		_ = resp.Body.Close()
 		cancelReq()
-		if readErr != nil {
-			if ctx.Err() != nil {
-				return Usage{}, ctx.Err()
+		if ctx.Err() != nil {
+			return Usage{}, ctx.Err()
+		}
+		if resp.StatusCode != http.StatusOK {
+			apiErr := parseHTTPErrorBytes(resp.StatusCode, resp.Header, body)
+			if apiErr.Retryable && attempt < c.maxRetries {
+				if !sleepCtx(ctx, c.computeBackoff(attempt, apiErr)) {
+					return Usage{}, ctx.Err()
+				}
+				continue
 			}
+			return Usage{}, apiErr
+		}
+		if readErr != nil {
 			if attempt >= c.maxRetries {
 				return Usage{}, readErr
 			}
@@ -1146,17 +1239,6 @@ func (c *OpenRouterClient) executeNonStreamingUsage(ctx context.Context, payload
 		}
 		if len(body) > maxProbeResponseBytes {
 			return Usage{}, fmt.Errorf("probe response exceeded %d-byte limit", maxProbeResponseBytes)
-		}
-
-		if resp.StatusCode != http.StatusOK {
-			apiErr := parseHTTPErrorBytes(resp.StatusCode, resp.Header, body)
-			if apiErr.Retryable && attempt < c.maxRetries {
-				if !sleepCtx(ctx, c.computeBackoff(attempt, apiErr)) {
-					return Usage{}, ctx.Err()
-				}
-				continue
-			}
-			return Usage{}, apiErr
 		}
 
 		u := extractUsageFromResponse(body)
@@ -1369,8 +1451,77 @@ func extractIncompleteReason(respRaw, detailRaw json.RawMessage) string {
 }
 
 func parseHTTPError(resp *http.Response) *APIError {
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
-	return parseHTTPErrorBytes(resp.StatusCode, resp.Header, body)
+	return parseHTTPErrorFrom(resp.StatusCode, resp.Header, resp.Body)
+}
+
+// parseHTTPErrorFrom reads at most 256 KiB of an error response body from r.
+func parseHTTPErrorFrom(status int, headers http.Header, r io.Reader) *APIError {
+	body, _ := io.ReadAll(io.LimitReader(r, 256*1024))
+	return parseHTTPErrorBytes(status, headers, body)
+}
+
+func hasSubstantiveJSONError(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || bytes.Equal(trimmed, []byte("false")) {
+		return false
+	}
+	var s string
+	if json.Unmarshal(trimmed, &s) == nil {
+		return strings.TrimSpace(s) != ""
+	}
+	var obj map[string]json.RawMessage
+	if json.Unmarshal(trimmed, &obj) == nil {
+		return len(obj) > 0
+	}
+	return true
+}
+
+func decodeMetadataRaw(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return ""
+	}
+	var s string
+	if json.Unmarshal(trimmed, &s) == nil {
+		return strings.TrimSpace(s)
+	}
+	return string(trimmed)
+}
+
+func extractUpstreamErrorDetail(rawText string) (errType, errCode, msg string) {
+	trimmed := strings.TrimSpace(rawText)
+	if trimmed == "" {
+		return "", "", ""
+	}
+	var env struct {
+		Type    string `json:"type"`
+		Code    any    `json:"code"`
+		Message string `json:"message"`
+		Error   *struct {
+			Type    string `json:"type"`
+			Code    any    `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if json.Unmarshal([]byte(trimmed), &env) == nil {
+		if env.Error != nil {
+			errType = strings.TrimSpace(env.Error.Type)
+			if cs, ok := env.Error.Code.(string); ok {
+				errCode = strings.TrimSpace(cs)
+			}
+			msg = strings.TrimSpace(env.Error.Message)
+		} else {
+			errType = strings.TrimSpace(env.Type)
+			if cs, ok := env.Code.(string); ok {
+				errCode = strings.TrimSpace(cs)
+			}
+			msg = strings.TrimSpace(env.Message)
+		}
+	}
+	if msg == "" {
+		msg = trimmed
+	}
+	return errType, errCode, msg
 }
 
 func parseHTTPErrorBytes(status int, headers http.Header, body []byte) *APIError {
@@ -1381,19 +1532,44 @@ func parseHTTPErrorBytes(status int, headers http.Header, body []byte) *APIError
 	}
 	var env struct {
 		Error struct {
+			Code     any    `json:"code"`
 			Type     string `json:"type"`
 			Message  string `json:"message"`
 			Metadata struct {
-				ErrorType string `json:"error_type"`
+				ErrorType string          `json:"error_type"`
+				Raw       json.RawMessage `json:"raw"`
 			} `json:"metadata"`
 		} `json:"error"`
 	}
-	if json.Unmarshal(body, &env) == nil && env.Error.Message != "" {
-		apiErr.Message = env.Error.Message
+	if json.Unmarshal(body, &env) == nil && (env.Error.Message != "" || len(bytes.TrimSpace(env.Error.Metadata.Raw)) > 0) {
+		apiErr.Message = strings.TrimSpace(env.Error.Message)
+		if cs, ok := env.Error.Code.(string); ok {
+			apiErr.ErrorCode = strings.TrimSpace(cs)
+		}
 		if env.Error.Metadata.ErrorType != "" {
-			apiErr.ErrorType = env.Error.Metadata.ErrorType
+			apiErr.ErrorType = strings.TrimSpace(env.Error.Metadata.ErrorType)
 		} else {
-			apiErr.ErrorType = env.Error.Type
+			apiErr.ErrorType = strings.TrimSpace(env.Error.Type)
+		}
+		if raw := decodeMetadataRaw(env.Error.Metadata.Raw); raw != "" {
+			apiErr.UpstreamRaw = truncateUTF8Bytes(raw, maxRawErrorMsgBytes)
+			rawType, rawCode, rawMsg := extractUpstreamErrorDetail(raw)
+			if apiErr.ErrorType == "" {
+				apiErr.ErrorType = rawType
+			}
+			if apiErr.ErrorCode == "" {
+				apiErr.ErrorCode = rawCode
+			}
+			if rawMsg != "" && !strings.Contains(apiErr.Message, rawMsg) {
+				if apiErr.Message == "" {
+					apiErr.Message = truncateUTF8Bytes(rawMsg, maxRawErrorMsgBytes)
+				} else {
+					apiErr.Message = truncateUTF8Bytes(apiErr.Message+": "+rawMsg, maxRawErrorMsgBytes)
+				}
+			}
+		}
+		if apiErr.Message == "" {
+			apiErr.Message = http.StatusText(status)
 		}
 	} else {
 		msg := truncateUTF8Bytes(strings.TrimSpace(string(body)), maxRawErrorMsgBytes)
@@ -1416,50 +1592,94 @@ func truncateUTF8Bytes(s string, maxBytes int) string {
 	return strings.TrimSpace(s[:cut]) + "..."
 }
 
+type streamErrorObj struct {
+	Code     any    `json:"code"`
+	Type     string `json:"type"`
+	Message  string `json:"message"`
+	Metadata struct {
+		ErrorType string          `json:"error_type"`
+		Raw       json.RawMessage `json:"raw"`
+	} `json:"metadata"`
+}
+
+func applyStreamErrorObj(apiErr *APIError, obj *streamErrorObj) bool {
+	if obj == nil {
+		return false
+	}
+	raw := decodeMetadataRaw(obj.Metadata.Raw)
+	if strings.TrimSpace(obj.Message) == "" && raw == "" && strings.TrimSpace(obj.Type) == "" && obj.Code == nil {
+		return false
+	}
+	if msg := strings.TrimSpace(obj.Message); msg != "" {
+		apiErr.Message = msg
+	}
+	if obj.Metadata.ErrorType != "" {
+		apiErr.ErrorType = strings.TrimSpace(obj.Metadata.ErrorType)
+	} else if t := strings.TrimSpace(obj.Type); t != "" {
+		apiErr.ErrorType = t
+	}
+	if code := parseNumericCode(obj.Code); code > 0 {
+		apiErr.StatusCode = code
+	} else if cs, ok := obj.Code.(string); ok {
+		apiErr.ErrorCode = strings.TrimSpace(cs)
+	}
+	if raw != "" {
+		apiErr.UpstreamRaw = truncateUTF8Bytes(raw, maxRawErrorMsgBytes)
+		rawType, rawCode, rawMsg := extractUpstreamErrorDetail(raw)
+		if apiErr.ErrorType == "" {
+			apiErr.ErrorType = rawType
+		}
+		if apiErr.ErrorCode == "" {
+			apiErr.ErrorCode = rawCode
+		}
+		if rawMsg != "" && !strings.Contains(apiErr.Message, rawMsg) {
+			if apiErr.Message == "" || apiErr.Message == "stream failed" {
+				apiErr.Message = truncateUTF8Bytes(rawMsg, maxRawErrorMsgBytes)
+			} else {
+				apiErr.Message = truncateUTF8Bytes(apiErr.Message+": "+rawMsg, maxRawErrorMsgBytes)
+			}
+		}
+	}
+	return true
+}
+
 func parseStreamFailure(candidates ...json.RawMessage) *APIError {
 	apiErr := &APIError{StatusCode: http.StatusOK, Message: "stream failed"}
-	var codeStr string
 	for _, candidate := range candidates {
-		if len(candidate) == 0 {
+		trimmed := bytes.TrimSpace(candidate)
+		if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 			continue
 		}
+		var strMsg string
+		if json.Unmarshal(trimmed, &strMsg) == nil && strings.TrimSpace(strMsg) != "" {
+			apiErr.Message = truncateUTF8Bytes(strings.TrimSpace(strMsg), maxRawErrorMsgBytes)
+			break
+		}
 		var direct struct {
-			Code    any    `json:"code"`
-			Type    string `json:"type"`
-			Message string `json:"message"`
-			Error   *struct {
-				Code    any    `json:"code"`
-				Type    string `json:"type"`
-				Message string `json:"message"`
-			} `json:"error"`
+			streamErrorObj
+			Error json.RawMessage `json:"error"`
 		}
-		if json.Unmarshal(candidate, &direct) == nil {
-			if direct.Error != nil && direct.Error.Message != "" {
-				apiErr.Message = direct.Error.Message
-				apiErr.ErrorType = direct.Error.Type
-				if code := parseNumericCode(direct.Error.Code); code > 0 {
-					apiErr.StatusCode = code
-				} else if cs, ok := direct.Error.Code.(string); ok {
-					codeStr = strings.TrimSpace(cs)
+		if json.Unmarshal(trimmed, &direct) == nil {
+			if len(bytes.TrimSpace(direct.Error)) > 0 && !bytes.Equal(bytes.TrimSpace(direct.Error), []byte("null")) {
+				var nestedStr string
+				if json.Unmarshal(direct.Error, &nestedStr) == nil && strings.TrimSpace(nestedStr) != "" {
+					apiErr.Message = truncateUTF8Bytes(strings.TrimSpace(nestedStr), maxRawErrorMsgBytes)
+					break
 				}
-				break
+				var nested streamErrorObj
+				if json.Unmarshal(direct.Error, &nested) == nil && applyStreamErrorObj(apiErr, &nested) {
+					break
+				}
 			}
-			if direct.Message != "" {
-				apiErr.Message = direct.Message
-				apiErr.ErrorType = direct.Type
-				if code := parseNumericCode(direct.Code); code > 0 {
-					apiErr.StatusCode = code
-				} else if cs, ok := direct.Code.(string); ok {
-					codeStr = strings.TrimSpace(cs)
-				}
+			if applyStreamErrorObj(apiErr, &direct.streamErrorObj) {
 				break
 			}
 		}
 	}
-	if codeStr != "" && (apiErr.ErrorType == "" || apiErr.ErrorType == "error" || apiErr.ErrorType == "response.failed") {
-		apiErr.ErrorType = codeStr
+	if apiErr.ErrorCode != "" && (apiErr.ErrorType == "" || apiErr.ErrorType == "error" || apiErr.ErrorType == "response.failed") {
+		apiErr.ErrorType = apiErr.ErrorCode
 	}
-	if isRetryableErrorType(apiErr.ErrorType) || isRetryableErrorType(codeStr) || isRetryableStatus(apiErr.StatusCode) {
+	if isRetryableErrorType(apiErr.ErrorType) || isRetryableErrorType(apiErr.ErrorCode) || isRetryableStatus(apiErr.StatusCode) {
 		apiErr.Retryable = true
 	}
 	return apiErr

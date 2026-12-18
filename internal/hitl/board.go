@@ -65,7 +65,10 @@ type NarrationEntry struct {
 
 // ToolCard summarizes a tool invocation inside a step's Middle pane.
 type ToolCard struct {
-	CallID               string `json:"call_id"`
+	CallID string `json:"call_id"`
+	// CallSeq is the session-log seq of this card's tool-call record; it is
+	// unique even when the provider reuses CallID across turns.
+	CallSeq              int64  `json:"call_seq,omitempty"`
 	ToolName             string `json:"tool_name"`
 	Arguments            string `json:"arguments"`
 	Summary              string `json:"summary"`
@@ -423,6 +426,18 @@ func (b *Board) ApplyUpdate(upd BoardUpdate) (stepFlipped bool, err error) {
 		}
 	}
 
+	// Reject duplicate IDs before canonicalizing a trailing "finished"/"finish"
+	// row, so a duplicate ID on the trailing row is never masked and cannot
+	// hijack an existing task's ID as FinishedAliasID.
+	seenIDs := make(map[string]bool, len(tasks))
+	for i := range tasks {
+		id := strings.TrimSpace(tasks[i].ID)
+		if seenIDs[id] {
+			return false, fmt.Errorf("tasks[%d] repeats id %q; every task id must be unique", i, id)
+		}
+		seenIDs[id] = true
+	}
+
 	// Canonicalize a trailing task titled/identified as "finished" or "finish"
 	// (e.g., {id: "t6", title: "finished"} or {id: "finish", title: "Finish"})
 	// into FinishedStepID ("finished", title "Finished") so models that assign a
@@ -517,6 +532,14 @@ func (b *Board) ApplyUpdate(upd BoardUpdate) (stepFlipped bool, err error) {
 			if !found {
 				return false, fmt.Errorf("active_step_id %q does not match any task in tasks", upd.ActiveStepID)
 			}
+			for _, t := range tasks {
+				if strings.TrimSpace(t.ID) == requestedActive && t.Status == TaskDone {
+					return false, fmt.Errorf("active_step_id %q is marked done in tasks; a step cannot be both done and active", upd.ActiveStepID)
+				}
+			}
+		}
+		if st := tb.Steps[requestedActive]; st != nil && st.Status == TaskDone {
+			return false, fmt.Errorf("step %q is already done and its record is locked; add a new task to continue that work", upd.ActiveStepID)
 		}
 	}
 
@@ -530,7 +553,7 @@ func (b *Board) ApplyUpdate(upd BoardUpdate) (stepFlipped bool, err error) {
 	if len(upd.RemoveThoughts) > 0 {
 		removeSet := make(map[string]bool, len(upd.RemoveThoughts))
 		for _, id := range upd.RemoveThoughts {
-			removeSet[id] = true
+			removeSet[strings.TrimSpace(id)] = true
 		}
 		kept := b.LiveThoughts[:0]
 		for _, th := range b.LiveThoughts {
@@ -583,21 +606,24 @@ func (b *Board) ApplyUpdate(upd BoardUpdate) (stepFlipped bool, err error) {
 		seen := make(map[string]bool)
 		var finishedTask *TaskItem
 
-		// Preserve already-completed steps in order first if omitted by caller.
+		// tasks replaces the whole list, but recorded work is never discarded:
+		// omitted steps that are done, or that hold narration, tool, visual, or
+		// decision records, are kept first in their original order (not-done ones
+		// become skipped). The outgoing active step is the exception: its work
+		// migrates to the step taking over below.
 		for _, existing := range tb.Tasks {
-			if existing.Status == TaskDone && existing.ID != FinishedStepID {
-				found := false
-				for _, cand := range tasks {
-					if strings.TrimSpace(cand.ID) == existing.ID {
-						found = true
-						break
-					}
-				}
-				if !found {
-					nextTasks = append(nextTasks, existing)
-					seen[existing.ID] = true
-				}
+			if existing.ID == FinishedStepID || seenIDs[existing.ID] {
+				continue
 			}
+			keep := existing.Status == TaskDone || (existing.ID != prevActive && stepHasWork(tb.Steps[existing.ID]))
+			if !keep {
+				continue
+			}
+			if existing.Status != TaskDone {
+				existing.Status = TaskSkipped
+			}
+			nextTasks = append(nextTasks, existing)
+			seen[existing.ID] = true
 		}
 
 		for _, t := range tasks {
@@ -742,24 +768,30 @@ func (b *Board) ApplyUpdate(upd BoardUpdate) (stepFlipped bool, err error) {
 			}
 		}
 	}
+	reopenedFinished := false
 	if newActive != "" {
 		if _, exists := tb.Steps[newActive]; exists {
 			b.ActiveStepID = newActive
 			for i := range tb.Tasks {
 				id := tb.Tasks[i].ID
 				if id == newActive {
-					if tb.Tasks[i].Status != TaskDone && tb.Tasks[i].Status != TaskSkipped {
+					// A skipped step may be resumed; a done step stays locked.
+					if tb.Tasks[i].Status != TaskDone {
 						tb.Tasks[i].Status = TaskActive
 					}
-					if s := tb.Steps[newActive]; s != nil && s.Status != TaskDone && s.Status != TaskSkipped {
+					if s := tb.Steps[newActive]; s != nil && s.Status != TaskDone {
 						s.Status = TaskActive
 					}
-				} else if tb.Tasks[i].Status == TaskActive {
+				} else if tb.Tasks[i].Status == TaskActive || (id == FinishedStepID && tb.Tasks[i].Status == TaskDone) {
 					// Only auto-complete the outgoing prevActive step; demote any accidentally
 					// duplicated future TaskActive items back to TaskPending rather than locking them Done.
+					// Leaving Finished reopens it (pending) instead of keeping it active or done.
 					nextStatus := TaskPending
-					if id == prevActive {
+					if id == prevActive && id != FinishedStepID {
 						nextStatus = TaskDone
+					}
+					if id == FinishedStepID {
+						reopenedFinished = true
 					}
 					tb.Tasks[i].Status = nextStatus
 					if s := tb.Steps[id]; s != nil {
@@ -767,6 +799,15 @@ func (b *Board) ApplyUpdate(upd BoardUpdate) (stepFlipped bool, err error) {
 					}
 				}
 			}
+		}
+	}
+
+	// Work resumed after Finished was active or done: its summary and quiz described
+	// a state that no longer holds, so drop them unless this update replaces them.
+	if (prevActive == FinishedStepID || reopenedFinished) && b.ActiveStepID != FinishedStepID {
+		if fin := tb.Steps[FinishedStepID]; fin != nil {
+			fin.FinishedSummary = ""
+			fin.FinishedQuiz = nil
 		}
 	}
 
@@ -822,8 +863,9 @@ func (b *Board) MarkTurnFinished(summary string, quiz *QuizSpec) {
 	b.ActiveStepID = FinishedStepID
 }
 
-// Clone returns a fast, allocation-safe deep copy of Board without JSON
-// round-trip overhead so streaming deltas can snapshot cheaply.
+// Clone returns a deep copy of Board without a JSON round trip, so streaming
+// deltas can snapshot cheaply. The one shared field is ToolCard.ImageBytes:
+// image bytes are never modified after a card is created, so copies alias them.
 func (b *Board) Clone() *Board {
 	if b == nil {
 		return NewBoard()
@@ -836,50 +878,142 @@ func (b *Board) Clone() *Board {
 	if len(b.Turns) > 0 {
 		cp.Turns = make([]*TurnBoard, len(b.Turns))
 		for i, tb := range b.Turns {
-			if tb == nil {
-				continue
-			}
-			tCopy := &TurnBoard{
-				TurnID:          tb.TurnID,
-				UserRequest:     tb.UserRequest,
-				Tasks:           append([]TaskItem(nil), tb.Tasks...),
-				Steps:           make(map[string]*StepSnapshot, len(tb.Steps)),
-				FinishedAliasID: tb.FinishedAliasID,
-			}
-			for k, st := range tb.Steps {
-				if st == nil {
-					continue
-				}
-				sCopy := *st
-				if len(st.Narrations) > 0 {
-					sCopy.Narrations = append([]NarrationEntry(nil), st.Narrations...)
-				}
-				if len(st.Tools) > 0 {
-					sCopy.Tools = append([]ToolCard(nil), st.Tools...)
-				}
-				if len(st.Visuals) > 0 {
-					sCopy.Visuals = make([]VisualPanel, len(st.Visuals))
-					for vi, vp := range st.Visuals {
-						sCopy.Visuals[vi] = cloneVisualPanel(vp)
-					}
-				}
-				if len(st.Decisions) > 0 {
-					sCopy.Decisions = make([]DecisionCard, len(st.Decisions))
-					for di, dc := range st.Decisions {
-						sCopy.Decisions[di] = cloneDecisionCard(dc)
-					}
-				}
-				if st.FinishedQuiz != nil {
-					qCopy := cloneQuizSpec(*st.FinishedQuiz)
-					sCopy.FinishedQuiz = &qCopy
-				}
-				sCopy.ThoughtsSnapshot = cloneThoughts(st.ThoughtsSnapshot)
-				tCopy.Steps[k] = &sCopy
-			}
-			cp.Turns[i] = tCopy
+			cp.Turns[i] = cloneTurn(tb)
 		}
 	}
 	return cp
+}
+
+func cloneTurn(tb *TurnBoard) *TurnBoard {
+	if tb == nil {
+		return nil
+	}
+	tCopy := &TurnBoard{
+		TurnID:          tb.TurnID,
+		UserRequest:     tb.UserRequest,
+		Tasks:           append([]TaskItem(nil), tb.Tasks...),
+		Steps:           make(map[string]*StepSnapshot, len(tb.Steps)),
+		FinishedAliasID: tb.FinishedAliasID,
+	}
+	for k, st := range tb.Steps {
+		if st == nil {
+			continue
+		}
+		sCopy := *st
+		if len(st.Narrations) > 0 {
+			sCopy.Narrations = append([]NarrationEntry(nil), st.Narrations...)
+		}
+		if len(st.Tools) > 0 {
+			sCopy.Tools = append([]ToolCard(nil), st.Tools...)
+		}
+		if len(st.Visuals) > 0 {
+			sCopy.Visuals = make([]VisualPanel, len(st.Visuals))
+			for vi, vp := range st.Visuals {
+				sCopy.Visuals[vi] = cloneVisualPanel(vp)
+			}
+		}
+		if len(st.Decisions) > 0 {
+			sCopy.Decisions = make([]DecisionCard, len(st.Decisions))
+			for di, dc := range st.Decisions {
+				sCopy.Decisions[di] = cloneDecisionCard(dc)
+			}
+		}
+		if st.FinishedQuiz != nil {
+			qCopy := cloneQuizSpec(*st.FinishedQuiz)
+			sCopy.FinishedQuiz = &qCopy
+		}
+		sCopy.ThoughtsSnapshot = cloneThoughts(st.ThoughtsSnapshot)
+		tCopy.Steps[k] = &sCopy
+	}
+	return tCopy
+}
+
+// TurnSnapshot is the board state persisted to the session log after each
+// update_board call and when a turn finishes: one turn plus the board-level
+// fields. Tool-card Output is left empty because the paired tool-result
+// record in the log holds that text; restore it from there.
+type TurnSnapshot struct {
+	Turn         *TurnBoard       `json:"turn"`
+	ActiveTurnID int              `json:"active_turn_id"`
+	ActiveStepID string           `json:"active_step_id"`
+	LiveThoughts []CarriedThought `json:"live_thoughts"`
+}
+
+// SnapshotTurn deep-copies turnID and the board-level fields, clearing
+// tool-card Output and image bytes. It is cheap enough to call under the
+// caller's lock; marshal the result after releasing it.
+func (b *Board) SnapshotTurn(turnID int) (TurnSnapshot, bool) {
+	for _, tb := range b.Turns {
+		if tb == nil || tb.TurnID != turnID {
+			continue
+		}
+		turn := cloneTurn(tb)
+		for _, st := range turn.Steps {
+			for i := range st.Tools {
+				st.Tools[i].Output = ""
+				st.Tools[i].ImageMIME = ""
+				st.Tools[i].ImageBytes = nil
+				st.Tools[i].ImageFilename = ""
+			}
+		}
+		return TurnSnapshot{
+			Turn:         turn,
+			ActiveTurnID: b.ActiveTurnID,
+			ActiveStepID: b.ActiveStepID,
+			LiveThoughts: cloneThoughts(b.LiveThoughts),
+		}, true
+	}
+	return TurnSnapshot{}, false
+}
+
+// RestoreBoard rebuilds a Board from persisted snapshot payloads in log order.
+// It accepts per-turn TurnSnapshot payloads and legacy whole-Board payloads; a
+// later snapshot of a turn replaces an earlier one. Payloads that do not parse
+// are skipped. Tool-card Output and images are not restored here.
+func RestoreBoard(snaps []json.RawMessage) *Board {
+	b := NewBoard()
+	byTurn := make(map[int]int)
+	for _, raw := range snaps {
+		var probe struct {
+			Turn  *TurnBoard      `json:"turn"`
+			Turns json.RawMessage `json:"turns"`
+		}
+		if json.Unmarshal(raw, &probe) != nil {
+			continue
+		}
+		switch {
+		case probe.Turn != nil:
+			var ts TurnSnapshot
+			if json.Unmarshal(raw, &ts) != nil || ts.Turn == nil {
+				continue
+			}
+			if ts.Turn.Steps == nil {
+				ts.Turn.Steps = make(map[string]*StepSnapshot)
+			}
+			if idx, ok := byTurn[ts.Turn.TurnID]; ok {
+				b.Turns[idx] = ts.Turn
+			} else {
+				byTurn[ts.Turn.TurnID] = len(b.Turns)
+				b.Turns = append(b.Turns, ts.Turn)
+			}
+			b.ActiveTurnID = ts.ActiveTurnID
+			b.ActiveStepID = ts.ActiveStepID
+			b.LiveThoughts = ts.LiveThoughts
+		case len(probe.Turns) > 0:
+			var full Board
+			if json.Unmarshal(raw, &full) != nil {
+				continue
+			}
+			b = full.Clone()
+			byTurn = make(map[int]int)
+			for i, tb := range b.Turns {
+				if tb != nil {
+					byTurn[tb.TurnID] = i
+				}
+			}
+		}
+	}
+	return b
 }
 
 func cloneVisualPanel(vp VisualPanel) VisualPanel {
@@ -1032,13 +1166,18 @@ func cloneAnyValue(v any) any {
 	}
 }
 
-// CloneJSON serializes a deep snapshot of Board for durable session logging.
+// CloneJSON serializes the whole Board, every turn included. Session logging
+// uses the smaller per-turn SnapshotTurn instead.
 func (b *Board) CloneJSON() (json.RawMessage, error) {
 	raw, err := json.Marshal(b)
 	if err != nil {
 		return nil, err
 	}
 	return raw, nil
+}
+
+func stepHasWork(st *StepSnapshot) bool {
+	return st != nil && (len(st.Narrations) > 0 || len(st.Tools) > 0 || len(st.Visuals) > 0 || len(st.Decisions) > 0)
 }
 
 func cloneThoughts(in []CarriedThought) []CarriedThought {

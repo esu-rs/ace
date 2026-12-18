@@ -254,8 +254,11 @@ func TestQuerySpillCRLFRegexAndManifestAttachmentBytes(t *testing.T) {
 		t.Fatal(err)
 	}
 	hugeRes, err := store.QueryHistory(HistoryQuery{View: ViewSpill, CallID: "call-huge", Regex: "MATCH_ME", MaxBytes: 4000})
-	if err != nil || hugeRes.Returned != 1 || len(hugeRes.Entries[0].Text) > 4000 || !hugeRes.Entries[0].Truncated {
-		t.Fatalf("expected oversized regex spill line capped to maxBytes, got len=%d truncated=%v err=%v", len(hugeRes.Entries[0].Text), hugeRes.Entries[0].Truncated, err)
+	if err != nil || len(hugeRes.Entries) != 1 || len(hugeRes.Entries[0].Text) > 4000 || !hugeRes.Entries[0].Capped {
+		t.Fatalf("expected one oversized regex spill line capped to max_bytes, got %+v err=%v", hugeRes, err)
+	}
+	if got := len(RenderHistoryResult(hugeRes)); got > 4000 {
+		t.Fatalf("rendered regex spill result is %d bytes, exceeding max_bytes=4000", got)
 	}
 }
 
@@ -432,7 +435,7 @@ func TestSessionSecurityInvariantsDeepCloneAndHistoryBounds(t *testing.T) {
 		t.Fatalf("JSON-escaped HistoryResult (%d bytes) exceeded MaxBytes=4000", len(encRes))
 	}
 	if len(qEsc.Entries) != 1 || len(qEsc.Entries[0].Text) < 500 || !strings.HasPrefix(qEsc.Entries[0].Text, "<script>") {
-		t.Fatalf("expected truncated entry to retain substantial non-empty prefix, got len=%d text=%q", len(qEsc.Entries[0].Text), qEsc.Entries[0].Text)
+		t.Fatalf("expected one capped entry retaining a substantial non-empty prefix, got %+v", qEsc)
 	}
 
 	// $-anchored regex on ViewItem must not fail due to trailing space concatenation.
@@ -441,13 +444,44 @@ func TestSessionSecurityInvariantsDeepCloneAndHistoryBounds(t *testing.T) {
 		t.Fatalf("expected $-anchored regex to match ViewItem, got %+v err=%v", qAnchor, err)
 	}
 
-	// Single oversized line in ViewSpill non-regex mode must report HasMore=false when endLine == totalLines.
-	if _, err := store.WriteSpill("c-1line", []byte(strings.Repeat("あ", 5000)+"\n")); err != nil {
+	// A single line longer than max_bytes in ViewSpill non-regex mode is returned in
+	// chunks: each page reports where the line continues, and paging with
+	// start_line/start_byte reassembles the exact line.
+	longLine := strings.Repeat("あ", 5000)
+	if _, err := store.WriteSpill("c-1line", []byte(longLine+"\n")); err != nil {
 		t.Fatal(err)
 	}
 	oneLine, err := store.QueryHistory(HistoryQuery{View: ViewSpill, CallID: "c-1line", StartLine: 1, MaxBytes: 1000})
-	if err != nil || oneLine.HasMore || oneLine.EndLine != 1 || oneLine.TotalLines != 1 {
-		t.Fatalf("expected single oversized line to have HasMore=false EndLine=1, got %+v err=%v", oneLine, err)
+	if err != nil || !oneLine.HasMore || oneLine.EndLine != 1 || oneLine.TotalLines != 1 || oneLine.NextStartLine != 1 || oneLine.NextStartByte <= 0 {
+		t.Fatalf("expected first chunk of oversized line with continuation, got %+v err=%v", oneLine, err)
+	}
+	var rebuilt strings.Builder
+	page := oneLine
+	for pages := 0; ; pages++ {
+		if pages > 100 {
+			t.Fatal("paging through a long spill line did not terminate")
+		}
+		if got := len(RenderHistoryResult(page)); got > 1000 {
+			t.Fatalf("rendered spill page is %d bytes, exceeding max_bytes=1000", got)
+		}
+		text := strings.TrimSuffix(page.SpillText, "\n")
+		if i := strings.Index(text, ": "); i >= 0 {
+			text = text[i+2:]
+		}
+		if j := strings.LastIndex(text, " [line continues at byte "); j >= 0 {
+			text = text[:j]
+		}
+		rebuilt.WriteString(text)
+		if !page.HasMore {
+			break
+		}
+		page, err = store.QueryHistory(HistoryQuery{View: ViewSpill, CallID: "c-1line", StartLine: page.NextStartLine, StartByte: page.NextStartByte, MaxBytes: 1000})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if rebuilt.String() != longLine {
+		t.Fatalf("paged chunks did not reassemble the line: got %d bytes, want %d", rebuilt.Len(), len(longLine))
 	}
 
 	// 7. Concurrent readers & writers under -race.
@@ -469,4 +503,40 @@ func TestSessionSecurityInvariantsDeepCloneAndHistoryBounds(t *testing.T) {
 		}(w)
 	}
 	wg.Wait()
+
+	// Concurrent appends must still produce unique, contiguous seqs in file order,
+	// and the log must reload to the same state.
+	recs := store.Records()
+	for i, r := range recs {
+		if r.Seq != int64(i+1) {
+			t.Fatalf("record %d has seq %d; seqs must be contiguous from 1", i, r.Seq)
+		}
+	}
+	reloaded, warnings, err := Open(store.Dir())
+	if err != nil || warnings != 0 || reloaded.LastSeq() != store.LastSeq() {
+		t.Fatalf("reload after concurrent appends: lastSeq=%d want %d warnings=%d err=%v", reloaded.LastSeq(), store.LastSeq(), warnings, err)
+	}
+}
+
+func TestFitHistoryResultMixedEscapingAndNonUTF8SpillBounds(t *testing.T) {
+	// Mixed 6x-escaped control-byte prefix + 1x ASCII tail must still fit maxBytes exactly.
+	mixed := strings.Repeat("\x01", 600) + strings.Repeat("a", 2000)
+	res := fitHistoryResult(HistoryResult{
+		View:       ViewItem,
+		TotalCount: 1,
+		Returned:   1,
+		Entries:    []HistoryEntry{{Seq: 1, Kind: KindToolResult, Text: mixed, Arguments: strings.Repeat("\x02", 400)}},
+	}, 1200)
+	if got := len(RenderHistoryResult(res)); got > 1200 {
+		t.Fatalf("fitHistoryResult exceeded maxBytes=1200 on mixed-ratio entry: got %d", got)
+	}
+	if !res.Entries[0].Capped {
+		t.Fatal("expected Capped=true after shrinking")
+	}
+
+	// Non-UTF-8 continuation-byte run must not skip unbounded spans in truncateUTF8Bytes or spill paging.
+	nonUTF8 := strings.Repeat("\x80", 500)
+	if got := truncateUTF8Bytes(nonUTF8, 100); len(got) < 97 || len(got) > 100 {
+		t.Fatalf("truncateUTF8Bytes skipped unbounded non-UTF-8 bytes: len=%d", len(got))
+	}
 }

@@ -69,7 +69,10 @@ func TestExprEvaluatorAndTemplateInterpolation(t *testing.T) {
 		"memory_gb":  "fmt(2, cache_mb / 1024)",
 		"tier":       `latency_ms < 25 ? "fast" : "slow"`,
 	}
-	env := EvalComputed(state, computed)
+	env, err := EvalComputed(state, computed)
+	if err != nil {
+		t.Fatalf("unexpected computed error: %v", err)
+	}
 	lat, err := EvalNumber("latency_ms", env)
 	if err != nil || math.Abs(lat-19) > 1e-6 {
 		t.Fatalf("expected latency_ms=19, got %v err=%v", lat, err)
@@ -178,8 +181,8 @@ func TestBoardCloneAndPlaceholderRehoming(t *testing.T) {
 	if err != nil || v != 50 {
 		t.Fatalf("expected evaluation = 50, got %v err=%v", v, err)
 	}
-	env := EvalComputed(map[string]any{"tags": []any{"a", "b"}}, map[string]string{"alias": "tags"})
-	if env["alias"] == nil {
+	env, err := EvalComputed(map[string]any{"tags": []any{"a", "b"}}, map[string]string{"alias": "tags"})
+	if err != nil || env["alias"] == nil {
 		t.Fatalf("expected slice variable evaluated without panic, got %+v", env)
 	}
 

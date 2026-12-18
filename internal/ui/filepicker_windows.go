@@ -3,9 +3,8 @@
 package ui
 
 import (
+	"context"
 	"fmt"
-	"io"
-	"os"
 	"runtime"
 	"strings"
 	"sync/atomic"
@@ -68,7 +67,9 @@ func (p *filePickerOS) listenEvents(evt event.Event) {
 	}
 }
 
-func (p *filePickerOS) chooseFile(extensions ...string) (io.ReadCloser, error) {
+// chooseFile shows the Win32 Open dialog and returns the chosen path. The
+// dialog is modal to the ace window, so ctx cannot dismiss it; the user does.
+func (p *filePickerOS) chooseFile(_ context.Context, extensions ...string) (string, error) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
@@ -99,16 +100,16 @@ func (p *filePickerOS) chooseFile(extensions ...string) (io.ReadCloser, error) {
 	if r == 0 {
 		extErr, _, _ := procCommDlgExtendedErr.Call()
 		if extErr == 0 {
-			return nil, errFilePickerCanceled
+			return "", errFilePickerCanceled
 		}
-		return nil, fmt.Errorf("Win32 file dialog failed (0x%x)", uint32(extErr))
+		return "", fmt.Errorf("Win32 file dialog failed (0x%x)", uint32(extErr))
 	}
 
 	chosen := windows.UTF16ToString(pathUTF16)
 	if strings.TrimSpace(chosen) == "" {
-		return nil, errFilePickerCanceled
+		return "", errFilePickerCanceled
 	}
-	return os.Open(chosen)
+	return chosen, nil
 }
 
 func buildWin32FileFilter(extensions []string) []uint16 {

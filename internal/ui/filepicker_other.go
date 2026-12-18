@@ -3,7 +3,7 @@
 package ui
 
 import (
-	"io"
+	"context"
 
 	"gioui.org/io/event"
 )
@@ -12,6 +12,6 @@ type filePickerOS struct{}
 
 func (p *filePickerOS) listenEvents(event.Event) {}
 
-func (p *filePickerOS) chooseFile(...string) (io.ReadCloser, error) {
-	return nil, errFilePickerUnsupported
+func (p *filePickerOS) chooseFile(context.Context, ...string) (string, error) {
+	return "", errFilePickerUnsupported
 }

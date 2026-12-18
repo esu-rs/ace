@@ -46,10 +46,8 @@ func EnsureHarnessDir(dir string) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("create harness directory %q: %w", dir, err)
 	}
-	if runtime.GOOS != "windows" {
-		if err := os.Chmod(dir, 0o700); err != nil {
-			return fmt.Errorf("chmod harness directory %q: %w", dir, err)
-		}
+	if err := restrictPrivatePath(dir, true); err != nil {
+		return fmt.Errorf("restrict harness directory %q: %w", dir, err)
 	}
 	return nil
 }
@@ -65,7 +63,7 @@ func Load(harnessDir string) (Config, error) {
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return Config{}, fmt.Errorf(
-				"missing config file %q; create it with:\n{\n\t\"api_key\": \"<openrouter-api-key>\",\n\t\"base_url\": %q\n}",
+				"missing config file %q; create it, readable only by you (on Linux or macOS, chmod 600), containing:\n{\n\t\"api_key\": \"<openrouter-api-key>\",\n\t\"base_url\": %q\n}",
 				cfgPath,
 				DefaultBaseURL,
 			)
@@ -140,11 +138,9 @@ func Save(harnessDir string, cfg Config) error {
 		_ = tmpFile.Close()
 		_ = os.Remove(tmpPath)
 	}
-	if runtime.GOOS != "windows" {
-		if err := tmpFile.Chmod(0o600); err != nil {
-			cleanupTmp()
-			return fmt.Errorf("chmod temp config: %w", err)
-		}
+	if err := restrictPrivatePath(tmpPath, false); err != nil {
+		cleanupTmp()
+		return fmt.Errorf("restrict temp config: %w", err)
 	}
 	if _, err := tmpFile.Write(data); err != nil {
 		cleanupTmp()
@@ -279,10 +275,12 @@ func resolveRealPath(p string) string {
 }
 
 // IsInsideHarnessDir reports whether targetPath resolves inside (or equal to)
-// harnessDir, or aliases any file or directory inside harnessDir (e.g., via
-// symlinks, junctions, bind mounts, Windows \\?\ or trailing-dot/space aliases,
-// case-insensitive filesystems on Windows/macOS/Linux, or hardlinks to any
-// file under harnessDir).
+// harnessDir, or aliases a file or directory inside it. Detected aliases:
+// symlinks; on Windows, junctions and mounted folders (via the handle's final
+// path), \\?\ prefixes, and trailing-dot/space names; case differences on
+// Windows and macOS; a bind mount of harnessDir itself; and hard links to any
+// file under harnessDir. A regular file with a single link whose resolved path
+// is outside harnessDir is accepted without walking the harness tree.
 func IsInsideHarnessDir(harnessDir, targetPath string) bool {
 	if strings.TrimSpace(harnessDir) == "" || strings.TrimSpace(targetPath) == "" {
 		return false
@@ -317,13 +315,22 @@ func IsInsideHarnessDir(harnessDir, targetPath string) bool {
 	if strings.HasPrefix(tCmp, hCmp) {
 		return true
 	}
+	if hErr != nil {
+		return false
+	}
+	if finalPathInside(harnessDir, targetPath) {
+		return true
+	}
 
 	// Hardlink / file-identity check across the entire harness directory tree
-	// (protects config.json, temp files, session events.jsonl, and spilled logs).
-	if hErr == nil {
-		if tInfo, err := os.Stat(targetPath); err == nil && ReferencesHarnessFile(harnessDir, tInfo) {
-			return true
-		}
+	// (protects config.json, temp files, session events.jsonl, and spilled
+	// logs). A file with one link whose resolved path was found outside above
+	// cannot be one of them, so the walk is skipped.
+	if canSkipIdentityWalk(targetPath) {
+		return false
+	}
+	if tInfo, err := os.Stat(targetPath); err == nil && ReferencesHarnessFile(harnessDir, tInfo) {
+		return true
 	}
 	return false
 }
@@ -333,6 +340,8 @@ func IsInsideHarnessDir(harnessDir, targetPath string) bool {
 // inside harnessDir. Pass f.Stat() from an already-opened *os.File to defeat
 // both hardlinks and post-approval TOCTOU symlink swaps across all files in
 // ~/.ace_harness. Fails closed if an existing harnessDir cannot be traversed.
+// The walk starts from harnessDir with a trailing separator so that a
+// symlinked or junctioned harness root is followed rather than skipped.
 func ReferencesHarnessFile(harnessDir string, targetInfo os.FileInfo) bool {
 	if strings.TrimSpace(harnessDir) == "" || targetInfo == nil {
 		return false
@@ -345,7 +354,11 @@ func ReferencesHarnessFile(harnessDir string, targetInfo os.FileInfo) bool {
 		return true
 	}
 	matched := false
-	walkErr := filepath.WalkDir(harnessDir, func(path string, d fs.DirEntry, err error) error {
+	root := filepath.Clean(harnessDir)
+	if !strings.HasSuffix(root, string(filepath.Separator)) {
+		root += string(filepath.Separator)
+	}
+	walkErr := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				return nil

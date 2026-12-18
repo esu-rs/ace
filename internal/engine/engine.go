@@ -1,19 +1,26 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
+	_ "image/gif"  // registers GIF for DetectImage
+	_ "image/jpeg" // registers JPEG for DetectImage
+	_ "image/png"  // registers PNG for DetectImage
 	"io"
-	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	_ "golang.org/x/image/webp" // registers WebP for DetectImage
 
 	"github.com/esu-rs/ace/internal/compaction"
 	"github.com/esu-rs/ace/internal/config"
@@ -79,7 +86,9 @@ func (s *eventSubscriber) enqueue(ev Event) {
 		}
 		if !evicted {
 			if isReplaceableEvent(ev.Kind) {
-				// Queue holds only critical/notice events; skip this redundant snapshot.
+				// The queue is full of critical/notice events. Drop this snapshot or
+				// telemetry update even though it is the newest state; the next one
+				// supersedes it, and consumers can always call Snapshot().
 				s.mu.Unlock()
 				return
 			}
@@ -124,8 +133,10 @@ type Config struct {
 	ReviewerEffort string
 	Client         provider.Client
 	Store          *session.Store
-	Runner         *shell.Runner
-	Reviewer       *reviewer.Reviewer
+	// Runner runs shell commands; nil creates one for WorkspaceDir. New points
+	// its scratch directory into the session directory either way.
+	Runner   *shell.Runner
+	Reviewer *reviewer.Reviewer
 }
 
 type queuedSteering struct {
@@ -173,6 +184,7 @@ type Engine struct {
 	tlsManualSet    bool
 	turnCounter     int
 	busy            bool
+	shuttingDown    bool
 	turnCancel      context.CancelFunc
 	idleDone        chan struct{}
 	steering        []queuedSteering
@@ -198,6 +210,54 @@ type Engine struct {
 	inFlightActive bool
 	inFlightStart  time.Time
 	inFlightBytes  int
+
+	// boardFlushTimer publishes the latest board once a throttled emit was
+	// skipped, so the final delta of a burst is never left unpublished.
+	boardFlushTimer *time.Timer
+}
+
+// opKind distinguishes what a reserved busy period is doing, so teardown can
+// report cancellation and failure accurately.
+type opKind int
+
+const (
+	opTurn opKind = iota
+	opManualCompact
+)
+
+// toolOutcome tells the turn loop how a tool call ended.
+type toolOutcome int
+
+const (
+	// toolDone: the call ran. Its result may still report a failure from the
+	// command itself (nonzero exit, timeout); later calls in the batch run.
+	toolDone toolOutcome = iota
+	// toolStopBatch: the call did not do its job (reviewer reject, human deny,
+	// invalid arguments, harness error) or needs the model's attention first
+	// (decision clarification), so the remaining calls in the batch are skipped.
+	toolStopBatch
+	// toolCanceled: the user canceled; the turn ends.
+	toolCanceled
+)
+
+// pendingCall is a persisted tool call awaiting execution.
+type pendingCall struct {
+	item session.Item
+	seq  int64 // seq of the call's tool_call record
+}
+
+// gateResult is the outcome of the reviewer gate (and any human approval).
+type gateResult struct {
+	allowed  bool
+	canceled bool
+	// denyText is the tool result text sent to the model when !allowed.
+	denyText string
+	// approvalNote is feedback the human typed while approving; it is passed
+	// on to the model with the tool result.
+	approvalNote string
+	// humanText records the human's approval-prompt input for the reviewer
+	// transcript (session.Item.HumanText); empty when no human was involved.
+	humanText string
 }
 
 // New constructs an Engine wired to store, provider, shell runner, and reviewer.
@@ -214,61 +274,18 @@ func New(cfg Config) (*Engine, error) {
 	if cfg.Runner == nil {
 		cfg.Runner = shell.NewRunner(cfg.WorkspaceDir, cfg.Store.WriteSpill)
 	}
+	// Large Unix scripts run from short-lived files in this private,
+	// session-owned directory instead of a shared temp directory.
+	cfg.Runner.SetScratchDir(filepath.Join(cfg.Store.Dir(), "scratch"))
 	if cfg.Reviewer == nil {
 		cfg.Reviewer = reviewer.New(cfg.Client, cfg.ReviewerModel, cfg.ReviewerEffort, cfg.WorkspaceDir, cfg.HarnessDir, cfg.Runner.Env())
 	}
 
-	board := hitl.NewBoard()
-	maxTurnID := 0
-	viewAttachParts := make(map[string]session.ContentPart)
-	for _, rec := range cfg.Store.Records() {
-		if rec.TurnID > maxTurnID {
-			maxTurnID = rec.TurnID
-		}
-		if rec.Kind == session.RecordItem && rec.Item != nil &&
-			rec.Item.Kind == session.KindToolResult && rec.Item.ToolName == "view_attachment" && rec.Item.CallID != "" {
-			for _, att := range rec.Item.Attachments {
-				if att.Kind == session.PartImage && att.DataBase64 != "" {
-					viewAttachParts[rec.Item.CallID] = att
-					break
-				}
-			}
-		}
-		if rec.Kind == session.RecordBoardSnapshot && len(rec.BoardSnap) > 0 {
-			var restored hitl.Board
-			if json.Unmarshal(rec.BoardSnap, &restored) == nil {
-				board = restored.Clone()
-			}
-		}
-	}
-	if len(viewAttachParts) > 0 {
-		for _, tb := range board.Turns {
-			if tb == nil {
-				continue
-			}
-			for _, st := range tb.Steps {
-				if st == nil {
-					continue
-				}
-				for i := range st.Tools {
-					tc := &st.Tools[i]
-					if tc.ToolName == "view_attachment" && len(tc.ImageBytes) == 0 {
-						if part, ok := viewAttachParts[tc.CallID]; ok {
-							if raw, err := base64.StdEncoding.DecodeString(part.DataBase64); err == nil && len(raw) > 0 {
-								tc.ImageMIME = part.MIMEType
-								tc.ImageBytes = raw
-								tc.ImageFilename = part.Filename
-							}
-						}
-					}
-				}
-			}
-		}
-	}
+	board, maxTurnID := restoreBoardFromStore(cfg.Store)
 
 	e := &Engine{
 		cfg:          cfg,
-		systemPrompt: BuildSystemPrompt(cfg.WorkspaceDir, cfg.Runner.Env()),
+		systemPrompt: BuildSystemPrompt(cfg.WorkspaceDir, cfg.HarnessDir, cfg.Runner.Env()),
 		tools:        ToolDefinitions(),
 		board:        board,
 		turnCounter:  maxTurnID,
@@ -281,6 +298,7 @@ func New(cfg Config) (*Engine, error) {
 			SessionID:            cfg.Store.SessionID(),
 			AutoCompactThreshold: compaction.AutoCompactThreshold,
 			TLSStatus:            cfg.Client.LastTLSStatus(),
+			ShellWarning:         cfg.Runner.Env().Warning,
 			Phase:                "idle",
 		},
 	}
@@ -300,6 +318,72 @@ func New(cfg Config) (*Engine, error) {
 	})
 
 	return e, nil
+}
+
+// restoreBoardFromStore rebuilds the board from the newest board snapshot of
+// each turn and refills what snapshots leave out: tool-card output text and
+// view_attachment images, both taken from the paired tool-result records.
+func restoreBoardFromStore(store *session.Store) (*hitl.Board, int) {
+	snaps := store.LatestBoardSnapshots()
+	payloads := make([]json.RawMessage, 0, len(snaps))
+	for _, rec := range snaps {
+		payloads = append(payloads, rec.BoardSnap)
+	}
+	board := hitl.RestoreBoard(payloads)
+
+	maxTurnID := 0
+	resultsByCallSeq := make(map[int64]*session.Item)
+	resultsByCallID := make(map[string]*session.Item) // newest result per ID, for cards from logs without call_seq
+	for _, rec := range store.Records() {
+		if rec.TurnID > maxTurnID {
+			maxTurnID = rec.TurnID
+		}
+		if rec.Kind == session.RecordItem && rec.Item != nil && rec.Item.Kind == session.KindToolResult {
+			if rec.Item.CallSeq > 0 {
+				resultsByCallSeq[rec.Item.CallSeq] = rec.Item
+			}
+			if rec.Item.CallID != "" {
+				resultsByCallID[rec.Item.CallID] = rec.Item
+			}
+		}
+	}
+	for _, tb := range board.Turns {
+		if tb == nil {
+			continue
+		}
+		for _, st := range tb.Steps {
+			if st == nil {
+				continue
+			}
+			for i := range st.Tools {
+				tc := &st.Tools[i]
+				res := resultsByCallSeq[tc.CallSeq]
+				if res == nil && tc.CallSeq == 0 {
+					res = resultsByCallID[tc.CallID]
+				}
+				if res == nil {
+					continue
+				}
+				if tc.Output == "" {
+					tc.Output = res.OutputText
+				}
+				if tc.ToolName == "view_attachment" && len(tc.ImageBytes) == 0 {
+					for _, att := range res.Attachments {
+						if att.Kind != session.PartImage || att.DataBase64 == "" {
+							continue
+						}
+						if raw, err := base64.StdEncoding.DecodeString(att.DataBase64); err == nil && len(raw) > 0 {
+							tc.ImageMIME = att.MIMEType
+							tc.ImageBytes = raw
+							tc.ImageFilename = att.Filename
+						}
+						break
+					}
+				}
+			}
+		}
+	}
+	return board, maxTurnID
 }
 
 // Subscribe returns a buffered event channel receiving state updates in strict FIFO order.
@@ -363,6 +447,10 @@ func (e *Engine) SubmitUserInput(text string, attachments []session.ContentPart)
 	attCopy := append([]session.ContentPart(nil), attachments...)
 
 	e.mu.Lock()
+	if e.shuttingDown {
+		e.mu.Unlock()
+		return errors.New("engine is shutting down")
+	}
 	if e.busy {
 		e.steering = append(e.steering, queuedSteering{Text: text, Attachments: attCopy})
 		e.telemetry.SteeringQueued = len(e.steering)
@@ -375,12 +463,18 @@ func (e *Engine) SubmitUserInput(text string, attachments []session.ContentPart)
 	idleCh := make(chan struct{})
 	e.idleDone = idleCh
 	nextTurnID := e.turnCounter + 1
+	// The cancel func is installed while reserving, before anything slow
+	// happens, so a Cancel pressed during launch is never lost.
+	ctx, cancel := context.WithCancel(context.Background())
+	e.turnCancel = cancel
 	e.mu.Unlock()
 
-	return e.launchReservedTurn(nextTurnID, text, attCopy, idleCh)
+	return e.launchReservedTurn(ctx, cancel, nextTurnID, text, attCopy, idleCh)
 }
 
-func (e *Engine) launchReservedTurn(turnID int, text string, attachments []session.ContentPart, idleCh chan struct{}) error {
+// launchReservedTurn persists the user message and starts runTurn. The caller
+// has already set e.busy, e.idleDone = idleCh, and e.turnCancel = cancel.
+func (e *Engine) launchReservedTurn(ctx context.Context, cancel context.CancelFunc, turnID int, text string, attachments []session.ContentPart, idleCh chan struct{}) error {
 	parts := make([]session.ContentPart, 0, len(attachments)+1)
 	if text != "" {
 		parts = append(parts, session.ContentPart{Kind: session.PartText, Text: text})
@@ -391,17 +485,24 @@ func (e *Engine) launchReservedTurn(turnID int, text string, attachments []sessi
 		Role:  session.RoleUser,
 		Parts: parts,
 	}); err != nil {
+		cancel()
 		e.mu.Lock()
 		e.busy = false
 		e.idleDone = nil
+		e.turnCancel = nil
 		e.telemetry.Busy = false
 		e.telemetry.Phase = "idle"
+		dropped := len(e.steering)
 		e.steering = nil
 		e.telemetry.SteeringQueued = 0
+		lastTurn := e.turnCounter
 		e.mu.Unlock()
 		close(idleCh)
+		if dropped > 0 {
+			e.appendNotice(lastTurn, fmt.Sprintf("Could not save your message to the session log, so it was not sent; %d message(s) queued after it were discarded too.", dropped))
+		}
 		e.emitTelemetry()
-		return err
+		return fmt.Errorf("save message to session log: %w", err)
 	}
 
 	displayReq := text
@@ -409,7 +510,6 @@ func (e *Engine) launchReservedTurn(turnID int, text string, attachments []sessi
 		displayReq = fmt.Sprintf("[%d attachment(s)]", len(attachments))
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
 	e.mu.Lock()
 	e.turnCounter = turnID
 	e.consecutiveRej = 0
@@ -418,7 +518,6 @@ func (e *Engine) launchReservedTurn(turnID int, text string, attachments []sessi
 	e.telemetry.Phase = "thinking"
 	e.board.StartTurn(turnID, displayReq)
 	e.startWallLocked()
-	e.turnCancel = cancel
 	stepID := e.board.ActiveStepID
 	e.mu.Unlock()
 
@@ -504,6 +603,10 @@ func (e *Engine) ResolveTLSDowngrade(approve bool, allowTLS12 bool) {
 // RequestManualCompact triggers an immediate compaction checkpoint when idle.
 func (e *Engine) RequestManualCompact(focusHint string) error {
 	e.mu.Lock()
+	if e.shuttingDown {
+		e.mu.Unlock()
+		return errors.New("engine is shutting down")
+	}
 	if e.busy {
 		e.mu.Unlock()
 		return errors.New("cannot start manual compaction while a turn is active")
@@ -526,7 +629,7 @@ func (e *Engine) RequestManualCompact(focusHint string) error {
 		canceled := false
 		hadErr := false
 		defer func() {
-			e.finishTurnState(canceled, hadErr)
+			e.finishTurnState(ctx, opManualCompact, canceled, hadErr)
 		}()
 
 		out, err := e.runCompactionWithTLS(ctx, compaction.Options{
@@ -549,30 +652,52 @@ func (e *Engine) RequestManualCompact(focusHint string) error {
 			e.recordError(turnID, stepID, fmt.Errorf("manual compaction failed: %w", err))
 			return
 		}
-		e.mu.Lock()
-		e.telemetry.CurrentInputTokens = out.Checkpoint.AfterTokens
-		if st := e.board.ActiveStep(); st != nil {
-			st.AppendNarration(hitl.NarrationEntry{
-				Kind: "compaction",
-				Text: fmt.Sprintf("Compacted context (%s): %d -> %d tokens (up to seq %d).", out.Checkpoint.Tier, out.Checkpoint.BeforeTokens, out.Checkpoint.AfterTokens, out.Checkpoint.UpToSeq),
-			})
-		}
-		e.mu.Unlock()
-		e.emitBoard(false)
-		e.emitTelemetry()
+		e.noteCompaction("Compacted context", out.Checkpoint)
 	}()
 	return nil
 }
 
-// ReadSpillPage lazily reads a paginated line slice from a permanent spilled
-// shell log without exposing ~/.ace_harness filesystem paths directly to UI code.
-func (e *Engine) ReadSpillPage(callID string, startLine, maxLines int) (session.HistoryResult, error) {
-	return e.cfg.Store.QueryHistory(session.HistoryQuery{
+// noteCompaction records a committed checkpoint in telemetry and on the board.
+func (e *Engine) noteCompaction(label string, cp session.CompactionCheckpoint) {
+	before := "unknown"
+	if cp.BeforeTokens > 0 {
+		before = fmt.Sprintf("%d", cp.BeforeTokens)
+	}
+	text := fmt.Sprintf("%s (%s): %s -> %d input tokens; history through seq %d is now compacted.", label, cp.Tier, before, cp.AfterTokens, cp.UpToSeq)
+	e.mu.Lock()
+	e.telemetry.CurrentInputTokens = cp.AfterTokens
+	if st := e.board.ActiveStep(); st != nil {
+		st.AppendNarration(hitl.NarrationEntry{Kind: "compaction", Text: text})
+	}
+	e.mu.Unlock()
+	e.emitBoard(false)
+	e.emitTelemetry()
+}
+
+// ReadSpillPage reads one page of a shell call's full saved output without
+// exposing ~/.ace_harness paths to UI code. callSeq is the seq of the
+// tool_call (or tool_result) record and identifies the call exactly; when it
+// is 0, callID is used and must match exactly one saved output. startByte
+// continues a line longer than one page (see HistoryResult.NextStartByte).
+func (e *Engine) ReadSpillPage(callSeq int64, callID string, startLine, startByte, maxLines int) (session.HistoryResult, error) {
+	q := session.HistoryQuery{
 		View:      session.ViewSpill,
-		CallID:    callID,
 		StartLine: startLine,
+		StartByte: startByte,
 		MaxLines:  maxLines,
-	})
+	}
+	if callSeq > 0 {
+		q.Seq = callSeq
+	} else {
+		q.CallID = callID
+	}
+	return e.cfg.Store.QueryHistory(q)
+}
+
+// HarnessDir returns the protected ~/.ace_harness directory this engine
+// guards.
+func (e *Engine) HarnessDir() string {
+	return e.cfg.HarnessDir
 }
 
 // ValidateAttachmentFile enforces the protected ~/.ace_harness boundary (paths,
@@ -610,41 +735,66 @@ func (e *Engine) Cancel() {
 	}
 }
 
-// WaitIdle blocks until any active turn or compaction finishes teardown (e.g.,
-// process-tree termination and flushing cancel records) or timeout expires.
-func (e *Engine) WaitIdle(timeout time.Duration) bool {
+// Shutdown cancels active work, prevents new or queued turns from launching,
+// and drops any queued messages so WaitIdle settles cleanly on process exit.
+func (e *Engine) Shutdown() {
 	e.mu.Lock()
-	if !e.busy || e.idleDone == nil {
-		e.mu.Unlock()
-		return true
-	}
-	ch := e.idleDone
+	e.shuttingDown = true
+	e.steering = nil
+	e.telemetry.SteeringQueued = 0
+	cancel := e.turnCancel
 	e.mu.Unlock()
-
-	if timeout <= 0 {
-		<-ch
-		return true
-	}
-	t := time.NewTimer(timeout)
-	defer t.Stop()
-	select {
-	case <-ch:
-		return true
-	case <-t.C:
-		return false
+	if cancel != nil {
+		cancel()
 	}
 }
 
-// runTurn executes the unbounded step loop for one user request until the
-// model finishes with no remaining tool calls and no queued steering, or Cancel.
+// WaitIdle blocks until any active turn or compaction (including chained
+// queued turns) finishes teardown or timeout expires.
+func (e *Engine) WaitIdle(timeout time.Duration) bool {
+	var deadline time.Time
+	if timeout > 0 {
+		deadline = time.Now().Add(timeout)
+	}
+	for {
+		e.mu.Lock()
+		if !e.busy || e.idleDone == nil {
+			e.mu.Unlock()
+			return true
+		}
+		ch := e.idleDone
+		e.mu.Unlock()
+
+		if timeout <= 0 {
+			<-ch
+			continue
+		}
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return false
+		}
+		t := time.NewTimer(rem)
+		select {
+		case <-ch:
+			t.Stop()
+		case <-t.C:
+			return false
+		}
+	}
+}
+
+// runTurn runs the step loop for one user request until the model answers
+// without tool calls and no steering is queued, or until Cancel.
 func (e *Engine) runTurn(ctx context.Context, turnID int) {
 	canceled := false
 	hadErr := false
 	defer func() {
-		e.finishTurnState(canceled, hadErr)
+		e.finishTurnState(ctx, opTurn, canceled, hadErr)
 	}()
 
-	var lastFinalAssistantText string
+	// contextRetried is set after compacting because the provider rejected a
+	// request as too long; a second rejection in a row ends the turn.
+	contextRetried := false
 
 	for {
 		if ctx.Err() != nil {
@@ -652,91 +802,82 @@ func (e *Engine) runTurn(ctx context.Context, turnID int) {
 			return
 		}
 
-		// Automatic 400k compaction check at clean step boundary.
+		// Automatic compaction at a clean step boundary.
 		e.mu.Lock()
 		curIn := e.telemetry.CurrentInputTokens
 		e.mu.Unlock()
 		if curIn >= compaction.AutoCompactThreshold {
-			e.setPhase("compacting")
-			out, err := e.runCompactionWithTLS(ctx, compaction.Options{
-				Model:        e.cfg.MainModel,
-				Effort:       e.cfg.MainEffort,
-				SystemPrompt: e.systemPrompt,
-				Tools:        e.tools,
-				CurrentInput: curIn,
-				TurnID:       turnID,
-				StepID:       e.activeStepID(),
-				OnUsage:      e.recordMainUsage,
-			})
-			if err != nil {
+			if err := e.compactInTurn(ctx, turnID, curIn, "Auto-compacted"); err != nil {
 				if ctx.Err() != nil {
 					canceled = true
 					return
 				}
 				hadErr = true
-				e.recordError(turnID, e.activeStepID(), fmt.Errorf("autocompact failed: %w", err))
+				e.recordError(turnID, e.activeStepID(), fmt.Errorf("automatic compaction failed: %w", err))
 				return
 			}
-			e.mu.Lock()
-			e.telemetry.CurrentInputTokens = out.Checkpoint.AfterTokens
-			if st := e.board.ActiveStep(); st != nil {
-				st.AppendNarration(hitl.NarrationEntry{
-					Kind: "compaction",
-					Text: fmt.Sprintf("Auto-compacted (%s): %d -> %d tokens (up to seq %d).", out.Checkpoint.Tier, out.Checkpoint.BeforeTokens, out.Checkpoint.AfterTokens, out.Checkpoint.UpToSeq),
-				})
-			}
-			e.mu.Unlock()
-			e.emitBoard(false)
-			e.emitTelemetry()
 		}
 
-		// Stream one model step (with TLS downgrade confirmation handling).
-		e.setPhase("thinking")
 		items, stepErr := e.streamModelStepWithTLS(ctx, turnID)
 		if stepErr != nil {
 			if ctx.Err() != nil {
 				canceled = true
 				return
 			}
+			if provider.IsContextLengthError(stepErr) && !contextRetried {
+				contextRetried = true
+				e.appendNotice(turnID, "The provider rejected the request because the context is larger than the model's context window. Compacting the context, then retrying once.")
+				if err := e.compactInTurn(ctx, turnID, 0, "Compacted after a context-length error"); err != nil {
+					if ctx.Err() != nil {
+						canceled = true
+						return
+					}
+					hadErr = true
+					e.recordError(turnID, e.activeStepID(), fmt.Errorf("the request exceeded the model's context window (%v), and compaction failed: %w", stepErr, err))
+					return
+				}
+				continue
+			}
 			hadErr = true
 			e.recordError(turnID, e.activeStepID(), stepErr)
 			return
 		}
+		contextRetried = false
 
-		// Commit finalized items from this model response cleanly. If a mid-batch
-		// disk write fails after persisting any KindToolCall, immediately write
-		// paired synthetic error results so Store never retains an unpaired call.
-		var toolCalls []session.Item
+		// Persist the response's items. If a write fails after any tool call
+		// was persisted, pair each persisted call with an error result so the
+		// log never holds an unanswered call.
+		var calls []pendingCall
+		var responseText []string
 		for _, it := range items {
-			if _, err := e.cfg.Store.AppendItem(turnID, e.activeStepID(), it); err != nil {
-				if len(toolCalls) > 0 {
-					e.appendSyntheticToolErrors(turnID, toolCalls, "Aborted: session log write failure.")
+			rec, err := e.cfg.Store.AppendItem(turnID, e.activeStepID(), it)
+			if err != nil {
+				if len(calls) > 0 {
+					e.appendSyntheticToolErrors(turnID, calls, "Not run: the session log could not be written.")
 				}
 				hadErr = true
-				e.recordError(turnID, e.activeStepID(), fmt.Errorf("persist item: %w", err))
+				e.recordError(turnID, e.activeStepID(), fmt.Errorf("save model output to the session log: %w", err))
 				return
 			}
 			switch it.Kind {
 			case session.KindMessage:
 				if it.Role == session.RoleAssistant {
 					if t := strings.TrimSpace(it.TextContent()); t != "" {
-						lastFinalAssistantText = t
+						responseText = append(responseText, t)
 					}
 				}
 			case session.KindToolCall:
-				toolCalls = append(toolCalls, it)
+				calls = append(calls, pendingCall{item: it, seq: rec.Seq})
 			}
 		}
 
-		if len(toolCalls) == 0 {
-			// Check mid-turn steering queue before finishing the turn.
+		if len(calls) == 0 {
 			if e.drainSteering(turnID) {
 				continue
 			}
-			// Always finalize the Left-pane Finished step as TaskDone (including when
-			// the model already transitioned active_step_id="finished" via update_board).
 			e.mu.Lock()
-			// Re-check steering atomically under e.mu before marking the turn finished.
+			// Steering that arrived after the drain above starts another step
+			// instead of being left behind a finished turn.
 			if len(e.steering) > 0 {
 				e.mu.Unlock()
 				if e.drainSteering(turnID) {
@@ -744,65 +885,113 @@ func (e *Engine) runTurn(ctx context.Context, turnID int) {
 				}
 				e.mu.Lock()
 			}
-			summary := lastFinalAssistantText
+			// The Finished summary falls back to this final response's text
+			// only; text from earlier steps would be stale commentary.
+			summary := strings.Join(responseText, "\n\n")
 			if fin := e.board.Step(turnID, hitl.FinishedStepID); fin != nil && fin.FinishedSummary != "" {
 				summary = ""
 			}
 			e.board.MarkTurnFinished(summary, nil)
-			snapRaw, snapErr := e.board.CloneJSON()
+			snap, snapOK := e.board.SnapshotTurn(turnID)
 			activeID := e.board.ActiveStepID
 			e.mu.Unlock()
 
-			if snapErr == nil {
-				_, _ = e.cfg.Store.AppendBoardSnapshot(turnID, activeID, snapRaw)
-			}
+			e.persistBoardSnapshot(turnID, activeID, snap, snapOK)
 			e.emitBoard(true)
 			e.emit(Event{Kind: EventTurnFinished, TurnID: turnID, StepID: hitl.FinishedStepID})
 			return
 		}
 
-		// Execute all emitted tool calls strictly SEQUENTIALLY, preserving the
-		// hard invariant that EVERY finalized ToolCallItem receives a paired
-		// ToolResultItem even on cancel, rejection, or write failure.
-		for i, tc := range toolCalls {
+		// Run the calls one at a time, in order. Every persisted call gets a
+		// paired result, including on cancel, a stopped batch, or a write
+		// failure.
+		for i, call := range calls {
 			if ctx.Err() != nil {
-				e.appendCanceledRemaining(turnID, toolCalls[i:])
+				e.appendCanceledRemaining(turnID, calls[i:])
 				canceled = true
 				return
 			}
-			resItem, toolCanceled := e.executeToolCall(ctx, turnID, tc)
+			resItem, outcome := e.executeToolCall(ctx, turnID, call)
+			resItem.CallSeq = call.seq
 			if _, err := e.cfg.Store.AppendItem(turnID, e.activeStepID(), resItem); err != nil {
-				// Retry with a compact attachment-free error result so tc stays paired.
+				// Retry with a small attachment-free result so the call stays paired.
 				_, _ = e.cfg.Store.AppendItem(turnID, e.activeStepID(), session.Item{
 					Kind:       session.KindToolResult,
-					CallID:     tc.CallID,
-					ToolName:   tc.ToolName,
-					OutputText: fmt.Sprintf("error persisting tool result: %v", err),
+					CallID:     call.item.CallID,
+					CallSeq:    call.seq,
+					ToolName:   call.item.ToolName,
+					OutputText: fmt.Sprintf("error: the tool ran, but its result could not be saved to the session log: %v", err),
 					IsError:    true,
 				})
-				if i+1 < len(toolCalls) {
-					e.appendSyntheticToolErrors(turnID, toolCalls[i+1:], "Skipped due to earlier session log write failure.")
+				if i+1 < len(calls) {
+					e.appendSyntheticToolErrors(turnID, calls[i+1:], "Not run: the session log could not be written.")
 				}
 				hadErr = true
-				e.recordError(turnID, e.activeStepID(), fmt.Errorf("persist tool result: %w", err))
+				e.recordError(turnID, e.activeStepID(), fmt.Errorf("save tool result to the session log: %w", err))
 				return
 			}
-			if toolCanceled || ctx.Err() != nil {
-				if i+1 < len(toolCalls) {
-					e.appendCanceledRemaining(turnID, toolCalls[i+1:])
+			if outcome == toolCanceled || ctx.Err() != nil {
+				if i+1 < len(calls) {
+					e.appendCanceledRemaining(turnID, calls[i+1:])
 				}
 				canceled = true
 				return
+			}
+			if outcome == toolStopBatch && i+1 < len(calls) {
+				e.appendSyntheticToolErrors(turnID, calls[i+1:], fmt.Sprintf(
+					"Not run: the earlier %s call in this batch (call_seq %d) stopped the batch; see its result. Issue this call again if it is still needed.",
+					call.item.ToolName, call.seq))
+				break
 			}
 		}
 
-		// Inject any user steering queued while tools ran, safely after all tool results.
+		// Steering queued while tools ran goes in after all tool results.
 		e.drainSteering(turnID)
+	}
+}
+
+// compactInTurn runs automatic compaction during a turn. curIn is the last
+// measured input size, or 0 when it is unknown.
+func (e *Engine) compactInTurn(ctx context.Context, turnID int, curIn int, label string) error {
+	e.setPhase("compacting")
+	out, err := e.runCompactionWithTLS(ctx, compaction.Options{
+		Model:        e.cfg.MainModel,
+		Effort:       e.cfg.MainEffort,
+		SystemPrompt: e.systemPrompt,
+		Tools:        e.tools,
+		CurrentInput: curIn,
+		TurnID:       turnID,
+		StepID:       e.activeStepID(),
+		OnUsage:      e.recordMainUsage,
+	})
+	if err != nil {
+		return err
+	}
+	e.noteCompaction(label, out.Checkpoint)
+	return nil
+}
+
+// persistBoardSnapshot writes one turn's board state to the session log. A
+// failed write only affects the board shown after a restart, so it becomes a
+// notice rather than ending the turn.
+func (e *Engine) persistBoardSnapshot(turnID int, stepID string, snap hitl.TurnSnapshot, ok bool) {
+	if !ok {
+		return
+	}
+	raw, err := json.Marshal(snap)
+	if err == nil {
+		_, err = e.cfg.Store.AppendBoardSnapshot(turnID, stepID, raw)
+	}
+	if err != nil {
+		e.appendNotice(turnID, fmt.Sprintf("Could not save the board state to the session log (%v); the board shown after a restart may be out of date.", err))
 	}
 }
 
 func (e *Engine) streamModelStepWithTLS(ctx context.Context, turnID int) ([]session.Item, error) {
 	for {
+		// Set on every attempt: a TLS approval gate in the previous attempt
+		// leaves its own phase behind.
+		e.setPhase("thinking")
 		req := provider.Request{
 			Model:                     e.cfg.MainModel,
 			Effort:                    e.cfg.MainEffort,
@@ -823,27 +1012,42 @@ func (e *Engine) streamModelStepWithTLS(ctx context.Context, turnID int) ([]sess
 			return nil, err
 		}
 
-		genStart := t0
+		// genStart is the arrival of the first streamed delta, so throughput
+		// excludes time to first token and retry backoff.
+		var genStart time.Time
+		markGenerating := func(n int) {
+			e.mu.Lock()
+			if genStart.IsZero() {
+				genStart = time.Now()
+				e.inFlightStart = genStart
+			}
+			e.inFlightBytes += n
+			e.mu.Unlock()
+		}
 		e.mu.Lock()
 		e.inFlightActive = true
-		e.inFlightStart = genStart
 		e.inFlightBytes = 0
 		e.mu.Unlock()
 
 		var (
-			items       []session.Item
-			streamErr   error
-			stepUsage   *provider.Usage
+			items     []session.Item
+			streamErr error
+			stepUsage *provider.Usage
+			// Board narrations being streamed into; the step is recorded too,
+			// so an index is never applied to a different step.
+			textStep    *hitl.StepSnapshot
 			textIndex   = -1
+			reasonStep  *hitl.StepSnapshot
 			reasonIndex = -1
 		)
 		for ev := range ch {
 			switch ev.Type {
 			case provider.EventReasoningDelta:
+				markGenerating(len(ev.Delta))
 				e.mu.Lock()
-				e.inFlightBytes += len(ev.Delta)
 				if st := e.board.ActiveStep(); st != nil {
-					if reasonIndex < 0 || reasonIndex >= len(st.Narrations) {
+					if st != reasonStep || reasonIndex < 0 || reasonIndex >= len(st.Narrations) {
+						reasonStep = st
 						reasonIndex = st.AppendNarration(hitl.NarrationEntry{Kind: "reasoning", Text: ev.Delta})
 					} else {
 						st.Narrations[reasonIndex].Text += ev.Delta
@@ -853,10 +1057,11 @@ func (e *Engine) streamModelStepWithTLS(ctx context.Context, turnID int) ([]sess
 				e.emitBoardThrottled()
 
 			case provider.EventTextDelta:
+				markGenerating(len(ev.Delta))
 				e.mu.Lock()
-				e.inFlightBytes += len(ev.Delta)
 				if st := e.board.ActiveStep(); st != nil {
-					if textIndex < 0 || textIndex >= len(st.Narrations) {
+					if st != textStep || textIndex < 0 || textIndex >= len(st.Narrations) {
+						textStep = st
 						textIndex = st.AppendNarration(hitl.NarrationEntry{Kind: "narration", Text: ev.Delta})
 					} else {
 						st.Narrations[textIndex].Text += ev.Delta
@@ -867,55 +1072,65 @@ func (e *Engine) streamModelStepWithTLS(ctx context.Context, turnID int) ([]sess
 
 			case provider.EventToolCallDelta:
 				if ev.Delta != "" {
-					e.mu.Lock()
-					e.inFlightBytes += len(ev.Delta)
-					e.mu.Unlock()
+					markGenerating(len(ev.Delta))
 				}
 
 			case provider.EventItemDone:
-				if ev.Item != nil {
-					items = append(items, *ev.Item)
-					switch ev.Item.Kind {
-					case session.KindMessage:
-						if textIndex < 0 {
-							if txt := strings.TrimSpace(ev.Item.TextContent()); txt != "" {
-								e.mu.Lock()
-								if st := e.board.ActiveStep(); st != nil {
-									st.AppendNarration(hitl.NarrationEntry{Kind: "narration", Text: txt})
-								}
-								e.mu.Unlock()
+				if ev.Item == nil {
+					continue
+				}
+				items = append(items, *ev.Item)
+				switch ev.Item.Kind {
+				case session.KindMessage:
+					if textIndex < 0 {
+						if txt := strings.TrimSpace(ev.Item.TextContent()); txt != "" {
+							e.mu.Lock()
+							if st := e.board.ActiveStep(); st != nil {
+								st.AppendNarration(hitl.NarrationEntry{Kind: "narration", Text: txt})
 							}
+							e.mu.Unlock()
 						}
-						textIndex = -1
-						e.emitBoard(false)
-					case session.KindReasoning:
-						if reasonIndex < 0 {
-							summary := strings.TrimSpace(ev.Item.ReasoningText)
-							if summary == "" && len(ev.Item.Summary) > 0 {
-								summary = strings.TrimSpace(strings.Join(ev.Item.Summary, "\n\n"))
-							}
-							if summary != "" {
-								e.mu.Lock()
-								if st := e.board.ActiveStep(); st != nil {
-									st.AppendNarration(hitl.NarrationEntry{Kind: "reasoning", Text: summary})
-								}
-								e.mu.Unlock()
-							}
-						}
-						reasonIndex = -1
-						e.emitBoard(false)
 					}
+					textStep, textIndex = nil, -1
+					e.emitBoard(false)
+				case session.KindReasoning:
+					// The finished item is authoritative: streamed summary parts
+					// arrive without separators, so replace the streamed text.
+					// When the item has both a summary and raw reasoning text,
+					// both were streamed; keep the stream unless nothing arrived.
+					summary := strings.TrimSpace(strings.Join(ev.Item.Summary, "\n\n"))
+					rawText := strings.TrimSpace(ev.Item.ReasoningText)
+					var final string
+					switch {
+					case rawText == "":
+						final = summary
+					case summary == "":
+						final = rawText
+					case reasonIndex < 0:
+						final = summary
+					}
+					if final != "" {
+						e.mu.Lock()
+						if reasonStep != nil && reasonIndex >= 0 && reasonIndex < len(reasonStep.Narrations) &&
+							reasonStep.Narrations[reasonIndex].Kind == "reasoning" {
+							reasonStep.Narrations[reasonIndex].Text = final
+						} else if st := e.board.ActiveStep(); st != nil {
+							st.AppendNarration(hitl.NarrationEntry{Kind: "reasoning", Text: final})
+						}
+						e.mu.Unlock()
+					}
+					reasonStep, reasonIndex = nil, -1
+					e.emitBoard(false)
 				}
 
 			case provider.EventRetrying:
-				// Exclude transient retry backoff waits from generation TPS accounting.
-				nextStart := time.Now().Add(ev.RetryAfter)
-				genStart = nextStart
+				// Retries happen only before anything was emitted; restart the
+				// throughput measurement for the next attempt.
 				e.mu.Lock()
-				e.inFlightStart = nextStart
+				genStart = time.Time{}
 				e.inFlightBytes = 0
 				e.mu.Unlock()
-				msg := fmt.Sprintf("Transient provider error (%v); retrying attempt %d in %s...", ev.Err, ev.Attempt, ev.RetryAfter.Round(time.Millisecond))
+				msg := fmt.Sprintf("Temporary provider error (%v); retry %d in %s.", ev.Err, ev.Attempt, ev.RetryAfter.Round(time.Millisecond))
 				_, _ = e.cfg.Store.AppendAudit(turnID, e.activeStepID(), session.AuditRecord{
 					Kind:    session.AuditRetry,
 					Summary: msg,
@@ -933,7 +1148,11 @@ func (e *Engine) streamModelStepWithTLS(ctx context.Context, turnID int) ([]sess
 					e.emitTelemetry()
 				}
 				if ev.Type == provider.EventIncomplete {
-					e.appendNotice(turnID, fmt.Sprintf("Model response ended incomplete (%s).", ev.IncompleteReason))
+					reason := ev.IncompleteReason
+					if reason == "" {
+						reason = "no reason given"
+					}
+					e.appendNotice(turnID, fmt.Sprintf("The model's response was cut off (%s); anything after the cutoff is missing.", reason))
 				}
 
 			case provider.EventFailed:
@@ -941,10 +1160,12 @@ func (e *Engine) streamModelStepWithTLS(ctx context.Context, turnID int) ([]sess
 			}
 		}
 		elapsed := time.Since(t0)
-		genElapsed := time.Since(genStart)
-		if genElapsed <= 0 {
-			genElapsed = elapsed
+		e.mu.Lock()
+		genElapsed := elapsed
+		if !genStart.IsZero() {
+			genElapsed = time.Since(genStart)
 		}
+		e.mu.Unlock()
 		if streamErr == nil && ctx.Err() != nil {
 			streamErr = ctx.Err()
 		}
@@ -971,31 +1192,88 @@ func (e *Engine) streamModelStepWithTLS(ctx context.Context, turnID int) ([]sess
 	}
 }
 
-func (e *Engine) executeToolCall(ctx context.Context, turnID int, tc session.Item) (session.Item, bool) {
+// executeToolCall runs one tool call and reports how the batch should
+// continue. A shell command that ran counts as done even when it failed
+// (nonzero exit or timeout); any other error result stops the batch, and so
+// does every decision_prompt, because calls batched after it were chosen
+// before the human answered.
+func (e *Engine) executeToolCall(ctx context.Context, turnID int, call pendingCall) (session.Item, toolOutcome) {
+	tc := call.item
+	var (
+		res      session.Item
+		canceled bool
+	)
 	switch tc.ToolName {
 	case "shell":
-		return e.runReviewedShell(ctx, turnID, tc)
+		return e.runReviewedShell(ctx, turnID, call)
 	case "view_attachment":
-		return e.runReviewedViewAttachment(ctx, turnID, tc)
+		res, canceled = e.runReviewedViewAttachment(ctx, turnID, call)
 	case "session_history":
-		return e.runSessionHistory(turnID, tc), false
+		res = e.runSessionHistory(tc)
 	case "compact_context":
-		return e.runAgentCompact(ctx, turnID, tc)
+		res, canceled = e.runAgentCompact(ctx, turnID, tc)
 	case "update_board":
-		return e.runUpdateBoard(turnID, tc), false
+		res = e.runUpdateBoard(turnID, tc)
 	case "present_visual":
-		return e.runPresentVisual(turnID, tc), false
+		res = e.runPresentVisual(turnID, call)
 	case "decision_prompt":
-		return e.runDecisionPrompt(ctx, turnID, tc)
+		res, canceled = e.runDecisionPrompt(ctx, turnID, tc)
+		if !canceled {
+			return res, toolStopBatch
+		}
 	default:
-		return session.Item{
-			Kind:       session.KindToolResult,
-			CallID:     tc.CallID,
-			ToolName:   tc.ToolName,
-			OutputText: fmt.Sprintf("error: unknown tool %q", tc.ToolName),
-			IsError:    true,
-		}, false
+		res = toolError(tc, fmt.Sprintf("error: unknown tool %q. Available tools: shell, view_attachment, session_history, compact_context, update_board, present_visual, decision_prompt.", tc.ToolName))
 	}
+	switch {
+	case canceled:
+		return res, toolCanceled
+	case res.IsError:
+		return res, toolStopBatch
+	default:
+		return res, toolDone
+	}
+}
+
+// toolError builds an error result for tc.
+func toolError(tc session.Item, text string) session.Item {
+	return session.Item{
+		Kind:       session.KindToolResult,
+		CallID:     tc.CallID,
+		ToolName:   tc.ToolName,
+		OutputText: text,
+		IsError:    true,
+	}
+}
+
+// shellArgs are the arguments of the shell tool.
+type shellArgs struct {
+	Command        string `json:"command"`
+	CWD            string `json:"cwd"`
+	TimeoutSeconds int    `json:"timeout_seconds"`
+}
+
+// viewAttachmentArgs are the arguments of the view_attachment tool.
+type viewAttachmentArgs struct {
+	Path   string `json:"path"`
+	Detail string `json:"detail"`
+}
+
+// decodeToolArgs strictly decodes a tool call's JSON arguments into v,
+// rejecting unknown fields and trailing data so a misspelled argument is
+// reported instead of silently ignored.
+func decodeToolArgs(raw string, v any) error {
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		if errors.Is(err, io.EOF) {
+			return errors.New("arguments must be a JSON object")
+		}
+		return err
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return errors.New("unexpected data after the JSON object")
+	}
+	return nil
 }
 
 func resolveWorkspacePath(workspaceDir, rawPath string) (canonical string, realPath string, err error) {
@@ -1082,38 +1360,17 @@ func isWindowsReservedDevice(stem string) bool {
 	}
 }
 
-func (e *Engine) runReviewedShell(ctx context.Context, turnID int, tc session.Item) (session.Item, bool) {
-	var args struct {
-		Command        string `json:"command"`
-		CWD            string `json:"cwd"`
-		TimeoutSeconds int    `json:"timeout_seconds"`
-	}
-	if err := json.Unmarshal([]byte(tc.Arguments), &args); err != nil {
-		return session.Item{
-			Kind:       session.KindToolResult,
-			CallID:     tc.CallID,
-			ToolName:   "shell",
-			OutputText: fmt.Sprintf("invalid shell arguments: %v", err),
-			IsError:    true,
-		}, false
+func (e *Engine) runReviewedShell(ctx context.Context, turnID int, call pendingCall) (session.Item, toolOutcome) {
+	tc := call.item
+	var args shellArgs
+	if err := decodeToolArgs(tc.Arguments, &args); err != nil {
+		return toolError(tc, fmt.Sprintf("invalid shell arguments: %v", err)), toolStopBatch
 	}
 	if strings.TrimSpace(args.Command) == "" {
-		return session.Item{
-			Kind:       session.KindToolResult,
-			CallID:     tc.CallID,
-			ToolName:   "shell",
-			OutputText: "invalid shell arguments: command must not be empty",
-			IsError:    true,
-		}, false
+		return toolError(tc, "invalid shell arguments: command must not be empty"), toolStopBatch
 	}
 	if args.TimeoutSeconds < 0 || args.TimeoutSeconds > maxShellTimeoutSeconds {
-		return session.Item{
-			Kind:       session.KindToolResult,
-			CallID:     tc.CallID,
-			ToolName:   "shell",
-			OutputText: fmt.Sprintf("invalid shell arguments: timeout_seconds must be between 1 and %d", maxShellTimeoutSeconds),
-			IsError:    true,
-		}, false
+		return toolError(tc, fmt.Sprintf("invalid shell arguments: timeout_seconds must be between 1 and %d; omit it for the default of %d", maxShellTimeoutSeconds, int(shell.DefaultTimeout/time.Second))), toolStopBatch
 	}
 
 	rawCWD := strings.TrimSpace(args.CWD)
@@ -1126,83 +1383,52 @@ func (e *Engine) runReviewedShell(ctx context.Context, turnID int, tc session.It
 		var pathErr error
 		cwd, realCWD, pathErr = resolveWorkspacePath(e.cfg.WorkspaceDir, rawCWD)
 		if pathErr != nil {
-			return session.Item{
-				Kind:       session.KindToolResult,
-				CallID:     tc.CallID,
-				ToolName:   "shell",
-				OutputText: fmt.Sprintf("invalid shell cwd: %v", pathErr),
-				IsError:    true,
-			}, false
+			return toolError(tc, fmt.Sprintf("invalid shell cwd: %v", pathErr)), toolStopBatch
 		}
 	}
 
 	e.upsertToolCard(hitl.ToolCard{
 		CallID:    tc.CallID,
+		CallSeq:   call.seq,
 		ToolName:  "shell",
 		Arguments: tc.Arguments,
 		Summary:   oneLine(args.Command, 96),
 		Status:    "reviewing",
 	})
 
-	if e.isHarnessProtectedPath(cwd, realCWD) {
+	blockHarnessCWD := func() (session.Item, toolOutcome) {
 		e.updateToolCard(tc.CallID, func(c *hitl.ToolCard) {
 			c.Status = "rejected"
 			c.ReviewerVerdict = "reject"
-			c.ReviewerReason = "Protected ~/.ace_harness directory cannot be used as shell cwd."
+			c.ReviewerReason = "The protected ~/.ace_harness directory cannot be the shell's working directory."
 		})
-		return session.Item{
-			Kind:       session.KindToolResult,
-			CallID:     tc.CallID,
-			ToolName:   "shell",
-			OutputText: "Blocked: shell cwd inside ~/.ace_harness is strictly prohibited.",
-			IsError:    true,
-		}, false
+		return toolError(tc, "Blocked: the shell's working directory must not be inside ~/.ace_harness. Use session_history to read session records."), toolStopBatch
+	}
+	if e.isHarnessProtectedPath(cwd, realCWD) {
+		return blockHarnessCWD()
 	}
 
-	prop := reviewer.Proposal{
+	gate := e.gateWithReviewer(ctx, turnID, reviewer.Proposal{
 		ToolName:    "shell",
 		CallID:      tc.CallID,
 		Command:     args.Command,
 		CWD:         cwd,
 		ResolvedCWD: realCWD,
 		TimeoutSec:  args.TimeoutSeconds,
-	}
-	allowed, denyText, canceled := e.gateWithReviewer(ctx, turnID, prop)
-	if canceled {
+	})
+	if gate.canceled {
 		e.updateToolCard(tc.CallID, func(c *hitl.ToolCard) { c.Status = "canceled" })
-		return session.Item{
-			Kind:       session.KindToolResult,
-			CallID:     tc.CallID,
-			ToolName:   "shell",
-			OutputText: "Canceled by user before execution.",
-			IsError:    true,
-		}, true
+		return toolError(tc, "Canceled by the user before the command ran."), toolCanceled
 	}
-	if !allowed {
-		return session.Item{
-			Kind:       session.KindToolResult,
-			CallID:     tc.CallID,
-			ToolName:   "shell",
-			OutputText: denyText,
-			IsError:    true,
-		}, false
+	if !gate.allowed {
+		res := toolError(tc, gate.denyText)
+		res.HumanText = gate.humanText
+		return res, toolStopBatch
 	}
 
 	// Re-resolve symlinks right before execution to defeat post-approval TOCTOU swaps.
-	latestRealCWD := resolveSymlinksBestEffort(cwd)
-	if e.isHarnessProtectedPath(cwd, latestRealCWD) {
-		e.updateToolCard(tc.CallID, func(c *hitl.ToolCard) {
-			c.Status = "rejected"
-			c.ReviewerVerdict = "reject"
-			c.ReviewerReason = "Protected ~/.ace_harness directory cannot be used as shell cwd."
-		})
-		return session.Item{
-			Kind:       session.KindToolResult,
-			CallID:     tc.CallID,
-			ToolName:   "shell",
-			OutputText: "Blocked: shell cwd inside ~/.ace_harness is strictly prohibited.",
-			IsError:    true,
-		}, false
+	if e.isHarnessProtectedPath(cwd, resolveSymlinksBestEffort(cwd)) {
+		return blockHarnessCWD()
 	}
 
 	e.setPhase("running shell")
@@ -1210,6 +1436,7 @@ func (e *Engine) runReviewedShell(ctx context.Context, turnID int, tc session.It
 
 	res := e.cfg.Runner.Run(ctx, shell.Request{
 		CallID:  tc.CallID,
+		CallSeq: call.seq,
 		Command: args.Command,
 		CWD:     cwd,
 		Timeout: time.Duration(args.TimeoutSeconds) * time.Second,
@@ -1228,25 +1455,34 @@ func (e *Engine) runReviewedShell(ctx context.Context, turnID int, tc session.It
 	} else if res.ExitCode != 0 || res.TimedOut {
 		status = "error"
 	}
+	output := res.FormattedText
+	if gate.approvalNote != "" {
+		output = "Note from the user, who approved this command: " + gate.approvalNote + "\n\n" + output
+	}
 	e.updateToolCard(tc.CallID, func(c *hitl.ToolCard) {
 		c.Status = status
 		c.ExitCode = res.ExitCode
 		c.Truncated = res.Truncated
 		c.HasSpill = res.SpillPath != ""
-		c.Output = res.FormattedText
+		c.Output = output
 	})
 
-	return session.Item{
+	item := session.Item{
 		Kind:       session.KindToolResult,
 		CallID:     tc.CallID,
 		ToolName:   "shell",
-		OutputText: res.FormattedText,
+		OutputText: output,
 		IsError:    res.ExitCode != 0 || res.TimedOut || res.Canceled,
 		Truncated:  res.Truncated,
 		SpillPath:  res.SpillPath,
 		TotalBytes: res.TotalBytes,
 		TotalLines: res.TotalLines,
-	}, res.Canceled
+		HumanText:  gate.humanText,
+	}
+	if res.Canceled {
+		return item, toolCanceled
+	}
+	return item, toolDone
 }
 
 func (e *Engine) isHarnessProtectedPath(paths ...string) bool {
@@ -1261,184 +1497,120 @@ func (e *Engine) isHarnessProtectedPath(paths ...string) bool {
 	return false
 }
 
-func (e *Engine) runReviewedViewAttachment(ctx context.Context, turnID int, tc session.Item) (session.Item, bool) {
-	var args struct {
-		Path   string `json:"path"`
-		Detail string `json:"detail"`
-	}
-	if err := json.Unmarshal([]byte(tc.Arguments), &args); err != nil {
-		return session.Item{
-			Kind:       session.KindToolResult,
-			CallID:     tc.CallID,
-			ToolName:   "view_attachment",
-			OutputText: fmt.Sprintf("invalid view_attachment arguments: %v", err),
-			IsError:    true,
-		}, false
+// pdfViewGuidance is returned when view_attachment is asked to open a PDF.
+const pdfViewGuidance = "view_attachment does not open PDFs. Render the pages you need to PNG with the shell tool, then call view_attachment on each PNG. " +
+	"For example, with poppler: `pdftoppm -png -r 110 -f 1 -l 3 input.pdf <scratch-dir>/page` writes page-1.png through page-3.png. " +
+	"Check which renderer is installed first (pdftoppm, mutool, magick, or a Python library such as PyMuPDF); if none is, ask the user before installing anything. " +
+	"Write the images to a scratch directory, not next to the user's files."
+
+func (e *Engine) runReviewedViewAttachment(ctx context.Context, turnID int, call pendingCall) (session.Item, bool) {
+	tc := call.item
+	var args viewAttachmentArgs
+	if err := decodeToolArgs(tc.Arguments, &args); err != nil {
+		return toolError(tc, fmt.Sprintf("invalid view_attachment arguments: %v", err)), false
 	}
 	if strings.TrimSpace(args.Path) == "" {
-		return session.Item{
-			Kind:       session.KindToolResult,
-			CallID:     tc.CallID,
-			ToolName:   "view_attachment",
-			OutputText: "invalid view_attachment arguments: path must not be empty",
-			IsError:    true,
-		}, false
+		return toolError(tc, "invalid view_attachment arguments: path must not be empty"), false
 	}
 	detail := strings.TrimSpace(args.Detail)
 	switch detail {
 	case "", "auto", "low", "high":
 	default:
-		return session.Item{
-			Kind:       session.KindToolResult,
-			CallID:     tc.CallID,
-			ToolName:   "view_attachment",
-			OutputText: fmt.Sprintf("invalid view_attachment detail %q (expected auto, low, or high)", args.Detail),
-			IsError:    true,
-		}, false
+		return toolError(tc, fmt.Sprintf("invalid view_attachment detail %q (expected auto, low, or high)", args.Detail)), false
+	}
+	if strings.EqualFold(filepath.Ext(strings.TrimSpace(args.Path)), ".pdf") {
+		return toolError(tc, pdfViewGuidance), false
 	}
 
 	target, realTarget, pathErr := resolveWorkspacePath(e.cfg.WorkspaceDir, args.Path)
 	if pathErr != nil {
-		return session.Item{
-			Kind:       session.KindToolResult,
-			CallID:     tc.CallID,
-			ToolName:   "view_attachment",
-			OutputText: fmt.Sprintf("invalid view_attachment path: %v", pathErr),
-			IsError:    true,
-		}, false
+		return toolError(tc, fmt.Sprintf("invalid view_attachment path: %v", pathErr)), false
 	}
 
 	e.upsertToolCard(hitl.ToolCard{
 		CallID:    tc.CallID,
+		CallSeq:   call.seq,
 		ToolName:  "view_attachment",
 		Arguments: tc.Arguments,
 		Summary:   "view " + args.Path,
 		Status:    "reviewing",
 	})
 
-	// Absolute hard guard: never allow view_attachment to read ~/.ace_harness
-	// (whether by path, symlink, or hardlink to any file inside ~/.ace_harness).
-	if e.isHarnessProtectedPath(target, realTarget) {
+	// fail marks the card as failed and returns an error result.
+	fail := func(msg string) (session.Item, bool) {
+		e.updateToolCard(tc.CallID, func(c *hitl.ToolCard) { c.Status = "error"; c.Output = msg })
+		return toolError(tc, msg), false
+	}
+	// block rejects access to the protected harness directory.
+	block := func(reason string) (session.Item, bool) {
 		e.updateToolCard(tc.CallID, func(c *hitl.ToolCard) {
 			c.Status = "rejected"
 			c.ReviewerVerdict = "reject"
-			c.ReviewerReason = "Protected ~/.ace_harness directory cannot be accessed by view_attachment."
+			c.ReviewerReason = reason
 		})
-		return session.Item{
-			Kind:       session.KindToolResult,
-			CallID:     tc.CallID,
-			ToolName:   "view_attachment",
-			OutputText: "Blocked: access to ~/.ace_harness is strictly prohibited. Use session_history for session records.",
-			IsError:    true,
-		}, false
+		return toolError(tc, "Blocked: files in ~/.ace_harness cannot be viewed. Use session_history to read session records."), false
+	}
+	canceledResult := func() (session.Item, bool) {
+		e.updateToolCard(tc.CallID, func(c *hitl.ToolCard) { c.Status = "canceled" })
+		return toolError(tc, "Canceled by the user."), true
 	}
 
-	// Pre-stat before review to reject directories, FIFOs/pipes/devices (which
-	// could block os.Open indefinitely), and hardlinks into ~/.ace_harness, and to
-	// pin file identity against post-approval TOCTOU swaps.
+	// Never read ~/.ace_harness, whether by path, symlink, or hardlink.
+	if e.isHarnessProtectedPath(target, realTarget) {
+		return block("The protected ~/.ace_harness directory cannot be read by view_attachment.")
+	}
+
+	// Stat before review to reject directories, FIFOs, pipes, and devices
+	// (which could block os.Open indefinitely) and hardlinks into
+	// ~/.ace_harness, and to pin the file's identity against a swap after
+	// approval.
 	preInfo, preErr := os.Stat(realTarget)
 	if preErr != nil {
-		e.updateToolCard(tc.CallID, func(c *hitl.ToolCard) { c.Status = "error"; c.Output = preErr.Error() })
-		return session.Item{
-			Kind:       session.KindToolResult,
-			CallID:     tc.CallID,
-			ToolName:   "view_attachment",
-			OutputText: fmt.Sprintf("error inspecting attachment %q: %v", target, preErr),
-			IsError:    true,
-		}, false
+		return fail(fmt.Sprintf("error inspecting %q: %v", target, preErr))
 	}
 	if config.ReferencesHarnessFile(e.cfg.HarnessDir, preInfo) {
-		e.updateToolCard(tc.CallID, func(c *hitl.ToolCard) {
-			c.Status = "rejected"
-			c.ReviewerVerdict = "reject"
-			c.ReviewerReason = "Protected ~/.ace_harness file cannot be accessed via hardlink."
-		})
-		return session.Item{
-			Kind:       session.KindToolResult,
-			CallID:     tc.CallID,
-			ToolName:   "view_attachment",
-			OutputText: "Blocked: access to ~/.ace_harness is strictly prohibited.",
-			IsError:    true,
-		}, false
+		return block("A hardlink to a protected ~/.ace_harness file cannot be read.")
 	}
-	if preInfo.IsDir() || !preInfo.Mode().IsRegular() {
-		msg := fmt.Sprintf("attachment path %q must be a regular file", target)
-		e.updateToolCard(tc.CallID, func(c *hitl.ToolCard) { c.Status = "error"; c.Output = msg })
-		return session.Item{
-			Kind:       session.KindToolResult,
-			CallID:     tc.CallID,
-			ToolName:   "view_attachment",
-			OutputText: msg,
-			IsError:    true,
-		}, false
+	if !preInfo.Mode().IsRegular() {
+		return fail(fmt.Sprintf("%q is not a regular file", target))
 	}
 	if preInfo.Size() > maxAttachmentBytes {
-		msg := fmt.Sprintf("attachment %q is %d bytes, exceeding %d byte limit", target, preInfo.Size(), maxAttachmentBytes)
-		e.updateToolCard(tc.CallID, func(c *hitl.ToolCard) { c.Status = "error"; c.Output = msg })
-		return session.Item{
-			Kind:       session.KindToolResult,
-			CallID:     tc.CallID,
-			ToolName:   "view_attachment",
-			OutputText: msg,
-			IsError:    true,
-		}, false
+		return fail(fmt.Sprintf("%q is %d bytes, over the %d-byte limit", target, preInfo.Size(), maxAttachmentBytes))
 	}
 
-	allowed, denyText, canceled := e.gateWithReviewer(ctx, turnID, reviewer.Proposal{
+	gate := e.gateWithReviewer(ctx, turnID, reviewer.Proposal{
 		ToolName:         "view_attachment",
 		CallID:           tc.CallID,
 		FilePath:         target,
 		ResolvedFilePath: realTarget,
 		Detail:           detail,
 	})
-	if canceled || ctx.Err() != nil {
-		e.updateToolCard(tc.CallID, func(c *hitl.ToolCard) { c.Status = "canceled" })
-		return session.Item{
-			Kind:       session.KindToolResult,
-			CallID:     tc.CallID,
-			ToolName:   "view_attachment",
-			OutputText: "Canceled by user.",
-			IsError:    true,
-		}, true
+	if gate.canceled || ctx.Err() != nil {
+		return canceledResult()
 	}
-	if !allowed {
-		return session.Item{
-			Kind:       session.KindToolResult,
-			CallID:     tc.CallID,
-			ToolName:   "view_attachment",
-			OutputText: denyText,
-			IsError:    true,
-		}, false
+	if !gate.allowed {
+		res := toolError(tc, gate.denyText)
+		res.HumanText = gate.humanText
+		return res, false
 	}
 
-	// Re-verify protected harness boundary and file identity on the opened file
-	// descriptor itself to defeat post-approval TOCTOU symlink/file swaps.
+	// Re-check the harness boundary, regular-file status, and identity on the
+	// opened file itself, defeating symlink, FIFO, or file swaps after approval.
 	postRealTarget := resolveSymlinksBestEffort(target)
 	if e.isHarnessProtectedPath(target, postRealTarget) {
-		e.updateToolCard(tc.CallID, func(c *hitl.ToolCard) {
-			c.Status = "rejected"
-			c.ReviewerVerdict = "reject"
-			c.ReviewerReason = "Protected ~/.ace_harness directory cannot be accessed by view_attachment."
-		})
-		return session.Item{
-			Kind:       session.KindToolResult,
-			CallID:     tc.CallID,
-			ToolName:   "view_attachment",
-			OutputText: "Blocked: access to ~/.ace_harness is strictly prohibited. Use session_history for session records.",
-			IsError:    true,
-		}, false
+		return block("The protected ~/.ace_harness directory cannot be read by view_attachment.")
+	}
+	postPreInfo, err := os.Stat(postRealTarget)
+	if err != nil {
+		return fail(fmt.Sprintf("error inspecting %q: %v", target, err))
+	}
+	if !postPreInfo.Mode().IsRegular() {
+		return fail(fmt.Sprintf("%q is not a regular file", target))
 	}
 
-	f, err := os.Open(postRealTarget)
+	f, err := openRegularFileNoBlock(postRealTarget)
 	if err != nil {
-		e.updateToolCard(tc.CallID, func(c *hitl.ToolCard) { c.Status = "error"; c.Output = err.Error() })
-		return session.Item{
-			Kind:       session.KindToolResult,
-			CallID:     tc.CallID,
-			ToolName:   "view_attachment",
-			OutputText: fmt.Sprintf("error opening attachment %q: %v", target, err),
-			IsError:    true,
-		}, false
+		return fail(fmt.Sprintf("error opening %q: %v", target, err))
 	}
 	var closeOnce sync.Once
 	closeFile := func() {
@@ -1451,130 +1623,65 @@ func (e *Engine) runReviewedViewAttachment(ctx context.Context, turnID int, tc s
 	info, err := f.Stat()
 	if err != nil {
 		if ctx.Err() != nil {
-			e.updateToolCard(tc.CallID, func(c *hitl.ToolCard) { c.Status = "canceled" })
-			return session.Item{
-				Kind:       session.KindToolResult,
-				CallID:     tc.CallID,
-				ToolName:   "view_attachment",
-				OutputText: "Canceled by user.",
-				IsError:    true,
-			}, true
+			return canceledResult()
 		}
-		e.updateToolCard(tc.CallID, func(c *hitl.ToolCard) { c.Status = "error"; c.Output = err.Error() })
-		return session.Item{
-			Kind:       session.KindToolResult,
-			CallID:     tc.CallID,
-			ToolName:   "view_attachment",
-			OutputText: fmt.Sprintf("error inspecting attachment %q: %v", target, err),
-			IsError:    true,
-		}, false
+		return fail(fmt.Sprintf("error inspecting %q: %v", target, err))
 	}
 	if config.ReferencesHarnessFile(e.cfg.HarnessDir, info) {
-		e.updateToolCard(tc.CallID, func(c *hitl.ToolCard) {
-			c.Status = "rejected"
-			c.ReviewerVerdict = "reject"
-			c.ReviewerReason = "Protected ~/.ace_harness file cannot be accessed by view_attachment."
-		})
-		return session.Item{
-			Kind:       session.KindToolResult,
-			CallID:     tc.CallID,
-			ToolName:   "view_attachment",
-			OutputText: "Blocked: access to ~/.ace_harness is strictly prohibited.",
-			IsError:    true,
-		}, false
+		return block("A hardlink to a protected ~/.ace_harness file cannot be read.")
 	}
 	if !info.Mode().IsRegular() {
-		msg := fmt.Sprintf("attachment path %q must be a regular file", target)
-		e.updateToolCard(tc.CallID, func(c *hitl.ToolCard) { c.Status = "error"; c.Output = msg })
-		return session.Item{
-			Kind:       session.KindToolResult,
-			CallID:     tc.CallID,
-			ToolName:   "view_attachment",
-			OutputText: msg,
-			IsError:    true,
-		}, false
+		return fail(fmt.Sprintf("%q is not a regular file", target))
 	}
 	if !os.SameFile(preInfo, info) {
-		msg := fmt.Sprintf("Blocked: attachment %q changed on disk after review approval (TOCTOU mismatch).", target)
+		msg := fmt.Sprintf("Blocked: %q changed on disk after it was approved, so it was not read.", target)
 		e.updateToolCard(tc.CallID, func(c *hitl.ToolCard) {
 			c.Status = "rejected"
 			c.ReviewerVerdict = "reject"
 			c.ReviewerReason = msg
 		})
-		return session.Item{
-			Kind:       session.KindToolResult,
-			CallID:     tc.CallID,
-			ToolName:   "view_attachment",
-			OutputText: msg,
-			IsError:    true,
-		}, false
+		return toolError(tc, msg), false
 	}
 	if info.Size() > maxAttachmentBytes {
-		msg := fmt.Sprintf("attachment %q is %d bytes, exceeding %d byte limit", target, info.Size(), maxAttachmentBytes)
-		e.updateToolCard(tc.CallID, func(c *hitl.ToolCard) { c.Status = "error"; c.Output = msg })
-		return session.Item{
-			Kind:       session.KindToolResult,
-			CallID:     tc.CallID,
-			ToolName:   "view_attachment",
-			OutputText: msg,
-			IsError:    true,
-		}, false
+		return fail(fmt.Sprintf("%q is %d bytes, over the %d-byte limit", target, info.Size(), maxAttachmentBytes))
 	}
 
 	raw, err := io.ReadAll(io.LimitReader(f, maxAttachmentBytes+1))
 	if err != nil {
 		if ctx.Err() != nil {
-			e.updateToolCard(tc.CallID, func(c *hitl.ToolCard) { c.Status = "canceled" })
-			return session.Item{
-				Kind:       session.KindToolResult,
-				CallID:     tc.CallID,
-				ToolName:   "view_attachment",
-				OutputText: "Canceled by user.",
-				IsError:    true,
-			}, true
+			return canceledResult()
 		}
-		e.updateToolCard(tc.CallID, func(c *hitl.ToolCard) { c.Status = "error"; c.Output = err.Error() })
-		return session.Item{
-			Kind:       session.KindToolResult,
-			CallID:     tc.CallID,
-			ToolName:   "view_attachment",
-			OutputText: fmt.Sprintf("error reading attachment %q: %v", target, err),
-			IsError:    true,
-		}, false
+		return fail(fmt.Sprintf("error reading %q: %v", target, err))
 	}
 	if len(raw) > maxAttachmentBytes {
-		msg := fmt.Sprintf("attachment %q exceeds %d byte limit", target, maxAttachmentBytes)
-		e.updateToolCard(tc.CallID, func(c *hitl.ToolCard) { c.Status = "error"; c.Output = msg })
-		return session.Item{
-			Kind:       session.KindToolResult,
-			CallID:     tc.CallID,
-			ToolName:   "view_attachment",
-			OutputText: msg,
-			IsError:    true,
-		}, false
+		return fail(fmt.Sprintf("%q is over the %d-byte limit", target, maxAttachmentBytes))
 	}
 
-	mime := sniffMIME(target, raw)
-	partKind := session.PartFile
-	if strings.HasPrefix(mime, "image/") && !strings.EqualFold(mime, "image/svg+xml") {
-		partKind = session.PartImage
+	mime, imgCfg, ok := DetectImage(raw)
+	if !ok {
+		if isPDFContent(raw) {
+			return fail(pdfViewGuidance)
+		}
+		return fail(fmt.Sprintf("%q is not a PNG, JPEG, GIF, or WebP image (checked by decoding its content, not its name). view_attachment shows images only; read text files with the shell tool.", target))
 	}
+	name := filepath.Base(target)
 	part := session.ContentPart{
-		Kind:       partKind,
+		Kind:       session.PartImage,
 		MIMEType:   mime,
 		DataBase64: base64.StdEncoding.EncodeToString(raw),
-		Filename:   filepath.Base(target),
+		Filename:   name,
 		Detail:     detail,
 	}
-	outText := fmt.Sprintf("Loaded attachment %s (%s, %d bytes).", filepath.Base(target), mime, len(raw))
+	outText := fmt.Sprintf("Loaded image %s (%s, %dx%d pixels, %d bytes).", name, mime, imgCfg.Width, imgCfg.Height, len(raw))
+	if gate.approvalNote != "" {
+		outText = "Note from the user, who approved viewing this file: " + gate.approvalNote + "\n\n" + outText
+	}
 	e.updateToolCard(tc.CallID, func(c *hitl.ToolCard) {
 		c.Status = "done"
 		c.Output = outText
-		if partKind == session.PartImage {
-			c.ImageMIME = mime
-			c.ImageBytes = raw
-			c.ImageFilename = filepath.Base(target)
-		}
+		c.ImageMIME = mime
+		c.ImageBytes = raw
+		c.ImageFilename = name
 	})
 	return session.Item{
 		Kind:        session.KindToolResult,
@@ -1583,6 +1690,7 @@ func (e *Engine) runReviewedViewAttachment(ctx context.Context, turnID int, tc s
 		OutputText:  outText,
 		Attachments: []session.ContentPart{part},
 		TotalBytes:  len(raw),
+		HumanText:   gate.humanText,
 	}, false
 }
 
@@ -1618,7 +1726,7 @@ func boundReviewerTranscript(top []session.TopLevelEntry) []session.TopLevelEntr
 	return out
 }
 
-func (e *Engine) gateWithReviewer(ctx context.Context, turnID int, prop reviewer.Proposal) (allowed bool, denyText string, canceled bool) {
+func (e *Engine) gateWithReviewer(ctx context.Context, turnID int, prop reviewer.Proposal) gateResult {
 	e.setPhase("reviewing " + prop.ToolName)
 	top := boundReviewerTranscript(e.cfg.Store.TopLevelTranscript())
 
@@ -1633,24 +1741,25 @@ func (e *Engine) gateWithReviewer(ctx context.Context, turnID int, prop reviewer
 			var tlsErr *provider.TLSDowngradeError
 			if errors.As(err, &tlsErr) {
 				if e.awaitTLSApproval(ctx, tlsErr) {
+					e.setPhase("reviewing " + prop.ToolName)
 					continue
 				}
 				if ctx.Err() != nil {
-					return false, "", true
+					return gateResult{canceled: true}
 				}
 				e.updateToolCard(prop.CallID, func(c *hitl.ToolCard) {
 					c.Status = "denied"
 					c.ReviewerVerdict = "denied"
-					c.ReviewerReason = "TLS downgrade not approved."
+					c.ReviewerReason = "The TLS downgrade was not approved, so the reviewer could not be reached."
 				})
-				return false, "Blocked: TLS downgrade not approved.", false
+				return gateResult{denyText: "Blocked: the reviewer could not be reached because the user did not approve a TLS downgrade."}
 			}
 			if ctx.Err() != nil {
-				return false, "", true
+				return gateResult{canceled: true}
 			}
 			dec = reviewer.Decision{
 				Verdict:    reviewer.VerdictAskHuman,
-				Reason:     fmt.Sprintf("Fail-closed escalation: %v", err),
+				Reason:     fmt.Sprintf("The reviewer failed (%v), so this call needs your approval.", err),
 				FailClosed: true,
 			}
 		} else {
@@ -1659,7 +1768,8 @@ func (e *Engine) gateWithReviewer(ctx context.Context, turnID int, prop reviewer
 		break
 	}
 
-	// Escalate to ask_human if consecutive auto-rejects hit cap (3).
+	// The MaxConsecutiveAutoRejects-th reject in a row goes to the human
+	// instead of back to the model.
 	effectiveVerdict := dec.Verdict
 	if dec.Verdict == reviewer.VerdictAllow {
 		e.mu.Lock()
@@ -1668,16 +1778,16 @@ func (e *Engine) gateWithReviewer(ctx context.Context, turnID int, prop reviewer
 	} else if dec.Verdict == reviewer.VerdictReject {
 		e.mu.Lock()
 		e.consecutiveRej++
-		hitCap := e.consecutiveRej >= reviewer.MaxConsecutiveAutoRejects
+		n := e.consecutiveRej
 		e.mu.Unlock()
-		if hitCap {
+		if n >= reviewer.MaxConsecutiveAutoRejects {
 			effectiveVerdict = reviewer.VerdictAskHuman
-			dec.Reason = fmt.Sprintf("Escalated after %d consecutive auto-rejects: %s", reviewer.MaxConsecutiveAutoRejects, dec.Reason)
+			dec.Reason = fmt.Sprintf("Escalated to you because the reviewer has rejected %d calls in a row. Reviewer's reason: %s", n, dec.Reason)
 		}
 	}
 
-	// Record AuditReviewer after computing effectiveVerdict so escalated verdicts
-	// match what was enforced and presented to the human.
+	// Audit the effective verdict, so an escalated verdict matches what was
+	// enforced and shown to the human.
 	loggedDec := dec
 	loggedDec.Verdict = effectiveVerdict
 	detailRaw, _ := json.Marshal(loggedDec)
@@ -1697,15 +1807,15 @@ func (e *Engine) gateWithReviewer(ctx context.Context, turnID int, prop reviewer
 
 	switch effectiveVerdict {
 	case reviewer.VerdictAllow:
-		return true, "", false
+		return gateResult{allowed: true}
 
 	case reviewer.VerdictReject:
 		e.updateToolCard(prop.CallID, func(c *hitl.ToolCard) { c.Status = "rejected" })
-		msg := fmt.Sprintf("Reviewer rejected %s call: %s", prop.ToolName, dec.Reason)
+		msg := fmt.Sprintf("The reviewer rejected this %s call: %s", prop.ToolName, dec.Reason)
 		if dec.SuggestedFix != "" {
 			msg += "\nSuggested fix: " + dec.SuggestedFix
 		}
-		return false, msg, false
+		return gateResult{denyText: msg}
 
 	default: // ask_human
 		e.updateToolCard(prop.CallID, func(c *hitl.ToolCard) { c.Status = "awaiting_approval" })
@@ -1731,42 +1841,51 @@ func (e *Engine) gateWithReviewer(ctx context.Context, turnID int, prop reviewer
 		}
 		reply, ok := e.awaitHumanApproval(ctx, prompt)
 		if !ok {
-			return false, "", true
+			return gateResult{canceled: true}
 		}
-		// Reset consecutive auto-reject counter after any human judgment (allow or deny).
+		// Any human judgment (allow or deny) resets the consecutive-reject count.
 		e.mu.Lock()
 		e.consecutiveRej = 0
 		e.mu.Unlock()
 
-		auditDetail, _ := json.Marshal(reply)
+		auditDetail, _ := json.Marshal(map[string]any{"allow": reply.Allow, "feedback": reply.Feedback})
 		_, _ = e.cfg.Store.AppendAudit(turnID, e.activeStepID(), session.AuditRecord{
 			Kind:    session.AuditHumanApproval,
 			CallID:  prop.CallID,
 			Summary: fmt.Sprintf("allow=%v", reply.Allow),
 			Detail:  auditDetail,
 		})
+
+		target := oneLine(prop.Command, 300)
+		if prop.ToolName == "view_attachment" {
+			target = oneLine(prop.FilePath, 300)
+		}
 		if reply.Allow {
-			return true, "", false
+			res := gateResult{
+				allowed:      true,
+				approvalNote: reply.Feedback,
+				humanText:    fmt.Sprintf("Approved the proposed %s call.\nProposed target (untrusted agent text): %q", prop.ToolName, target),
+			}
+			if reply.Feedback != "" {
+				res.humanText += "\nHuman note: " + reply.Feedback
+			}
+			return res
 		}
 		e.updateToolCard(prop.CallID, func(c *hitl.ToolCard) { c.Status = "denied" })
-		msg := "Denied by user."
+		msg := "The user denied this call."
+		human := fmt.Sprintf("Denied the proposed %s call.\nProposed target (untrusted agent text): %q", prop.ToolName, target)
 		if reply.Feedback != "" {
-			msg += " User feedback: " + reply.Feedback
+			msg += " Their feedback: " + reply.Feedback
+			human += "\nHuman feedback: " + reply.Feedback
 		}
-		return false, msg, false
+		return gateResult{denyText: msg, humanText: human}
 	}
 }
 
-func (e *Engine) runSessionHistory(turnID int, tc session.Item) session.Item {
+func (e *Engine) runSessionHistory(tc session.Item) session.Item {
 	var q session.HistoryQuery
-	if err := json.Unmarshal([]byte(tc.Arguments), &q); err != nil {
-		return session.Item{
-			Kind:       session.KindToolResult,
-			CallID:     tc.CallID,
-			ToolName:   "session_history",
-			OutputText: fmt.Sprintf("invalid session_history arguments: %v", err),
-			IsError:    true,
-		}
+	if err := decodeToolArgs(tc.Arguments, &q); err != nil {
+		return toolError(tc, fmt.Sprintf("invalid session_history arguments: %v", err))
 	}
 	if q.Limit > 200 {
 		q.Limit = 200
@@ -1774,44 +1893,29 @@ func (e *Engine) runSessionHistory(turnID int, tc session.Item) session.Item {
 	if q.MaxLines > 500 {
 		q.MaxLines = 500
 	}
-	if q.MaxBytes > 0 && q.MaxBytes < 1000 {
-		q.MaxBytes = 1000
-	}
 	res, err := e.cfg.Store.QueryHistory(q)
 	if err != nil {
-		return session.Item{
-			Kind:       session.KindToolResult,
-			CallID:     tc.CallID,
-			ToolName:   "session_history",
-			OutputText: fmt.Sprintf("session_history error: %v", err),
-			IsError:    true,
-		}
+		return toolError(tc, fmt.Sprintf("session_history error: %v", err))
 	}
-	raw, _ := json.MarshalIndent(res, "", "  ")
 	return session.Item{
 		Kind:       session.KindToolResult,
 		CallID:     tc.CallID,
 		ToolName:   "session_history",
-		OutputText: string(raw),
+		OutputText: session.RenderHistoryResult(res),
 	}
 }
 
 func (e *Engine) runAgentCompact(ctx context.Context, turnID int, tc session.Item) (session.Item, bool) {
 	var plan compaction.Plan
-	if err := json.Unmarshal([]byte(tc.Arguments), &plan); err != nil {
-		return session.Item{
-			Kind:       session.KindToolResult,
-			CallID:     tc.CallID,
-			ToolName:   "compact_context",
-			OutputText: fmt.Sprintf("invalid compact_context plan: %v", err),
-			IsError:    true,
-		}, false
+	if err := decodeToolArgs(tc.Arguments, &plan); err != nil {
+		return toolError(tc, fmt.Sprintf("invalid compact_context plan: %v", err)), false
 	}
 
 	e.mu.Lock()
 	curIn := e.telemetry.CurrentInputTokens
 	e.mu.Unlock()
 
+	e.setPhase("compacting")
 	var (
 		committed   bool
 		afterTokens int
@@ -1834,10 +1938,9 @@ func (e *Engine) runAgentCompact(ctx context.Context, turnID int, tc session.Ite
 
 		if err != nil {
 			var tlsErr *provider.TLSDowngradeError
-			if errors.As(err, &tlsErr) {
-				if e.awaitTLSApproval(ctx, tlsErr) {
-					continue
-				}
+			if errors.As(err, &tlsErr) && e.awaitTLSApproval(ctx, tlsErr) {
+				e.setPhase("compacting")
+				continue
 			}
 		}
 		break
@@ -1845,119 +1948,127 @@ func (e *Engine) runAgentCompact(ctx context.Context, turnID int, tc session.Ite
 
 	if err != nil {
 		if ctx.Err() != nil {
-			return session.Item{
-				Kind:       session.KindToolResult,
-				CallID:     tc.CallID,
-				ToolName:   "compact_context",
-				OutputText: "Canceled during compaction.",
-				IsError:    true,
-			}, true
+			return toolError(tc, "Canceled by the user during compaction; nothing was compacted."), true
 		}
-		return session.Item{
-			Kind:       session.KindToolResult,
-			CallID:     tc.CallID,
-			ToolName:   "compact_context",
-			OutputText: fmt.Sprintf("compaction failed: %v", err),
-			IsError:    true,
-		}, false
+		return toolError(tc, fmt.Sprintf("compaction failed; nothing was compacted: %v", err)), false
 	}
 
 	if !committed {
-		return session.Item{
-			Kind:     session.KindToolResult,
-			CallID:   tc.CallID,
-			ToolName: "compact_context",
-			OutputText: fmt.Sprintf(
-				"Compaction rejected: compacted context measured %d tokens, exceeding target maximum of %d tokens. Trim further and call compact_context again.",
-				afterTokens, compaction.TargetMaxTokens,
-			),
-			IsError: true,
-		}, false
+		if afterTokens < 0 {
+			return toolError(tc, fmt.Sprintf(
+				"Compaction not applied: the compacted context still exceeded the model's context window (above the %d-token target). Drop or summarize much more and call compact_context again.",
+				compaction.TargetMaxTokens,
+			)), false
+		}
+		return toolError(tc, fmt.Sprintf(
+			"Compaction not applied: the compacted context would be %d input tokens, over the %d-token target. Drop or summarize more spans and call compact_context again.",
+			afterTokens, compaction.TargetMaxTokens,
+		)), false
 	}
 
-	e.mu.Lock()
-	e.telemetry.CurrentInputTokens = afterTokens
-	if st := e.board.ActiveStep(); st != nil {
-		st.AppendNarration(hitl.NarrationEntry{
-			Kind: "compaction",
-			Text: fmt.Sprintf("Agent compacted context (%s): %d -> %d tokens (up to seq %d).", cp.Tier, cp.BeforeTokens, cp.AfterTokens, cp.UpToSeq),
-		})
-	}
-	e.mu.Unlock()
-	e.emitBoard(false)
-	e.emitTelemetry()
-
+	e.noteCompaction("Agent compacted context", cp)
 	return session.Item{
-		Kind:       session.KindToolResult,
-		CallID:     tc.CallID,
-		ToolName:   "compact_context",
-		OutputText: fmt.Sprintf("Compacted successfully up to seq %d. New exact input token count: %d (target <= %d).", cp.UpToSeq, afterTokens, compaction.TargetMaxTokens),
+		Kind:     session.KindToolResult,
+		CallID:   tc.CallID,
+		ToolName: "compact_context",
+		OutputText: fmt.Sprintf("Compacted history through seq %d. Input is now %d tokens (target <= %d).\nApplied: %s\nOriginals remain available through session_history.",
+			cp.UpToSeq, afterTokens, compaction.TargetMaxTokens, describePlan(plan)),
 	}, false
+}
+
+// describePlan summarizes a compaction plan for the tool result.
+func describePlan(plan compaction.Plan) string {
+	var parts []string
+	if plan.Preset != "" {
+		parts = append(parts, "preset "+plan.Preset)
+	}
+	if plan.DefaultAction != "" {
+		parts = append(parts, "default action "+plan.DefaultAction)
+	} else if plan.Preset == "tier2_full" {
+		parts = append(parts, "default action drop")
+	} else {
+		parts = append(parts, "default action tier1_prune_tools")
+	}
+	if plan.KeepRecentTurns > 0 {
+		parts = append(parts, fmt.Sprintf("last %d turn(s) left untouched", plan.KeepRecentTurns))
+	}
+	if plan.DropPreviousCheckpoint || plan.Preset == "tier2_full" {
+		parts = append(parts, "previous checkpoint replaced")
+	}
+	for _, op := range plan.Ops {
+		span := fmt.Sprintf("%d", op.FromSeq)
+		if op.ToSeq != op.FromSeq {
+			span = fmt.Sprintf("%d..%d", op.FromSeq, op.ToSeq)
+		}
+		parts = append(parts, fmt.Sprintf("%s %s", op.Action, span))
+	}
+	return strings.Join(parts, "; ")
 }
 
 func (e *Engine) runUpdateBoard(turnID int, tc session.Item) session.Item {
 	var upd hitl.BoardUpdate
-	if err := json.Unmarshal([]byte(tc.Arguments), &upd); err != nil {
-		return session.Item{
-			Kind:       session.KindToolResult,
-			CallID:     tc.CallID,
-			ToolName:   "update_board",
-			OutputText: fmt.Sprintf("invalid update_board arguments: %v", err),
-			IsError:    true,
-		}
+	if err := decodeToolArgs(tc.Arguments, &upd); err != nil {
+		return toolError(tc, fmt.Sprintf("invalid update_board arguments: %v", err))
+	}
+	requested := make(map[string]bool, len(upd.Tasks))
+	for _, t := range upd.Tasks {
+		requested[strings.TrimSpace(t.ID)] = true
 	}
 
 	e.mu.Lock()
 	flipped, err := e.board.ApplyUpdate(upd)
-	var snapRaw json.RawMessage
-	var snapErr error
+	var (
+		snap   hitl.TurnSnapshot
+		snapOK bool
+		tasks  []hitl.TaskItem
+	)
 	if err == nil {
-		snapRaw, snapErr = e.board.CloneJSON()
+		snap, snapOK = e.board.SnapshotTurn(turnID)
+		if tb := e.board.CurrentTurn(); tb != nil {
+			tasks = append(tasks, tb.Tasks...)
+		}
 	}
 	activeID := e.board.ActiveStepID
 	e.mu.Unlock()
 
 	if err != nil {
-		return session.Item{
-			Kind:       session.KindToolResult,
-			CallID:     tc.CallID,
-			ToolName:   "update_board",
-			OutputText: fmt.Sprintf("update_board error: %v", err),
-			IsError:    true,
+		return toolError(tc, fmt.Sprintf("update_board error (the board was not changed): %v", err))
+	}
+	e.persistBoardSnapshot(turnID, activeID, snap, snapOK)
+	e.emitBoard(flipped)
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "Board updated. Active step: %s.", activeID)
+	if len(upd.Tasks) > 0 && len(tasks) > 0 {
+		b.WriteString(" Tasks now:")
+		for _, t := range tasks {
+			fmt.Fprintf(&b, "\n- %s (%s): %s", t.ID, t.Status, t.Title)
+			if !requested[t.ID] && t.ID != hitl.FinishedStepID {
+				b.WriteString(" [kept although omitted from your list, because it holds recorded work]")
+			}
 		}
 	}
-	if snapErr == nil {
-		_, _ = e.cfg.Store.AppendBoardSnapshot(turnID, activeID, snapRaw)
-	}
-
-	e.emitBoard(flipped)
 	return session.Item{
 		Kind:       session.KindToolResult,
 		CallID:     tc.CallID,
 		ToolName:   "update_board",
-		OutputText: fmt.Sprintf("Board updated. Active step: %s.", activeID),
+		OutputText: b.String(),
 	}
 }
 
-func (e *Engine) runPresentVisual(turnID int, tc session.Item) session.Item {
+func (e *Engine) runPresentVisual(turnID int, call pendingCall) session.Item {
+	tc := call.item
 	var panel hitl.VisualPanel
-	if err := json.Unmarshal([]byte(tc.Arguments), &panel); err != nil {
-		return session.Item{
-			Kind:       session.KindToolResult,
-			CallID:     tc.CallID,
-			ToolName:   "present_visual",
-			OutputText: fmt.Sprintf("invalid present_visual JSON: %v", err),
-			IsError:    true,
-		}
+	if err := decodeToolArgs(tc.Arguments, &panel); err != nil {
+		return toolError(tc, fmt.Sprintf("invalid present_visual arguments: %v", err))
+	}
+	// Without an id, each call gets its own panel instead of replacing the
+	// previous id-less panel.
+	if strings.TrimSpace(panel.ID) == "" {
+		panel.ID = fmt.Sprintf("visual-%d", call.seq)
 	}
 	if err := hitl.ValidateVisualPanel(&panel); err != nil {
-		return session.Item{
-			Kind:       session.KindToolResult,
-			CallID:     tc.CallID,
-			ToolName:   "present_visual",
-			OutputText: fmt.Sprintf("visual validation error: %v", err),
-			IsError:    true,
-		}
+		return toolError(tc, fmt.Sprintf("present_visual validation error (nothing was shown): %v", err))
 	}
 
 	e.mu.Lock()
@@ -1979,31 +2090,8 @@ func (e *Engine) runPresentVisual(turnID int, tc session.Item) session.Item {
 		Kind:       session.KindToolResult,
 		CallID:     tc.CallID,
 		ToolName:   "present_visual",
-		OutputText: fmt.Sprintf("Rendered visual panel %q (%s) in the active Middle pane.", panel.Title, panel.ID),
+		OutputText: fmt.Sprintf("Showing visual panel %q (id %q) in the current step. Call present_visual again with this id to update it in place.", panel.Title, panel.ID),
 	}
-}
-
-func (e *Engine) maxStoreSeq() int64 {
-	recs := e.cfg.Store.Records()
-	if len(recs) == 0 {
-		return 0
-	}
-	return recs[len(recs)-1].Seq
-}
-
-func (e *Engine) assistantReplyAfterSeq(turnID int, watermarkSeq int64) string {
-	var parts []string
-	for _, rec := range e.cfg.Store.Records() {
-		if rec.Seq <= watermarkSeq || rec.TurnID != turnID || rec.Kind != session.RecordItem || rec.Item == nil {
-			continue
-		}
-		if rec.Item.Kind == session.KindMessage && rec.Item.Role == session.RoleAssistant {
-			if txt := strings.TrimSpace(rec.Item.TextContent()); txt != "" {
-				parts = append(parts, txt)
-			}
-		}
-	}
-	return strings.Join(parts, "\n\n")
 }
 
 func filterDraftAnswersForSpec(draft map[string]any, spec hitl.DecisionSpec) map[string]any {
@@ -2023,25 +2111,79 @@ func filterDraftAnswersForSpec(draft map[string]any, spec hitl.DecisionSpec) map
 	return hitl.CloneAnyMap(out)
 }
 
+// describeDecision renders the human's submitted decision as readable text
+// (question prompts and option labels rather than IDs) for the reviewer's
+// transcript, sanitizing agent-authored titles, prompts, and labels to single
+// lines so they cannot forge control headers or human notes.
+func describeDecision(spec hitl.DecisionSpec, answers map[string]any, note string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Decided %q (labels below are agent-authored).", oneLine(spec.Title, 200))
+	for _, q := range spec.Questions {
+		v, ok := answers[q.ID]
+		if !ok {
+			continue
+		}
+		fmt.Fprintf(&b, "\n- %s: %s", oneLine(q.Prompt, 300), describeAnswer(q, v))
+	}
+	if note != "" {
+		fmt.Fprintf(&b, "\nNote: %s", note)
+	}
+	return b.String()
+}
+
+func describeAnswer(q hitl.DecisionQuestion, v any) string {
+	label := func(id string) string {
+		for _, o := range q.Options {
+			if o.ID == id {
+				return oneLine(o.Label, 200)
+			}
+		}
+		return oneLine(id, 200)
+	}
+	switch x := v.(type) {
+	case string:
+		if len(q.Options) > 0 {
+			return label(x)
+		}
+		return oneLine(x, 400)
+	case []string:
+		out := make([]string, len(x))
+		for i, id := range x {
+			out[i] = label(id)
+		}
+		return strings.Join(out, ", ")
+	case []any:
+		out := make([]string, 0, len(x))
+		for _, el := range x {
+			if s, ok := el.(string); ok {
+				out = append(out, label(s))
+			} else {
+				out = append(out, oneLine(fmt.Sprint(el), 200))
+			}
+		}
+		return strings.Join(out, ", ")
+	case float64:
+		s := strconv.FormatFloat(x, 'g', -1, 64)
+		if q.Unit != "" {
+			s += " " + oneLine(q.Unit, 40)
+		}
+		return s
+	default:
+		raw, err := json.Marshal(x)
+		if err != nil {
+			return fmt.Sprint(x)
+		}
+		return string(raw)
+	}
+}
+
 func (e *Engine) runDecisionPrompt(ctx context.Context, turnID int, tc session.Item) (session.Item, bool) {
 	var spec hitl.DecisionSpec
-	if err := json.Unmarshal([]byte(tc.Arguments), &spec); err != nil {
-		return session.Item{
-			Kind:       session.KindToolResult,
-			CallID:     tc.CallID,
-			ToolName:   "decision_prompt",
-			OutputText: fmt.Sprintf("invalid decision_prompt JSON: %v", err),
-			IsError:    true,
-		}, false
+	if err := decodeToolArgs(tc.Arguments, &spec); err != nil {
+		return toolError(tc, fmt.Sprintf("invalid decision_prompt arguments: %v", err)), false
 	}
 	if err := hitl.ValidateDecisionSpec(&spec); err != nil {
-		return session.Item{
-			Kind:       session.KindToolResult,
-			CallID:     tc.CallID,
-			ToolName:   "decision_prompt",
-			OutputText: fmt.Sprintf("decision_prompt validation error: %v", err),
-			IsError:    true,
-		}, false
+		return toolError(tc, fmt.Sprintf("decision_prompt validation error (nothing was shown): %v", err)), false
 	}
 
 	card := &hitl.DecisionCard{
@@ -2050,16 +2192,16 @@ func (e *Engine) runDecisionPrompt(ctx context.Context, turnID int, tc session.I
 		Pending: true,
 	}
 
-	// Reconcile pre-decision Q&A history strictly using the clarification sequence
-	// watermark (so earlier unrelated narrations are never hijacked and Q&A
-	// survives step transitions via update_board).
+	// Carry the clarifying Q&A of an earlier presentation of this decision,
+	// matched through the clarification bookmark so unrelated narration is
+	// never picked up and the Q&A survives step changes made by update_board.
 	e.mu.Lock()
 	bm := e.lastClarify
 	e.mu.Unlock()
 
 	var latestAnswer string
 	if bm != nil && bm.TurnID == turnID {
-		latestAnswer = e.assistantReplyAfterSeq(turnID, bm.WatermarkSeq)
+		latestAnswer = strings.Join(e.cfg.Store.AssistantTextAfter(turnID, bm.WatermarkSeq), "\n\n")
 	}
 
 	e.mu.Lock()
@@ -2124,17 +2266,13 @@ func (e *Engine) runDecisionPrompt(ctx context.Context, turnID int, tc session.I
 	reply, ok := e.awaitHumanDecision(ctx, card)
 	if !ok {
 		e.updateDecisionCard(tc.CallID, func(c *hitl.DecisionCard) { c.Pending = false })
-		return session.Item{
-			Kind:       session.KindToolResult,
-			CallID:     tc.CallID,
-			ToolName:   "decision_prompt",
-			OutputText: "Canceled by user before deciding.",
-			IsError:    true,
-		}, true
+		return toolError(tc, "Canceled by the user before deciding."), true
 	}
 
 	if reply.Clarification {
-		watermark := e.maxStoreSeq()
+		// The watermark is taken before this result is saved, so the answer
+		// collected later is exactly the assistant text after it.
+		watermark := e.cfg.Store.LastSeq()
 		e.mu.Lock()
 		curStepID := activeStepID
 		if e.board.ActiveStepID != "" {
@@ -2158,13 +2296,13 @@ func (e *Engine) runDecisionPrompt(ctx context.Context, turnID int, tc session.I
 			"status":           "clarification_requested",
 			"question":         reply.Question,
 			"draft_selections": reply.Answers,
-			"instruction":      "The human asked a clarifying question before deciding. Answer clearly (you may run read-only shell checks if needed), then re-invoke decision_prompt so they can submit their decision.",
+			"instruction":      "The user asked a clarifying question before deciding. Answer it clearly in your reply (read-only checks are fine if you need facts), then call decision_prompt again so they can decide; their Q&A and draft selections carry over.",
 		})
 		if err != nil {
 			payload, _ = json.Marshal(map[string]any{
 				"status":      "clarification_requested",
 				"question":    reply.Question,
-				"instruction": "The human asked a clarifying question before deciding. Answer clearly, then re-invoke decision_prompt.",
+				"instruction": "The user asked a clarifying question before deciding. Answer it clearly in your reply, then call decision_prompt again.",
 			})
 		}
 		return session.Item{
@@ -2172,6 +2310,7 @@ func (e *Engine) runDecisionPrompt(ctx context.Context, turnID int, tc session.I
 			CallID:     tc.CallID,
 			ToolName:   "decision_prompt",
 			OutputText: string(payload),
+			HumanText:  fmt.Sprintf("Asked a clarifying question about %q before deciding: %s", spec.Title, reply.Question),
 		}, false
 	}
 
@@ -2191,13 +2330,7 @@ func (e *Engine) runDecisionPrompt(ctx context.Context, turnID int, tc session.I
 		"note":    reply.Note,
 	})
 	if err != nil {
-		return session.Item{
-			Kind:       session.KindToolResult,
-			CallID:     tc.CallID,
-			ToolName:   "decision_prompt",
-			OutputText: fmt.Sprintf("error serializing decision answers: %v", err),
-			IsError:    true,
-		}, false
+		return toolError(tc, fmt.Sprintf("error serializing the decision: %v", err)), false
 	}
 	_, _ = e.cfg.Store.AppendAudit(turnID, e.activeStepID(), session.AuditRecord{
 		Kind:    session.AuditDecision,
@@ -2210,18 +2343,36 @@ func (e *Engine) runDecisionPrompt(ctx context.Context, turnID int, tc session.I
 		CallID:     tc.CallID,
 		ToolName:   "decision_prompt",
 		OutputText: string(payload),
+		HumanText:  describeDecision(spec, reply.Answers, reply.Note),
 	}, false
 }
 
-// --- Human blocking gates (pause wall-clock while waiting!) ---
+// --- Human blocking gates (wall-clock time pauses while waiting) ---
+
+// enterHumanWaitLocked pauses wall-clock accounting and shows phase; it
+// returns the phase to restore when the wait ends.
+func (e *Engine) enterHumanWaitLocked(phase string) string {
+	prev := e.telemetry.Phase
+	e.pauseWallLocked()
+	e.telemetry.WaitingForHuman = true
+	e.telemetry.Phase = phase
+	return prev
+}
+
+// leaveHumanWaitLocked undoes enterHumanWaitLocked.
+func (e *Engine) leaveHumanWaitLocked(prevPhase string) {
+	e.telemetry.WaitingForHuman = false
+	if e.busy {
+		e.telemetry.Phase = prevPhase
+	}
+	e.resumeWallLocked()
+}
 
 func (e *Engine) awaitHumanApproval(ctx context.Context, prompt *ApprovalPrompt) (approvalReply, bool) {
 	ch := make(chan approvalReply, 1)
 	storedCopy := *prompt
 	e.mu.Lock()
-	e.pauseWallLocked()
-	e.telemetry.WaitingForHuman = true
-	e.telemetry.Phase = "awaiting approval"
+	prevPhase := e.enterHumanWaitLocked("awaiting approval")
 	e.pendingApproval = &storedCopy
 	e.approvalCh = ch
 	e.mu.Unlock()
@@ -2234,8 +2385,7 @@ func (e *Engine) awaitHumanApproval(ctx context.Context, prompt *ApprovalPrompt)
 		e.mu.Lock()
 		e.pendingApproval = nil
 		e.approvalCh = nil
-		e.telemetry.WaitingForHuman = false
-		e.resumeWallLocked()
+		e.leaveHumanWaitLocked(prevPhase)
 		e.mu.Unlock()
 		e.emit(Event{Kind: EventApprovalCleared})
 		e.emitTelemetry()
@@ -2252,9 +2402,7 @@ func (e *Engine) awaitHumanApproval(ctx context.Context, prompt *ApprovalPrompt)
 func (e *Engine) awaitHumanDecision(ctx context.Context, card *hitl.DecisionCard) (decisionReply, bool) {
 	ch := make(chan decisionReply, 1)
 	e.mu.Lock()
-	e.pauseWallLocked()
-	e.telemetry.WaitingForHuman = true
-	e.telemetry.Phase = "awaiting decision"
+	prevPhase := e.enterHumanWaitLocked("awaiting decision")
 	cardCopy := hitl.CloneDecisionCard(*card)
 	e.pendingDecision = &cardCopy
 	e.decisionCh = ch
@@ -2269,8 +2417,7 @@ func (e *Engine) awaitHumanDecision(ctx context.Context, card *hitl.DecisionCard
 		e.mu.Lock()
 		e.pendingDecision = nil
 		e.decisionCh = nil
-		e.telemetry.WaitingForHuman = false
-		e.resumeWallLocked()
+		e.leaveHumanWaitLocked(prevPhase)
 		e.mu.Unlock()
 		e.emit(Event{Kind: EventDecisionCleared})
 		e.emitBoard(false)
@@ -2292,9 +2439,7 @@ func (e *Engine) awaitTLSApproval(ctx context.Context, tlsErr *provider.TLSDowng
 		Reason:   tlsErr.Reason,
 	}
 	e.mu.Lock()
-	e.pauseWallLocked()
-	e.telemetry.WaitingForHuman = true
-	e.telemetry.Phase = "awaiting TLS approval"
+	prevPhase := e.enterHumanWaitLocked("awaiting TLS approval")
 	e.pendingTLS = &storedPrompt
 	e.tlsCh = ch
 	turnID := e.turnCounter
@@ -2309,8 +2454,7 @@ func (e *Engine) awaitTLSApproval(ctx context.Context, tlsErr *provider.TLSDowng
 		e.mu.Lock()
 		e.pendingTLS = nil
 		e.tlsCh = nil
-		e.telemetry.WaitingForHuman = false
-		e.resumeWallLocked()
+		e.leaveHumanWaitLocked(prevPhase)
 		e.mu.Unlock()
 		e.emit(Event{Kind: EventTLSDowngradeCleared})
 		e.emitTelemetry()
@@ -2459,55 +2603,40 @@ func (e *Engine) snapshotTelemetryLocked() Telemetry {
 	return tel
 }
 
-func (e *Engine) finishTurnState(canceled bool, hadErr bool) {
+// finishTurnState ends a busy period (a turn or a manual compaction). If
+// input was queued meanwhile, it starts the next turn instead of going idle.
+//
+// Steering queued during a turn runs only if the turn completed; a Cancel
+// pressed after the turn's last cancellation check (ctx is done although
+// canceled is false) still discards it. Input typed during a manual
+// compaction is a new request rather than steering, so it runs however the
+// compaction ended.
+func (e *Engine) finishTurnState(ctx context.Context, op opKind, canceled bool, hadErr bool) {
+	lateCancel := !canceled && ctx.Err() != nil
 	e.mu.Lock()
 	e.pauseWallLocked()
-
-	// If this operation (such as manual compaction or a completed turn) finished
-	// cleanly and user input arrived in e.steering right before teardown, launch
-	// the queued turn immediately instead of stranding e.steering in idle state!
-	if !canceled && !hadErr && len(e.steering) > 0 {
-		first := e.steering[0]
-		e.steering = e.steering[1:]
-		e.telemetry.SteeringQueued = len(e.steering)
-		prevDone := e.idleDone
-		nextIdle := make(chan struct{})
-		e.idleDone = nextIdle
-		e.turnCancel = nil
-		nextTurnID := e.turnCounter + 1
-		e.mu.Unlock()
-
-		if prevDone != nil {
-			close(prevDone)
-		}
-		if err := e.launchReservedTurn(nextTurnID, first.Text, first.Attachments, nextIdle); err != nil {
-			e.recordError(nextTurnID, "step-1", err)
-		}
-		return
-	}
-
-	droppedSteering := 0
-	if (canceled || hadErr) && len(e.steering) > 0 {
-		droppedSteering = len(e.steering)
+	turnID := e.turnCounter
+	stepID := e.board.ActiveStepID
+	launchQueued := op == opManualCompact || (!canceled && !lateCancel && !hadErr)
+	var dropped int
+	if !launchQueued {
+		dropped = len(e.steering)
 		e.steering = nil
 		e.telemetry.SteeringQueued = 0
 	}
-
-	e.busy = false
-	e.turnCancel = nil
-	doneCh := e.idleDone
-	e.idleDone = nil
-	e.telemetry.Busy = false
-	e.telemetry.WaitingForHuman = false
-	e.telemetry.Phase = "idle"
-	turnID := e.turnCounter
-	stepID := e.board.ActiveStepID
 	e.mu.Unlock()
 
-	if droppedSteering > 0 {
-		e.appendNotice(turnID, fmt.Sprintf("Cleared %d queued steering message(s) after turn interruption.", droppedSteering))
+	if dropped > 0 {
+		e.appendNotice(turnID, fmt.Sprintf("Discarded %d queued message(s) because the turn did not complete; send them again if they still apply.", dropped))
 	}
-	if canceled {
+	switch {
+	case canceled && op == opManualCompact:
+		_, _ = e.cfg.Store.AppendAudit(turnID, stepID, session.AuditRecord{
+			Kind:    session.AuditCancel,
+			Summary: "Manual compaction canceled by user",
+		})
+		e.appendNotice(turnID, "Compaction canceled; the context was not changed.")
+	case canceled:
 		_, _ = e.cfg.Store.AppendAudit(turnID, stepID, session.AuditRecord{
 			Kind:    session.AuditCancel,
 			Summary: "Turn canceled by user",
@@ -2515,12 +2644,71 @@ func (e *Engine) finishTurnState(canceled bool, hadErr bool) {
 		e.appendNotice(turnID, "Turn canceled by user.")
 		e.emit(Event{Kind: EventTurnCanceled, TurnID: turnID, StepID: stepID})
 	}
+
+	e.mu.Lock()
+	// Re-check late cancellation and shutdown under e.mu so a Cancel() or
+	// Shutdown() arriving during the unlocked audit/notice window above is
+	// never lost by launching a queued turn.
+	lateCancelNow := op == opTurn && (canceled || hadErr || ctx.Err() != nil)
+	if e.shuttingDown || lateCancelNow {
+		if len(e.steering) > 0 {
+			droppedLate := len(e.steering)
+			e.steering = nil
+			e.telemetry.SteeringQueued = 0
+			if !e.shuttingDown && droppedLate > 0 {
+				e.mu.Unlock()
+				e.appendNotice(turnID, fmt.Sprintf("Discarded %d queued message(s) because the turn did not complete; send them again if they still apply.", droppedLate))
+				e.mu.Lock()
+			}
+		}
+	}
+	// Anything queued now is either the kept queue or input submitted after
+	// the discard above (while the engine was still busy); both start a turn
+	// rather than being stranded in an idle engine, keeping the same idleDone
+	// channel open so WaitIdle never returns prematurely mid-handoff.
+	if !e.shuttingDown && len(e.steering) > 0 {
+		first := e.steering[0]
+		e.steering = e.steering[1:]
+		e.telemetry.SteeringQueued = len(e.steering)
+		idleCh := e.idleDone
+		if idleCh == nil {
+			idleCh = make(chan struct{})
+			e.idleDone = idleCh
+		}
+		// Install the next turn's cancel func now, so a Cancel pressed while it
+		// launches applies to it.
+		nextCtx, nextCancel := context.WithCancel(context.Background())
+		e.turnCancel = nextCancel
+		nextTurnID := e.turnCounter + 1
+		e.mu.Unlock()
+
+		if err := e.launchReservedTurn(nextCtx, nextCancel, nextTurnID, first.Text, first.Attachments, idleCh); err != nil {
+			e.recordError(e.currentTurnID(), e.activeStepID(), err)
+		}
+		return
+	}
+
+	if e.boardFlushTimer != nil {
+		e.boardFlushTimer.Stop()
+		e.boardFlushTimer = nil
+	}
+	e.busy = false
+	e.turnCancel = nil
+	doneCh := e.idleDone
+	e.idleDone = nil
+	e.telemetry.Busy = false
+	e.telemetry.WaitingForHuman = false
+	e.telemetry.Phase = "idle"
+	e.mu.Unlock()
+
 	e.emitTelemetry()
 	if doneCh != nil {
 		close(doneCh)
 	}
 }
 
+// drainSteering appends queued steering messages to the turn as user
+// messages. It reports whether any were saved.
 func (e *Engine) drainSteering(turnID int) bool {
 	e.mu.Lock()
 	if len(e.steering) == 0 {
@@ -2545,7 +2733,7 @@ func (e *Engine) drainSteering(turnID int) bool {
 			Role:  session.RoleUser,
 			Parts: parts,
 		}); err != nil {
-			e.recordError(turnID, stepID, fmt.Errorf("persist steering input: %w", err))
+			e.recordError(turnID, stepID, fmt.Errorf("could not save a queued message to the session log, so the model will not see it: %w", err))
 			continue
 		}
 		persisted++
@@ -2559,16 +2747,19 @@ func (e *Engine) drainSteering(turnID int) bool {
 	return persisted > 0
 }
 
-func (e *Engine) appendCanceledRemaining(turnID int, remaining []session.Item) {
-	e.appendSyntheticToolErrors(turnID, remaining, "Skipped: turn canceled by user.")
+func (e *Engine) appendCanceledRemaining(turnID int, remaining []pendingCall) {
+	e.appendSyntheticToolErrors(turnID, remaining, "Not run: the user canceled the turn.")
 }
 
-func (e *Engine) appendSyntheticToolErrors(turnID int, remaining []session.Item, msg string) {
-	for _, tc := range remaining {
+// appendSyntheticToolErrors pairs each call with an error result explaining
+// why it did not run.
+func (e *Engine) appendSyntheticToolErrors(turnID int, remaining []pendingCall, msg string) {
+	for _, call := range remaining {
 		_, _ = e.cfg.Store.AppendItem(turnID, e.activeStepID(), session.Item{
 			Kind:       session.KindToolResult,
-			CallID:     tc.CallID,
-			ToolName:   tc.ToolName,
+			CallID:     call.item.CallID,
+			CallSeq:    call.seq,
+			ToolName:   call.item.ToolName,
 			OutputText: msg,
 			IsError:    true,
 		})
@@ -2705,6 +2896,10 @@ func (e *Engine) cloneBoardLocked() *hitl.Board {
 func (e *Engine) emitBoard(flipped bool) {
 	e.emitMu.Lock()
 	e.mu.Lock()
+	if e.boardFlushTimer != nil {
+		e.boardFlushTimer.Stop()
+		e.boardFlushTimer = nil
+	}
 	bCopy := e.cloneBoardLocked()
 	turnID := e.turnCounter
 	stepID := e.board.ActiveStepID
@@ -2719,10 +2914,22 @@ func (e *Engine) emitBoard(flipped bool) {
 	e.emitMu.Unlock()
 }
 
+// emitBoardThrottled publishes the board at most once per
+// deltaBoardEmitMinGap. A skipped update schedules one trailing publish, so
+// the last change of a burst (such as a command's final output line before
+// it goes quiet) is never left unpublished.
 func (e *Engine) emitBoardThrottled() {
 	e.emitMu.Lock()
 	e.mu.Lock()
-	if time.Since(e.lastBoardEmit) < deltaBoardEmitMinGap {
+	if wait := deltaBoardEmitMinGap - time.Since(e.lastBoardEmit); wait > 0 {
+		if e.boardFlushTimer == nil {
+			e.boardFlushTimer = time.AfterFunc(wait, func() {
+				e.mu.Lock()
+				e.boardFlushTimer = nil
+				e.mu.Unlock()
+				e.emitBoard(false)
+			})
+		}
 		e.mu.Unlock()
 		e.emitMu.Unlock()
 		return
@@ -2784,12 +2991,18 @@ func (e *Engine) publishLocked(ev Event) {
 	e.mu.Lock()
 	subs := append([]*eventSubscriber(nil), e.subscribers...)
 	e.mu.Unlock()
+	if len(subs) == 0 {
+		return
+	}
+	// Make every copy before enqueueing anything: once the original is
+	// enqueued, its consumer may mutate it while a later copy is being made.
+	outs := make([]Event, len(subs))
+	outs[0] = ev
+	for i := 1; i < len(subs); i++ {
+		outs[i] = cloneEventForSubscriber(ev)
+	}
 	for i, sub := range subs {
-		out := ev
-		if i > 0 {
-			out = cloneEventForSubscriber(ev)
-		}
-		sub.enqueue(out)
+		sub.enqueue(outs[i])
 	}
 }
 
@@ -2802,34 +3015,55 @@ func oneLine(s string, max int) string {
 	return string(r[:max]) + "..."
 }
 
-func sniffMIME(path string, raw []byte) string {
-	detected := ""
-	if len(raw) > 0 {
-		detected = http.DetectContentType(raw)
-		if semi := strings.IndexByte(detected, ';'); semi >= 0 {
-			detected = strings.TrimSpace(detected[:semi])
+// DetectImage reports whether raw is a PNG, JPEG, GIF, or WebP image whose
+// header decodes, and returns its MIME type and dimensions. The content
+// decides, never the file name; SVG and other formats are not images here.
+func DetectImage(raw []byte) (mime string, cfg image.Config, ok bool) {
+	cfg, format, err := image.DecodeConfig(bytes.NewReader(raw))
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
+		return "", image.Config{}, false
+	}
+	switch format {
+	case "png":
+		mime = "image/png"
+	case "jpeg":
+		mime = "image/jpeg"
+	case "gif":
+		mime = "image/gif"
+	case "webp":
+		mime = "image/webp"
+	default:
+		return "", image.Config{}, false
+	}
+	return mime, cfg, true
+}
+
+// isPDFContent reports whether raw starts like a PDF file.
+func isPDFContent(raw []byte) bool {
+	return bytes.HasPrefix(raw, []byte("%PDF-"))
+}
+
+// ComposerAttachmentPart converts a file the user attached in the composer
+// into a message part. A PNG, JPEG, GIF, or WebP image is sent as an image.
+// Any other file (including PDFs) is sent only as a text reference to its
+// path, without its bytes, so the agent opens it with its own tools.
+func ComposerAttachmentPart(path string, raw []byte) session.ContentPart {
+	path = strings.TrimSpace(path)
+	if mime, _, ok := DetectImage(raw); ok {
+		name := "image"
+		if path != "" {
+			name = filepath.Base(path)
 		}
-		switch detected {
-		case "image/png", "image/jpeg", "image/gif", "image/webp", "application/pdf":
-			return detected
+		return session.ContentPart{
+			Kind:       session.PartImage,
+			MIMEType:   mime,
+			DataBase64: base64.StdEncoding.EncodeToString(raw),
+			Filename:   name,
 		}
 	}
-	switch strings.ToLower(filepath.Ext(path)) {
-	case ".png":
-		return "image/png"
-	case ".jpg", ".jpeg":
-		return "image/jpeg"
-	case ".webp":
-		return "image/webp"
-	case ".gif":
-		return "image/gif"
-	case ".pdf":
-		return "application/pdf"
-	case ".svg":
-		return "image/svg+xml"
+	if path == "" {
+		return session.ContentPart{Kind: session.PartText, Text: "[User attached a file, but its path was not available]"}
 	}
-	if detected != "" {
-		return detected
-	}
-	return "application/octet-stream"
+	// Filename only labels the attachment in the UI; the model sees the text.
+	return session.ContentPart{Kind: session.PartText, Text: fmt.Sprintf("[User attached file: %s]", path), Filename: filepath.Base(path)}
 }

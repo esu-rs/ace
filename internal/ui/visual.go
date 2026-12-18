@@ -7,12 +7,12 @@ import (
 	"math"
 	"reflect"
 	"sort"
-	"strconv"
 	"strings"
 
 	"gioui.org/f32"
 	"gioui.org/font"
 	"gioui.org/io/event"
+	"gioui.org/io/key"
 	"gioui.org/io/pointer"
 	"gioui.org/layout"
 	"gioui.org/op"
@@ -38,16 +38,20 @@ type panelRuntime struct {
 	editors     map[string]*widget.Editor
 	editorBinds map[string]string
 	graphs      map[string]*graphCamera
-}
 
-type graphCamera struct {
-	panX       float32
-	panY       float32
-	zoom       float32
-	dragging   bool
-	dragLast   f32.Point
-	dragMoved  bool
-	resetClick widget.Clickable
+	// editorSynced records, per editor, the text it last exchanged with its
+	// bound state key. An editor whose text differs from it holds an edit
+	// the user made, which is written to state; an editor whose text still
+	// matches it takes the state value instead. Tracking this per editor lets
+	// several text_inputs share one bind without overwriting each other.
+	editorSynced map[string]string
+
+	// editorOrder lists the editor keys laid out by the last completed layout
+	// pass, in layout order; passEditors accumulates the current pass. Only
+	// editors in editorOrder exist after a pass, so stale editors from an
+	// earlier tree shape can never write their text into state.
+	editorOrder []string
+	passEditors []string
 }
 
 func cloneSingleValue(v any) any {
@@ -85,11 +89,13 @@ func newPanelRuntime(initial map[string]any, computed map[string]string) *panelR
 		editors:     make(map[string]*widget.Editor),
 		editorBinds: make(map[string]string),
 		graphs:      make(map[string]*graphCamera),
+
+		editorSynced: make(map[string]string),
 	}
 }
 
 func (r *panelRuntime) notifyStateChanged(gtx layout.Context, env map[string]any) {
-	fresh := hitl.EvalComputed(r.state, r.computed)
+	fresh, _ := hitl.EvalComputed(r.state, r.computed)
 	for k := range env {
 		delete(env, k)
 	}
@@ -99,15 +105,73 @@ func (r *panelRuntime) notifyStateChanged(gtx layout.Context, env map[string]any
 	gtx.Execute(op.InvalidateCmd{})
 }
 
+// beginLayoutPass starts tracking which text editors the current layout of
+// the panel tree uses.
+func (r *panelRuntime) beginLayoutPass() {
+	r.passEditors = r.passEditors[:0]
+}
+
+// endLayoutPass drops editors that the pass did not lay out (for example
+// after an in-place panel update moved or removed a text_input) and records
+// the layout order used by syncEditorsToState.
+func (r *panelRuntime) endLayoutPass() {
+	live := make(map[string]bool, len(r.passEditors))
+	for _, k := range r.passEditors {
+		live[k] = true
+	}
+	for k := range r.editors {
+		if !live[k] {
+			delete(r.editors, k)
+			delete(r.editorBinds, k)
+			delete(r.editorSynced, k)
+		}
+	}
+	r.editorOrder = append(r.editorOrder[:0], r.passEditors...)
+}
+
+// syncEditorsToState writes edits not yet copied into state (see
+// pushEditor) for every editor laid out by the last layout pass, in layout
+// order, so when two inputs sharing a bind were both edited the later one
+// wins.
 func (r *panelRuntime) syncEditorsToState() {
-	for edKey, bind := range r.editorBinds {
+	for _, edKey := range r.editorOrder {
+		bind := r.editorBinds[edKey]
 		if bind == "" {
 			continue
 		}
 		if ed, ok := r.editors[edKey]; ok {
-			r.state[bind] = ed.Text()
+			r.pushEditor(edKey, ed, bind)
 		}
 	}
+}
+
+// pullEditor shows the bound state value in an editor that holds no edit of
+// its own, for example after another text_input with the same bind changed
+// it.
+func (r *panelRuntime) pullEditor(key string, ed *widget.Editor, bind string) {
+	s, ok := r.state[bind].(string)
+	if !ok || ed.Text() != r.editorSynced[key] || ed.Text() == s {
+		return
+	}
+	ed.SetText(s)
+	r.editorSynced[key] = s
+}
+
+// pushEditor writes an editor's text into its bound state key when the user
+// edited it since the last exchange, or when the key holds no string yet.
+// It reports whether state changed.
+func (r *panelRuntime) pushEditor(key string, ed *widget.Editor, bind string) bool {
+	text := ed.Text()
+	prev, isStr := r.state[bind].(string)
+	if text == r.editorSynced[key] && isStr {
+		return false
+	}
+	r.editorSynced[key] = text
+	if isStr && prev == text {
+		return false
+	}
+	r.state[bind] = text
+	return true
 }
 
 func (r *panelRuntime) slider(key string, initial float32) *widget.Float {
@@ -139,13 +203,26 @@ func (r *panelRuntime) click(key string) *widget.Clickable {
 
 func (r *panelRuntime) editor(key, bind, initial string) *widget.Editor {
 	r.editorBinds[key] = bind
+	if !containsString(r.passEditors, key) {
+		r.passEditors = append(r.passEditors, key)
+	}
 	if ed, ok := r.editors[key]; ok {
 		return ed
 	}
 	ed := &widget.Editor{SingleLine: true}
 	ed.SetText(initial)
 	r.editors[key] = ed
+	r.editorSynced[key] = initial
 	return ed
+}
+
+func containsString(list []string, s string) bool {
+	for _, v := range list {
+		if v == s {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *panelRuntime) graphCam(key string) *graphCamera {
@@ -157,6 +234,38 @@ func (r *panelRuntime) graphCam(key string) *graphCamera {
 	return g
 }
 
+// seedBindDefaults gives every control bind (and graph select_bind) that has
+// no state value yet a neutral default, so expressions referencing a bind key
+// evaluate before the user first touches the control.
+func seedBindDefaults(state map[string]any, n *hitl.UINode) {
+	if n.Bind != "" {
+		if _, ok := state[n.Bind]; !ok {
+			switch n.Type {
+			case "slider":
+				if !math.IsNaN(n.Min) && !math.IsInf(n.Min, 0) {
+					state[n.Bind] = n.Min
+				} else {
+					state[n.Bind] = 0.0
+				}
+			case "toggle":
+				state[n.Bind] = false
+			case "select", "text_input":
+				state[n.Bind] = ""
+			case "checkbox_group":
+				state[n.Bind] = []string{}
+			}
+		}
+	}
+	if n.Type == "graph" && n.Graph != nil && n.Graph.SelectBind != "" {
+		if _, ok := state[n.Graph.SelectBind]; !ok {
+			state[n.Graph.SelectBind] = ""
+		}
+	}
+	for i := range n.Children {
+		seedBindDefaults(state, &n.Children[i])
+	}
+}
+
 func (a *App) runtimeForPanel(scopeKey string, panel hitl.VisualPanel) *panelRuntime {
 	if scopeKey == "" {
 		scopeKey = panel.ID
@@ -164,6 +273,7 @@ func (a *App) runtimeForPanel(scopeKey string, panel hitl.VisualPanel) *panelRun
 	rt, ok := a.panelRuntimes[scopeKey]
 	if !ok {
 		rt = newPanelRuntime(panel.State, panel.Computed)
+		seedBindDefaults(rt.state, &panel.Root)
 		a.panelRuntimes[scopeKey] = rt
 		return rt
 	}
@@ -177,14 +287,18 @@ func (a *App) runtimeForPanel(scopeKey string, panel hitl.VisualPanel) *panelRun
 			if s, isStr := v.(string); isStr {
 				for edKey, bind := range rt.editorBinds {
 					if bind == k {
-						if ed, ok := rt.editors[edKey]; ok && ed.Text() != s {
-							ed.SetText(s)
+						if ed, ok := rt.editors[edKey]; ok {
+							if ed.Text() != s {
+								ed.SetText(s)
+							}
+							rt.editorSynced[edKey] = s
 						}
 					}
 				}
 			}
 		}
 	}
+	seedBindDefaults(rt.state, &panel.Root)
 	return rt
 }
 
@@ -195,7 +309,7 @@ func (a *App) runtimeForPanel(scopeKey string, panel hitl.VisualPanel) *panelRun
 // (which stay local to the UI).
 func (a *App) layoutVisualPanel(gtx layout.Context, scopeKey string, panel hitl.VisualPanel, embeddedInDecision bool) layout.Dimensions {
 	rt := a.runtimeForPanel(scopeKey, panel)
-	env := hitl.EvalComputed(rt.state, panel.Computed)
+	env, computeErr := hitl.EvalComputed(rt.state, panel.Computed)
 
 	badgeText, badgeFg, badgeBg := "EXPLORATORY • LOCAL ONLY", uiPalette.TextMuted, uiPalette.CardAlt
 	hintText := "Controls update this view locally; mention chosen values in your prompt to send them to ace."
@@ -204,6 +318,8 @@ func (a *App) layoutVisualPanel(gtx layout.Context, scopeKey string, panel hitl.
 		hintText = "Interactive control values and node selections here are included automatically when you submit this decision."
 	}
 
+	rt.beginLayoutPass()
+	defer rt.endLayoutPass()
 	return fillRoundedCard(gtx, uiPalette.Card, uiPalette.Border, unit.Dp(8), unit.Dp(12), func(gtx layout.Context) layout.Dimensions {
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
@@ -234,6 +350,15 @@ func (a *App) layoutVisualPanel(gtx layout.Context, scopeKey string, panel hitl.
 						lbl := material.Caption(a.th, hintText)
 						lbl.Color = uiPalette.TextMuted
 						lbl.TextSize = unit.Sp(12.5)
+						return layout.Inset{Top: unit.Dp(3)}.Layout(gtx, lbl.Layout)
+					}),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						if computeErr == nil {
+							return layout.Dimensions{}
+						}
+						lbl := material.Caption(a.th, "Computed values unavailable: "+strings.ReplaceAll(computeErr.Error(), "\n", "; "))
+						lbl.Color = uiPalette.Danger
+						lbl.MaxLines = 2
 						return layout.Inset{Top: unit.Dp(3)}.Layout(gtx, lbl.Layout)
 					}),
 				)
@@ -324,10 +449,7 @@ func (a *App) layoutUINode(gtx layout.Context, rt *panelRuntime, env map[string]
 		if node.Tone != "" {
 			borderCol = fg
 		}
-		valStr := resolveNodeValue(node.Value, env)
-		if node.Unit != "" {
-			valStr += " " + node.Unit
-		}
+		valStr := metricValueText(node, env)
 		return fillRoundedCard(gtx, uiPalette.Bg, borderCol, unit.Dp(6), unit.Dp(10), func(gtx layout.Context) layout.Dimensions {
 			return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
@@ -399,12 +521,50 @@ func (a *App) layoutUINode(gtx layout.Context, rt *panelRuntime, env map[string]
 	return layout.Dimensions{}
 }
 
+// metricValueText renders a metric node's value: the value text is shown
+// verbatim except for {{expr}} placeholders, which are evaluated; the unit,
+// if any, follows after a space.
+func metricValueText(node hitl.UINode, env map[string]any) string {
+	s := hitl.InterpolateTemplate(node.Value, env)
+	if node.Unit != "" {
+		s += " " + node.Unit
+	}
+	return s
+}
+
+// tableGrid returns the column count of a table node (the widest of the
+// header and every row) and its rows padded with empty cells to that count,
+// so short rows stay aligned with the header.
+func tableGrid(columns []string, rows [][]string) (int, [][]string) {
+	numCols := len(columns)
+	for _, r := range rows {
+		numCols = max(numCols, len(r))
+	}
+	padded := make([][]string, len(rows))
+	for i, r := range rows {
+		if len(r) == numCols {
+			padded[i] = r
+			continue
+		}
+		row := make([]string, numCols)
+		copy(row, r)
+		padded[i] = row
+	}
+	return numCols, padded
+}
+
 func (a *App) layoutTableNode(gtx layout.Context, env map[string]any, node hitl.UINode) layout.Dimensions {
+	numCols, gridRows := tableGrid(node.Columns, node.Rows)
+	if numCols == 0 {
+		return layout.Dimensions{}
+	}
 	var rows []layout.FlexChild
 	if len(node.Columns) > 0 {
+		header := make([]string, numCols)
+		copy(header, node.Columns)
 		rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			cols := make([]layout.FlexChild, len(node.Columns))
-			for i, col := range node.Columns {
+			cols := make([]layout.FlexChild, numCols)
+			for i, col := range header {
 				c := col
 				cols[i] = layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 					lbl := material.Caption(a.th, hitl.InterpolateTemplate(c, env))
@@ -417,7 +577,7 @@ func (a *App) layoutTableNode(gtx layout.Context, env map[string]any, node hitl.
 		}))
 		rows = append(rows, layout.Rigid(drawDividerH))
 	}
-	for rIdx, row := range node.Rows {
+	for rIdx, row := range gridRows {
 		r := row
 		alt := rIdx%2 == 1
 		rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
@@ -475,13 +635,32 @@ func safeNormRange(val, minV, maxV float64) float32 {
 }
 
 func lerpRange(minV, maxV, t float64) float64 {
-	if t <= 0 {
+	if math.IsNaN(t) || t <= 0 {
 		return minV
 	}
 	if t >= 1 {
 		return maxV
 	}
 	return (1-t)*minV + t*maxV
+}
+
+// snapSliderValue maps a normalized slider position in [0, 1] to a value in
+// [minV, maxV]. With a positive finite step the value snaps to the nearest
+// minV + k*step that does not exceed maxV.
+func snapSliderValue(norm float32, minV, maxV, step float64) float64 {
+	t := float64(norm)
+	if math.IsNaN(t) {
+		t = 0
+	}
+	val := lerpRange(minV, maxV, t)
+	if step > 0 && !math.IsNaN(step) && !math.IsInf(step, 0) {
+		steps := math.Round((val - minV) / step)
+		maxSteps := math.Floor((maxV-minV)/step + 1e-9)
+		if !math.IsNaN(steps) && !math.IsInf(maxSteps, 0) {
+			val = minV + math.Max(0, math.Min(steps, maxSteps))*step
+		}
+	}
+	return math.Max(minV, math.Min(val, maxV))
 }
 
 func (a *App) layoutSliderNode(gtx layout.Context, rt *panelRuntime, env map[string]any, path string, node hitl.UINode) layout.Dimensions {
@@ -508,19 +687,7 @@ func (a *App) layoutSliderNode(gtx layout.Context, rt *panelRuntime, env map[str
 	norm := safeNormRange(cur, minV, maxV)
 	sl := rt.slider(path+"."+node.Bind, norm)
 	if sl.Update(gtx) {
-		val := lerpRange(minV, maxV, float64(sl.Value))
-		if node.Step > 0 && !math.IsNaN(node.Step) && !math.IsInf(node.Step, 0) {
-			steps := math.Round((val - minV) / node.Step)
-			if !math.IsNaN(steps) && !math.IsInf(steps, 0) {
-				val = minV + steps*node.Step
-			}
-		}
-		if val < minV {
-			val = minV
-		}
-		if val > maxV {
-			val = maxV
-		}
+		val := snapSliderValue(sl.Value, minV, maxV, node.Step)
 		cur = val
 		norm = safeNormRange(cur, minV, maxV)
 		if node.Bind != "" {
@@ -751,7 +918,11 @@ func (a *App) layoutCheckboxGroupNode(gtx layout.Context, rt *panelRuntime, env 
 
 func (a *App) layoutTextInputNode(gtx layout.Context, rt *panelRuntime, env map[string]any, path string, node hitl.UINode) layout.Dimensions {
 	initText, _ := rt.state[node.Bind].(string)
-	ed := rt.editor(path+"."+node.Bind, node.Bind, initText)
+	edKey := path + "." + node.Bind
+	ed := rt.editor(edKey, node.Bind, initText)
+	if node.Bind != "" {
+		rt.pullEditor(edKey, ed, node.Bind)
+	}
 	dims := layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 			if node.Label == "" {
@@ -770,29 +941,267 @@ func (a *App) layoutTextInputNode(gtx layout.Context, rt *panelRuntime, env map[
 			})
 		}),
 	)
-	if node.Bind != "" {
-		newText := ed.Text()
-		prev, ok := rt.state[node.Bind].(string)
-		if !ok || prev != newText {
-			rt.state[node.Bind] = newText
-			rt.notifyStateChanged(gtx, env)
-		}
+	if node.Bind != "" && rt.pushEditor(edKey, ed, node.Bind) {
+		rt.notifyStateChanged(gtx, env)
 	}
 	return dims
 }
 
+const (
+	graphMinZoom float32 = 0.4
+	graphMaxZoom float32 = 2.5
+	// graphZoomPerScrollUnit makes one 120-unit mouse-wheel notch zoom by
+	// about 12% (ln(1.12)/120); trackpads that report many small deltas zoom
+	// proportionally to the distance scrolled.
+	graphZoomPerScrollUnit = 0.000944
+	// graphMaxScrollPerEvent caps the zoom applied by a single scroll event.
+	graphMaxScrollPerEvent = 600
+	// graphScrollClaim is the scroll range a graph claims while Ctrl is held
+	// over it, large enough to take any single event in full.
+	graphScrollClaim = 1 << 20
+	graphButtonZoom  = 1.25
+	// graphClickSlop is how far the pointer may travel between press and
+	// release for the gesture to count as a click rather than a pan.
+	graphClickSlop = unit.Dp(4)
+)
+
+// graphCamera is the pan/zoom state and pointer gesture tracker of one graph
+// viewport.
+//
+// Gio delivers a scroll event to every handler under the pointer, innermost
+// first; each handler takes the part of the delta its filter's ScrollRange
+// allows and passes the rest to the enclosing handlers, and the router fixes
+// the ranges from the filters registered in the previous frame. The graph
+// therefore only claims vertical scrolling while the pointer is over it and
+// Ctrl is known to be held (from the Ctrl key event, or from the modifiers of
+// an earlier pointer event), so plain wheel and trackpad scrolling reaches the
+// scrollable page around it. Otherwise it registers an empty range, which
+// still delivers a zero-delta event carrying the current modifiers.
+type graphCamera struct {
+	panX, panY float32
+	zoom       float32
+
+	pressed    bool
+	dragMoved  bool
+	pressPos   f32.Point
+	pressPan   f32.Point
+	hovered    bool
+	ctrlHeld   bool
+	viewCenter f32.Point
+
+	resetClick   widget.Clickable
+	zoomInClick  widget.Clickable
+	zoomOutClick widget.Clickable
+}
+
+// zoomArmed reports whether the camera claims scroll events for zooming.
+func (c *graphCamera) zoomArmed() bool {
+	return c.hovered && c.ctrlHeld
+}
+
+// graphZoomFactor converts a vertical scroll delta into a multiplicative
+// zoom factor: scrolling up (negative delta) zooms in.
+func graphZoomFactor(scrollY float32) float32 {
+	d := math.Max(-graphMaxScrollPerEvent, math.Min(float64(scrollY), graphMaxScrollPerEvent))
+	return float32(math.Exp(-d * graphZoomPerScrollUnit))
+}
+
+// zoomAround multiplies the zoom by factor (clamped to the zoom limits) while
+// keeping the viewport point anchor fixed on screen. It reports whether the
+// zoom changed.
+func (c *graphCamera) zoomAround(factor float32, anchor f32.Point) bool {
+	if c.zoom <= 0 ||
+		math.IsNaN(float64(factor)) || math.IsInf(float64(factor), 0) || factor <= 0 ||
+		math.IsNaN(float64(anchor.X)) || math.IsNaN(float64(anchor.Y)) {
+		return false
+	}
+	next := c.zoom * factor
+	if next < graphMinZoom {
+		next = graphMinZoom
+	}
+	if next > graphMaxZoom {
+		next = graphMaxZoom
+	}
+	if next == c.zoom {
+		return false
+	}
+	ratio := next / c.zoom
+	c.panX = anchor.X - (anchor.X-c.panX)*ratio
+	c.panY = anchor.Y - (anchor.Y-c.panY)*ratio
+	c.zoom = next
+	return true
+}
+
+func (c *graphCamera) reset() {
+	c.panX, c.panY, c.zoom = 0, 0, 1
+}
+
+// update drains the viewport's key and pointer events, applying pans and
+// zooms, and returns the viewport-local position of a completed click, if
+// any. A press becomes a pan once the pointer has moved more than
+// graphClickSlop from where it went down; only presses released within that
+// distance count as clicks.
+func (c *graphCamera) update(gtx layout.Context) (f32.Point, bool) {
+	armed, hovered := c.zoomArmed(), c.hovered
+	var click f32.Point
+	clicked := false
+	if c.hovered {
+		for {
+			ev, ok := gtx.Event(key.Filter{
+				Name:     key.NameCtrl,
+				Optional: key.ModCtrl | key.ModShift | key.ModAlt | key.ModSuper | key.ModCommand,
+			})
+			if !ok {
+				break
+			}
+			if ke, ok := ev.(key.Event); ok {
+				c.ctrlHeld = ke.State == key.Press
+			}
+		}
+	}
+	scrollY := pointer.ScrollRange{}
+	if c.zoomArmed() {
+		scrollY = pointer.ScrollRange{Min: -graphScrollClaim, Max: graphScrollClaim}
+	}
+	slop := float32(gtx.Dp(graphClickSlop))
+	for {
+		ev, ok := gtx.Event(pointer.Filter{
+			Target:  c,
+			Kinds:   pointer.Press | pointer.Drag | pointer.Release | pointer.Cancel | pointer.Enter | pointer.Leave | pointer.Scroll,
+			ScrollY: scrollY,
+		})
+		if !ok {
+			break
+		}
+		pe, ok := ev.(pointer.Event)
+		if !ok {
+			continue
+		}
+		switch pe.Kind {
+		case pointer.Enter:
+			c.hovered = true
+			c.ctrlHeld = pe.Modifiers.Contain(key.ModCtrl)
+		case pointer.Leave:
+			c.hovered = false
+		case pointer.Press:
+			c.ctrlHeld = pe.Modifiers.Contain(key.ModCtrl)
+			c.pressed = true
+			c.dragMoved = false
+			c.pressPos = pe.Position
+			c.pressPan = f32.Pt(c.panX, c.panY)
+		case pointer.Drag:
+			if !c.pressed {
+				break
+			}
+			delta := pe.Position.Sub(c.pressPos)
+			if !c.dragMoved && float32(math.Hypot(float64(delta.X), float64(delta.Y))) > slop {
+				c.dragMoved = true
+			}
+			if c.dragMoved {
+				c.panX = c.pressPan.X + delta.X
+				c.panY = c.pressPan.Y + delta.Y
+				gtx.Execute(op.InvalidateCmd{})
+			}
+		case pointer.Release:
+			if c.pressed && !c.dragMoved {
+				click, clicked = pe.Position, true
+			}
+			c.pressed = false
+			c.dragMoved = false
+		case pointer.Cancel:
+			c.pressed = false
+			c.dragMoved = false
+		case pointer.Scroll:
+			c.ctrlHeld = pe.Modifiers.Contain(key.ModCtrl)
+			if c.ctrlHeld && pe.Scroll.Y != 0 && c.zoomAround(graphZoomFactor(pe.Scroll.Y), pe.Position) {
+				gtx.Execute(op.InvalidateCmd{})
+			}
+		}
+	}
+	if c.zoomArmed() != armed || c.hovered != hovered {
+		// Lay out again so the Ctrl key filter and the scroll range match the
+		// new state before the next key or wheel event is routed.
+		gtx.Execute(op.InvalidateCmd{})
+	}
+	return click, clicked
+}
+
 // layoutGraphNode renders an auto-laid-out flowchart/DAG using Gio's GPU vector
-// paths (clip.Path, clip.Stroke, op.Affine) with smooth pan, zoom, and click selection.
+// paths (clip.Path, clip.Stroke, op.Affine) with drag panning, Ctrl+scroll and
+// button zooming, and click selection.
 func (a *App) layoutGraphNode(gtx layout.Context, rt *panelRuntime, env map[string]any, path string, spec *hitl.GraphSpec) layout.Dimensions {
 	if spec == nil || len(spec.Nodes) == 0 {
 		return layout.Dimensions{}
 	}
 	cam := rt.graphCam(path)
 	if cam.resetClick.Clicked(gtx) {
-		cam.panX, cam.panY, cam.zoom = 0, 0, 1.0
+		cam.reset()
+		gtx.Execute(op.InvalidateCmd{})
+	}
+	if cam.zoomInClick.Clicked(gtx) && cam.zoomAround(graphButtonZoom, cam.viewCenter) {
+		gtx.Execute(op.InvalidateCmd{})
+	}
+	if cam.zoomOutClick.Clicked(gtx) && cam.zoomAround(1/graphButtonZoom, cam.viewCenter) {
 		gtx.Execute(op.InvalidateCmd{})
 	}
 
+	hint := "drag to pan, Ctrl+scroll or +/− to zoom"
+	if spec.SelectBind != "" {
+		hint += ", click a node to select"
+	}
+	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			return layout.Flex{Axis: layout.Horizontal, Spacing: layout.SpaceBetween, Alignment: layout.Middle}.Layout(gtx,
+				layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+					lbl := material.Caption(a.th, fmt.Sprintf("Flowchart (%d nodes) — %s", len(spec.Nodes), hint))
+					lbl.Color = uiPalette.TextMuted
+					return lbl.Layout(gtx)
+				}),
+				layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return drawActionButton(gtx, a.th, &cam.zoomOutClick, "−", uiPalette.Text, uiPalette.Bg)
+				}),
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					lbl := material.Caption(a.th, fmt.Sprintf("%d%%", int(math.Round(float64(cam.zoom)*100))))
+					lbl.Color = uiPalette.TextMuted
+					lbl.Font.Typeface = fonts.MonoTypeface
+					return layout.Inset{Left: unit.Dp(6), Right: unit.Dp(6)}.Layout(gtx, lbl.Layout)
+				}),
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return drawActionButton(gtx, a.th, &cam.zoomInClick, "+", uiPalette.Text, uiPalette.Bg)
+				}),
+				layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return drawActionButton(gtx, a.th, &cam.resetClick, "Reset view", uiPalette.Text, uiPalette.Bg)
+				}),
+			)
+		}),
+		layout.Rigid(layout.Spacer{Height: unit.Dp(4)}.Layout),
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			return a.layoutGraphViewport(gtx, rt, env, cam, spec)
+		}),
+	)
+}
+
+// graphNodeAt returns the node whose box contains the viewport-local point
+// p under the camera's pan and zoom.
+func graphNodeAt(lay hitl.GraphLayout, cam *graphCamera, dpr float32, p f32.Point) (hitl.LayoutNode, bool) {
+	effZoom := cam.zoom * dpr
+	if effZoom <= 0 {
+		return hitl.LayoutNode{}, false
+	}
+	gx := (p.X - cam.panX) / effZoom
+	gy := (p.Y - cam.panY) / effZoom
+	for _, ln := range lay.Nodes {
+		if gx >= ln.X && gx <= ln.X+ln.W && gy >= ln.Y && gy <= ln.Y+ln.H {
+			return ln, true
+		}
+	}
+	return hitl.LayoutNode{}, false
+}
+
+// layoutGraphViewport draws the graph canvas and handles its pointer input.
+func (a *App) layoutGraphViewport(gtx layout.Context, rt *panelRuntime, env map[string]any, cam *graphCamera, spec *hitl.GraphSpec) layout.Dimensions {
 	lay := hitl.ComputeGraphLayout(spec)
 	dpr := gtx.Metric.PxPerDp
 	if dpr <= 0 {
@@ -807,207 +1216,125 @@ func (a *App) layoutGraphNode(gtx layout.Context, rt *panelRuntime, env map[stri
 	if size.X <= 0 || size.Y <= 0 {
 		return layout.Dimensions{}
 	}
+	cam.viewCenter = f32.Pt(float32(size.X)/2, float32(size.Y)/2)
+
+	areaClip := clip.UniformRRect(image.Rect(0, 0, size.X, size.Y), gtx.Dp(unit.Dp(6))).Push(gtx.Ops)
+	paint.Fill(gtx.Ops, uiPalette.Bg)
+
+	event.Op(gtx.Ops, cam)
+	if pos, clicked := cam.update(gtx); clicked && spec.SelectBind != "" {
+		if ln, ok := graphNodeAt(lay, cam, dpr, pos); ok && rt.state[spec.SelectBind] != ln.Node.ID {
+			rt.state[spec.SelectBind] = ln.Node.ID
+			rt.notifyStateChanged(gtx, env)
+		}
+	}
 	effZoom := cam.zoom * dpr
 
-	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			return layout.Flex{Axis: layout.Horizontal, Spacing: layout.SpaceBetween, Alignment: layout.Middle}.Layout(gtx,
-				layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-					lbl := material.Caption(a.th, fmt.Sprintf("Flowchart (%d nodes) — drag to pan, scroll to zoom, click node to select", len(spec.Nodes)))
-					lbl.Color = uiPalette.TextMuted
-					return lbl.Layout(gtx)
-				}),
-				layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
-				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					return drawActionButton(gtx, a.th, &cam.resetClick, "Reset view", uiPalette.Text, uiPalette.Bg)
-				}),
-			)
-		}),
-		layout.Rigid(layout.Spacer{Height: unit.Dp(4)}.Layout),
-		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			areaClip := clip.UniformRRect(image.Rect(0, 0, size.X, size.Y), gtx.Dp(unit.Dp(6))).Push(gtx.Ops)
-			paint.Fill(gtx.Ops, uiPalette.Bg)
+	// Apply unified affine transform (HiDPI scale + zoom + pan).
+	// Child text inside this transform uses 1x metric so boxes and labels scale together cleanly.
+	aff := f32.AffineId().Scale(f32.Pt(0, 0), f32.Pt(effZoom, effZoom)).Offset(f32.Pt(cam.panX, cam.panY))
+	tr := op.Affine(aff).Push(gtx.Ops)
+	graphGtx := gtx
+	graphGtx.Metric = unit.Metric{PxPerDp: 1, PxPerSp: 1}
 
-			// Register pointer hit area for pan, zoom, and node selection.
-			event.Op(gtx.Ops, cam)
-			for {
-				ev, ok := gtx.Event(pointer.Filter{
-					Target:  cam,
-					Kinds:   pointer.Press | pointer.Drag | pointer.Release | pointer.Cancel | pointer.Scroll,
-					ScrollX: pointer.ScrollRange{Min: -500, Max: 500},
-					ScrollY: pointer.ScrollRange{Min: -500, Max: 500},
-				})
-				if !ok {
-					break
-				}
-				pe, ok := ev.(pointer.Event)
-				if !ok {
-					continue
-				}
-				switch pe.Kind {
-				case pointer.Press:
-					cam.dragging = true
-					cam.dragMoved = false
-					cam.dragLast = pe.Position
-				case pointer.Drag:
-					if cam.dragging {
-						dx := pe.Position.X - cam.dragLast.X
-						dy := pe.Position.Y - cam.dragLast.Y
-						if math.Abs(float64(dx))+math.Abs(float64(dy)) > 2 {
-							cam.dragMoved = true
-						}
-						cam.panX += dx
-						cam.panY += dy
-						cam.dragLast = pe.Position
-						gtx.Execute(op.InvalidateCmd{})
-					}
-				case pointer.Release:
-					if cam.dragging && !cam.dragMoved && spec.SelectBind != "" {
-						// Inverse transform physical pointer coordinate into logical graph space.
-						gx := (pe.Position.X - cam.panX) / effZoom
-						gy := (pe.Position.Y - cam.panY) / effZoom
-						for _, ln := range lay.Nodes {
-							if gx >= ln.X && gx <= ln.X+ln.W && gy >= ln.Y && gy <= ln.Y+ln.H {
-								if rt.state[spec.SelectBind] != ln.Node.ID {
-									rt.state[spec.SelectBind] = ln.Node.ID
-									rt.notifyStateChanged(gtx, env)
-								}
-								break
-							}
-						}
-					}
-					cam.dragging = false
-				case pointer.Cancel:
-					cam.dragging = false
-				case pointer.Scroll:
-					factor := float32(1.0)
-					if pe.Scroll.Y < 0 {
-						factor = 1.12
-					} else if pe.Scroll.Y > 0 {
-						factor = 0.89
-					}
-					nextZoom := cam.zoom * factor
-					if nextZoom < 0.4 {
-						nextZoom = 0.4
-					}
-					if nextZoom > 2.5 {
-						nextZoom = 2.5
-					}
-					if cam.zoom != nextZoom {
-						cam.zoom = nextZoom
-						gtx.Execute(op.InvalidateCmd{})
-					}
-				}
+	selectedID, _ := rt.state[spec.SelectBind].(string)
+	// Draw cubic Bézier edges + arrowheads.
+	for _, le := range lay.Edges {
+		edgeCol := uiPalette.GraphEdge
+		strokeW := float32(1.8)
+		if le.Edge.Highlight != "" {
+			if v, err := hitl.EvalExpr(le.Edge.Highlight, env); err == nil && hitl.Truthy(v) {
+				edgeCol = uiPalette.Accent
+				strokeW = 2.8
 			}
+		}
+		if selectedID != "" && (le.Edge.From == selectedID || le.Edge.To == selectedID) {
+			edgeCol = uiPalette.Accent
+			strokeW = 2.6
+		}
 
-			// Apply unified affine transform (HiDPI scale + zoom + pan).
-			// Child text inside this transform uses 1x metric so boxes and labels scale together cleanly.
-			aff := f32.AffineId().Scale(f32.Pt(0, 0), f32.Pt(effZoom, effZoom)).Offset(f32.Pt(cam.panX, cam.panY))
-			tr := op.Affine(aff).Push(gtx.Ops)
-			graphGtx := gtx
-			graphGtx.Metric = unit.Metric{PxPerDp: 1, PxPerSp: 1}
+		if le.Edge.Dashed {
+			drawDashedCubic(gtx.Ops, f32.Pt(le.X0, le.Y0), f32.Pt(le.CX1, le.CY1), f32.Pt(le.CX2, le.CY2), f32.Pt(le.X1, le.Y1), edgeCol, strokeW)
+		} else {
+			var p clip.Path
+			p.Begin(gtx.Ops)
+			p.MoveTo(f32.Pt(le.X0, le.Y0))
+			p.CubeTo(f32.Pt(le.CX1, le.CY1), f32.Pt(le.CX2, le.CY2), f32.Pt(le.X1, le.Y1))
+			paint.FillShape(gtx.Ops, edgeCol, clip.Stroke{Path: p.End(), Width: strokeW}.Op())
+		}
 
-			selectedID, _ := rt.state[spec.SelectBind].(string)
+		// Draw clean directional arrowhead at (X1, Y1).
+		drawArrowHead(gtx.Ops, f32.Pt(le.CX2, le.CY2), f32.Pt(le.X1, le.Y1), edgeCol)
 
-			// Draw cubic Bézier edges + arrowheads.
-			for _, le := range lay.Edges {
-				edgeCol := uiPalette.GraphEdge
-				strokeW := float32(1.8)
-				if le.Edge.Highlight != "" {
-					if v, err := hitl.EvalExpr(le.Edge.Highlight, env); err == nil && truthy(v) {
-						edgeCol = uiPalette.Accent
-						strokeW = 2.8
-					}
-				}
-				if selectedID != "" && (le.Edge.From == selectedID || le.Edge.To == selectedID) {
-					edgeCol = uiPalette.Accent
-					strokeW = 2.6
-				}
+		if le.Edge.Label != "" {
+			lblOff := op.Offset(image.Pt(int(le.LabelX)-24, int(le.LabelY)-8)).Push(gtx.Ops)
+			lGtx := graphGtx
+			lGtx.Constraints = layout.Constraints{Max: image.Pt(110, 20)}
+			lbl := material.Caption(a.th, hitl.InterpolateTemplate(le.Edge.Label, env))
+			lbl.Color = uiPalette.TextMuted
+			lbl.TextSize = unit.Sp(11.5)
+			lbl.Layout(lGtx)
+			lblOff.Pop()
+		}
+	}
 
-				if le.Edge.Dashed {
-					drawDashedCubic(gtx.Ops, f32.Pt(le.X0, le.Y0), f32.Pt(le.CX1, le.CY1), f32.Pt(le.CX2, le.CY2), f32.Pt(le.X1, le.Y1), edgeCol, strokeW)
-				} else {
-					var p clip.Path
-					p.Begin(gtx.Ops)
-					p.MoveTo(f32.Pt(le.X0, le.Y0))
-					p.CubeTo(f32.Pt(le.CX1, le.CY1), f32.Pt(le.CX2, le.CY2), f32.Pt(le.X1, le.Y1))
-					paint.FillShape(gtx.Ops, edgeCol, clip.Stroke{Path: p.End(), Width: strokeW}.Op())
-				}
-
-				// Draw clean directional arrowhead at (X1, Y1).
-				drawArrowHead(gtx.Ops, f32.Pt(le.CX2, le.CY2), f32.Pt(le.X1, le.Y1), edgeCol)
-
-				if le.Edge.Label != "" {
-					lblOff := op.Offset(image.Pt(int(le.LabelX)-24, int(le.LabelY)-8)).Push(gtx.Ops)
-					lGtx := graphGtx
-					lGtx.Constraints = layout.Constraints{Max: image.Pt(110, 20)}
-					lbl := material.Caption(a.th, hitl.InterpolateTemplate(le.Edge.Label, env))
-					lbl.Color = uiPalette.TextMuted
-					lbl.TextSize = unit.Sp(11.5)
-					lbl.Layout(lGtx)
-					lblOff.Pop()
-				}
+	// Draw node boxes.
+	for _, ln := range lay.Nodes {
+		fg, bg := toneColors(ln.Node.Tone)
+		if ln.Node.Tone == "" {
+			fg, bg = uiPalette.Text, uiPalette.Card
+		}
+		borderCol := uiPalette.Border
+		borderW := float32(1.4)
+		if ln.Node.Highlight != "" {
+			if v, err := hitl.EvalExpr(ln.Node.Highlight, env); err == nil && hitl.Truthy(v) {
+				borderCol = uiPalette.Warn
+				borderW = 2.4
 			}
+		}
+		if selectedID != "" && ln.Node.ID == selectedID {
+			borderCol = uiPalette.Accent
+			borderW = 2.6
+		}
 
-			// Draw node boxes.
-			for _, ln := range lay.Nodes {
-				fg, bg := toneColors(ln.Node.Tone)
-				if ln.Node.Tone == "" {
-					fg, bg = uiPalette.Text, uiPalette.Card
+		rect := image.Rect(int(ln.X), int(ln.Y), int(ln.X+ln.W), int(ln.Y+ln.H))
+		rr := clip.UniformRRect(rect, 8)
+		paint.FillShape(gtx.Ops, bg, rr.Op(gtx.Ops))
+		paint.FillShape(gtx.Ops, borderCol, clip.Stroke{Path: rr.Path(gtx.Ops), Width: borderW}.Op())
+
+		off := op.Offset(image.Pt(int(ln.X)+8, int(ln.Y)+7)).Push(gtx.Ops)
+		nGtx := graphGtx
+		nGtx.Constraints = layout.Constraints{Max: image.Pt(int(ln.W)-16, int(ln.H)-12)}
+		layout.Flex{Axis: layout.Vertical}.Layout(nGtx,
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				lbl := material.Caption(a.th, hitl.InterpolateTemplate(ln.Node.Label, env))
+				lbl.Color = fg
+				lbl.Font.Weight = font.Bold
+				lbl.TextSize = unit.Sp(12.5)
+				lbl.MaxLines = 1
+				return lbl.Layout(gtx)
+			}),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				if ln.Node.Subtitle == "" {
+					return layout.Dimensions{}
 				}
-				borderCol := uiPalette.Border
-				borderW := float32(1.4)
-				if ln.Node.Highlight != "" {
-					if v, err := hitl.EvalExpr(ln.Node.Highlight, env); err == nil && truthy(v) {
-						borderCol = uiPalette.Warn
-						borderW = 2.4
-					}
-				}
-				if selectedID != "" && ln.Node.ID == selectedID {
-					borderCol = uiPalette.Accent
-					borderW = 2.6
-				}
+				lbl := material.Caption(a.th, hitl.InterpolateTemplate(ln.Node.Subtitle, env))
+				lbl.Color = uiPalette.TextMuted
+				lbl.TextSize = unit.Sp(11.5)
+				lbl.MaxLines = 1
+				return lbl.Layout(gtx)
+			}),
+		)
+		off.Pop()
+	}
 
-				rect := image.Rect(int(ln.X), int(ln.Y), int(ln.X+ln.W), int(ln.Y+ln.H))
-				rr := clip.UniformRRect(rect, 8)
-				paint.FillShape(gtx.Ops, bg, rr.Op(gtx.Ops))
-				paint.FillShape(gtx.Ops, borderCol, clip.Stroke{Path: rr.Path(gtx.Ops), Width: borderW}.Op())
+	tr.Pop()
+	areaClip.Pop()
 
-				off := op.Offset(image.Pt(int(ln.X)+8, int(ln.Y)+7)).Push(gtx.Ops)
-				nGtx := graphGtx
-				nGtx.Constraints = layout.Constraints{Max: image.Pt(int(ln.W)-16, int(ln.H)-12)}
-				layout.Flex{Axis: layout.Vertical}.Layout(nGtx,
-					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						lbl := material.Caption(a.th, hitl.InterpolateTemplate(ln.Node.Label, env))
-						lbl.Color = fg
-						lbl.Font.Weight = font.Bold
-						lbl.TextSize = unit.Sp(12.5)
-						lbl.MaxLines = 1
-						return lbl.Layout(gtx)
-					}),
-					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						if ln.Node.Subtitle == "" {
-							return layout.Dimensions{}
-						}
-						lbl := material.Caption(a.th, hitl.InterpolateTemplate(ln.Node.Subtitle, env))
-						lbl.Color = uiPalette.TextMuted
-						lbl.TextSize = unit.Sp(11.5)
-						lbl.MaxLines = 1
-						return lbl.Layout(gtx)
-					}),
-				)
-				off.Pop()
-			}
-
-			tr.Pop()
-			areaClip.Pop()
-
-			// Outer border.
-			outerRR := clip.UniformRRect(image.Rect(0, 0, size.X, size.Y), gtx.Dp(unit.Dp(6)))
-			paint.FillShape(gtx.Ops, uiPalette.Border, clip.Stroke{Path: outerRR.Path(gtx.Ops), Width: 1}.Op())
-			return layout.Dimensions{Size: size}
-		}),
-	)
+	// Outer border.
+	outerRR := clip.UniformRRect(image.Rect(0, 0, size.X, size.Y), gtx.Dp(unit.Dp(6)))
+	paint.FillShape(gtx.Ops, uiPalette.Border, clip.Stroke{Path: outerRR.Path(gtx.Ops), Width: 1}.Op())
+	return layout.Dimensions{Size: size}
 }
 
 func drawDashedCubic(ops *op.Ops, p0, c1, c2, p1 f32.Point, col color.NRGBA, width float32) {
@@ -1057,95 +1384,179 @@ func drawArrowHead(ops *op.Ops, from, to f32.Point, col color.NRGBA) {
 	paint.FillShape(ops, col, clip.Outline{Path: p.End()}.Op())
 }
 
+// plotSeriesData is one resolved plot series: its finite points in x order
+// of evaluation, with gapBefore[i] marking points that follow a skipped
+// (non-finite or failed) formula sample, where a line must not be drawn.
+type plotSeriesData struct {
+	name      string
+	col       color.NRGBA
+	points    []hitl.PlotPoint
+	gapBefore []bool
+}
+
+// resolvePlotSeries evaluates formula series and filters static points.
+// Samples whose formula fails or is not a finite number are skipped and
+// leave a gap.
+func resolvePlotSeries(spec *hitl.PlotSpec, env map[string]any, palette []color.NRGBA) []plotSeriesData {
+	out := make([]plotSeriesData, 0, len(spec.Series))
+	var localEnv map[string]any
+	for si, s := range spec.Series {
+		sd := plotSeriesData{name: s.Name, col: palette[si%len(palette)]}
+		if c, set, visible := parseColor(s.Color); set && visible {
+			sd.col = c
+		}
+		gap := false
+		add := func(pt hitl.PlotPoint) {
+			sd.points = append(sd.points, pt)
+			sd.gapBefore = append(sd.gapBefore, gap)
+			gap = false
+		}
+		if strings.TrimSpace(s.Formula) != "" {
+			samples := s.Samples
+			if samples < 2 {
+				samples = hitl.DefaultPlotSamples
+			}
+			samples = min(samples, hitl.MaxPlotSamples)
+			x0, x1 := spec.XMin, spec.XMax
+			if math.IsNaN(x0) || math.IsInf(x0, 0) || math.IsNaN(x1) || math.IsInf(x1, 0) || x1 <= x0 {
+				x0, x1 = 0, 10
+			}
+			if localEnv == nil {
+				localEnv = make(map[string]any, len(env)+1)
+				for k, v := range env {
+					localEnv[k] = v
+				}
+			}
+			for i := 0; i < samples; i++ {
+				x := lerpRange(x0, x1, float64(i)/float64(samples-1))
+				localEnv["x"] = x
+				if y, err := hitl.EvalNumber(s.Formula, localEnv); err == nil {
+					add(hitl.PlotPoint{X: x, Y: y})
+				} else {
+					gap = true
+				}
+			}
+		} else {
+			for _, pt := range s.Points {
+				if isFiniteF(pt.X) && isFiniteF(pt.Y) {
+					add(pt)
+				} else {
+					gap = true
+				}
+			}
+		}
+		out = append(out, sd)
+	}
+	return out
+}
+
+func isFiniteF(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0)
+}
+
+// barSlot returns the smallest distance between distinct x values across all
+// series, or 1 when there is at most one distinct x. A bar plot gives each
+// x position one slot of this width.
+func barSlot(series []plotSeriesData) float64 {
+	var xs []float64
+	for _, s := range series {
+		for _, pt := range s.points {
+			xs = append(xs, pt.X)
+		}
+	}
+	sort.Float64s(xs)
+	slot := math.Inf(1)
+	for i := 1; i < len(xs); i++ {
+		if d := xs[i] - xs[i-1]; d > 0 && d < slot {
+			slot = d
+		}
+	}
+	if math.IsInf(slot, 1) {
+		return 1
+	}
+	return slot
+}
+
+// barGroupLayout splits a slot of slotPx pixels into side-by-side bars, one
+// per bar series, filling 80% of the slot. It returns the bar width and the
+// center offset of each series' bar relative to the slot center.
+func barGroupLayout(slotPx float32, nSeries int) (float32, []float32) {
+	if nSeries <= 0 {
+		return 0, nil
+	}
+	if math.IsNaN(float64(slotPx)) || math.IsInf(float64(slotPx), 0) || slotPx <= 0 {
+		slotPx = float32(nSeries)
+	}
+	groupW := slotPx * 0.8
+	barW := groupW / float32(nSeries)
+	if barW < 1 {
+		barW = 1
+		groupW = float32(nSeries)
+	}
+	offsets := make([]float32, nSeries)
+	for i := range offsets {
+		offsets[i] = -groupW/2 + barW*(float32(i)+0.5)
+	}
+	return barW, offsets
+}
+
+// ensureDistinctBounds guarantees hi > lo in float64 even at large magnitudes
+// (|lo| >= 2^53) where lo+1 rounds back to lo.
+func ensureDistinctBounds(lo, hi float64) (float64, float64) {
+	if hi > lo && !math.IsInf(hi-lo, 0) {
+		return lo, hi
+	}
+	pad := math.Max(1.0, math.Abs(lo)*1e-12)
+	hi = lo + pad
+	if hi <= lo {
+		hi = math.Nextafter(lo, math.Inf(1))
+	}
+	return lo, hi
+}
+
 // layoutPlotNode renders 2D line, bar, or scatter tradeoff plots directly via
 // Gio GPU paths, re-evaluating formula series live as knobs move.
 func (a *App) layoutPlotNode(gtx layout.Context, env map[string]any, spec *hitl.PlotSpec) layout.Dimensions {
 	if spec == nil || len(spec.Series) == 0 {
 		return layout.Dimensions{}
 	}
-
-	type resolvedSeries struct {
-		name   string
-		col    color.NRGBA
-		points []hitl.PlotPoint
-	}
 	seriesColors := []color.NRGBA{uiPalette.Accent, uiPalette.Good, uiPalette.Warn, uiPalette.Violet, uiPalette.Danger}
+	allSeries := resolvePlotSeries(spec, env, seriesColors)
 
-	var allSeries []resolvedSeries
 	minX, maxX := math.Inf(1), math.Inf(-1)
 	minY, maxY := math.Inf(1), math.Inf(-1)
-
-	for si, s := range spec.Series {
-		col := seriesColors[si%len(seriesColors)]
-		if c, ok := parseColor(s.Color); ok {
-			col = c
+	for _, s := range allSeries {
+		for _, pt := range s.points {
+			minX, maxX = math.Min(minX, pt.X), math.Max(maxX, pt.X)
+			minY, maxY = math.Min(minY, pt.Y), math.Max(maxY, pt.Y)
 		}
-		var pts []hitl.PlotPoint
-		if s.Formula != "" {
-			samples := s.Samples
-			if samples <= 1 {
-				samples = 48
-			}
-			if samples > 1000 {
-				samples = 1000
-			}
-			x0, x1 := spec.XMin, spec.XMax
-			if math.IsNaN(x0) || math.IsInf(x0, 0) || math.IsNaN(x1) || math.IsInf(x1, 0) || x1 <= x0 {
-				x0, x1 = 0, 10
-			}
-			localEnv := make(map[string]any, len(env)+1)
-			for k, v := range env {
-				localEnv[k] = v
-			}
-			for i := 0; i < samples; i++ {
-				t := float64(i) / float64(samples-1)
-				x := lerpRange(x0, x1, t)
-				localEnv["x"] = x
-				if y, err := hitl.EvalNumber(s.Formula, localEnv); err == nil && !math.IsNaN(y) && !math.IsInf(y, 0) {
-					pts = append(pts, hitl.PlotPoint{X: x, Y: y})
-				}
-			}
-		} else {
-			for _, pt := range s.Points {
-				if !math.IsNaN(pt.X) && !math.IsInf(pt.X, 0) && !math.IsNaN(pt.Y) && !math.IsInf(pt.Y, 0) {
-					pts = append(pts, pt)
-				}
-			}
-		}
-		for _, pt := range pts {
-			if pt.X < minX {
-				minX = pt.X
-			}
-			if pt.X > maxX {
-				maxX = pt.X
-			}
-			if pt.Y < minY {
-				minY = pt.Y
-			}
-			if pt.Y > maxY {
-				maxY = pt.Y
-			}
-		}
-		allSeries = append(allSeries, resolvedSeries{name: s.Name, col: col, points: pts})
 	}
 	if math.IsInf(minX, 1) || math.IsInf(minY, 1) {
 		return layout.Dimensions{}
 	}
 	kind := strings.ToLower(spec.Kind)
+	dataMinX, dataMaxX := minX, maxX
+	slot := 0.0
 	if kind == "bar" {
-		if minY > 0 {
-			minY = 0
+		minY, maxY = math.Min(minY, 0), math.Max(maxY, 0)
+		// Half a slot of margin on each side keeps the outermost bars inside
+		// the plot and centers a single category; scale up when |X| >= 2^53 so
+		// minX and maxX stay distinct in float64.
+		slot = barSlot(allSeries)
+		halfSlot := slot / 2
+		minPad := math.Max(halfSlot, math.Max(math.Abs(minX), math.Abs(maxX))*1e-12)
+		if minX-minPad == minX || maxX+minPad == maxX {
+			mag := math.Max(math.Abs(minX), math.Abs(maxX))
+			minPad = math.Nextafter(mag, math.Inf(1)) - mag
 		}
-		if maxY < 0 {
-			maxY = 0
+		if slot < minPad*2 {
+			slot = minPad * 2
 		}
+		minX -= minPad
+		maxX += minPad
 	}
-	if maxX == minX {
-		maxX = minX + 1
-	}
-	if maxY == minY {
-		maxY = minY + 1
-	}
+	minX, maxX = ensureDistinctBounds(minX, maxX)
+	minY, maxY = ensureDistinctBounds(minY, maxY)
 
 	w := gtx.Constraints.Max.X
 	h := gtx.Dp(unit.Dp(210))
@@ -1215,48 +1626,61 @@ func (a *App) layoutPlotNode(gtx layout.Context, env map[string]any, spec *hitl.
 			}
 
 			zeroY := mapY(0)
+			var barW float32
+			var barOffsets []float32
+			if kind == "bar" {
+				nBars := 0
+				for _, s := range allSeries {
+					if len(s.points) > 0 {
+						nBars++
+					}
+				}
+				barW, barOffsets = barGroupLayout(plotW*float32(slot/(maxX-minX)), nBars)
+			}
+			barIdx := 0
+			dotR := float32(gtx.Dp(unit.Dp(4)))
+			drawDot := func(col color.NRGBA, cx, cy float32) {
+				paint.FillShape(gtx.Ops, col, clip.Ellipse{
+					Min: image.Pt(int(cx-dotR), int(cy-dotR)),
+					Max: image.Pt(int(cx+dotR), int(cy+dotR)),
+				}.Op(gtx.Ops))
+			}
 			for _, rs := range allSeries {
 				if len(rs.points) == 0 {
 					continue
 				}
 				switch kind {
 				case "bar":
-					barW := plotW / float32(len(rs.points)*2+1)
-					if barW < 4 {
-						barW = 4
-					}
+					off := barOffsets[barIdx]
+					barIdx++
 					for _, pt := range rs.points {
-						px := mapX(pt.X)
+						cx := mapX(pt.X) + off
 						py := mapY(pt.Y)
-						r := image.Rect(int(px-barW/2), int(py), int(px+barW/2), int(zeroY))
+						top, bottom := min(py, zeroY), max(py, zeroY)
+						r := image.Rect(int(math.Round(float64(cx-barW/2))), int(top), int(math.Round(float64(cx+barW/2))), int(bottom))
 						paint.FillShape(gtx.Ops, rs.col, clip.Rect(r).Op())
 					}
 				case "scatter":
 					for _, pt := range rs.points {
-						cx, cy := mapX(pt.X), mapY(pt.Y)
-						paint.FillShape(gtx.Ops, rs.col, clip.Ellipse{
-							Min: image.Pt(int(cx-4), int(cy-4)),
-							Max: image.Pt(int(cx+4), int(cy+4)),
-						}.Op(gtx.Ops))
+						drawDot(rs.col, mapX(pt.X), mapY(pt.Y))
 					}
 				default: // line
-					if len(rs.points) == 1 {
-						cx, cy := mapX(rs.points[0].X), mapY(rs.points[0].Y)
-						r := gtx.Dp(unit.Dp(4))
-						paint.FillShape(gtx.Ops, rs.col, clip.Ellipse{
-							Min: image.Pt(int(cx)-r, int(cy)-r),
-							Max: image.Pt(int(cx)+r, int(cy)+r),
-						}.Op(gtx.Ops))
-					} else {
+					segStart := 0
+					for i := 1; i <= len(rs.points); i++ {
+						if i < len(rs.points) && !rs.gapBefore[i] {
+							continue
+						}
+						seg := rs.points[segStart:i]
+						segStart = i
+						if len(seg) == 1 {
+							drawDot(rs.col, mapX(seg[0].X), mapY(seg[0].Y))
+							continue
+						}
 						var lp clip.Path
 						lp.Begin(gtx.Ops)
-						for i, pt := range rs.points {
-							p := f32.Pt(mapX(pt.X), mapY(pt.Y))
-							if i == 0 {
-								lp.MoveTo(p)
-							} else {
-								lp.LineTo(p)
-							}
+						lp.MoveTo(f32.Pt(mapX(seg[0].X), mapY(seg[0].Y)))
+						for _, pt := range seg[1:] {
+							lp.LineTo(f32.Pt(mapX(pt.X), mapY(pt.Y)))
 						}
 						paint.FillShape(gtx.Ops, rs.col, clip.Stroke{Path: lp.End(), Width: 2.2}.Op())
 					}
@@ -1266,8 +1690,8 @@ func (a *App) layoutPlotNode(gtx layout.Context, env map[string]any, spec *hitl.
 			// Axis range labels.
 			drawSmallTextAt(gtx, a.th, formatFloatTrim(maxY), 4, int(padT)-4, uiPalette.TextMuted)
 			drawSmallTextAt(gtx, a.th, formatFloatTrim(minY), 4, int(padT+plotH)-8, uiPalette.TextMuted)
-			drawSmallTextAt(gtx, a.th, formatFloatTrim(minX), int(padL), int(padT+plotH)+6, uiPalette.TextMuted)
-			drawSmallTextAt(gtx, a.th, formatFloatTrim(maxX), int(padL+plotW)-32, int(padT+plotH)+6, uiPalette.TextMuted)
+			drawSmallTextAt(gtx, a.th, formatFloatTrim(dataMinX), int(padL), int(padT+plotH)+6, uiPalette.TextMuted)
+			drawSmallTextAt(gtx, a.th, formatFloatTrim(dataMaxX), int(padL+plotW)-32, int(padT+plotH)+6, uiPalette.TextMuted)
 			if spec.XLabel != "" {
 				drawSmallTextAt(gtx, a.th, hitl.InterpolateTemplate(spec.XLabel, env), int(padL+plotW/2)-24, int(padT+plotH)+6, uiPalette.TextMuted)
 			}
@@ -1340,18 +1764,24 @@ func (a *App) layoutCanvasNode(gtx layout.Context, env map[string]any, spec *hit
 	canvasGtx := gtx
 	canvasGtx.Metric = unit.Metric{PxPerDp: 1, PxPerSp: 1}
 
-	resolveCoord := func(static float64, expr string) float32 {
-		if expr != "" {
-			if v, err := hitl.EvalNumber(expr, env); err == nil {
-				return clampCanvasCoord(v)
-			}
+	// resolveCoord returns a shape coordinate from its reactive expression,
+	// or its static value when no expression is set. It reports false when
+	// the expression fails or is not a finite number; such shapes are not
+	// drawn rather than drawn at a substitute position.
+	resolveCoord := func(static float64, expr string) (float32, bool) {
+		if strings.TrimSpace(expr) == "" {
+			return clampCanvasCoord(static), true
 		}
-		return clampCanvasCoord(static)
+		v, err := hitl.EvalNumber(expr, env)
+		if err != nil {
+			return 0, false
+		}
+		return clampCanvasCoord(v), true
 	}
 
 	for _, sh := range spec.Shapes {
-		fillCol, hasFill := parseColor(sh.Fill)
-		strokeCol, hasStroke := parseColor(sh.Stroke)
+		fillCol, fillSet, fillVisible := parseColor(sh.Fill)
+		strokeCol, strokeSet, strokeVisible := parseColor(sh.Stroke)
 		sw := float32(1.8)
 		if sh.Width > 0 && !math.IsNaN(sh.Width) && !math.IsInf(sh.Width, 0) {
 			if sh.Width < 0.5 {
@@ -1362,11 +1792,20 @@ func (a *App) layoutCanvasNode(gtx layout.Context, env map[string]any, spec *hit
 				sw = float32(sh.Width)
 			}
 		}
-		x := resolveCoord(sh.X, sh.XExpr)
-		y := resolveCoord(sh.Y, sh.YExpr)
-		swDim := resolveCoord(sh.W, sh.WExpr)
-		shDim := resolveCoord(sh.H, sh.HExpr)
-		r := resolveCoord(sh.R, sh.RExpr)
+		x, okX := resolveCoord(sh.X, sh.XExpr)
+		y, okY := resolveCoord(sh.Y, sh.YExpr)
+		swDim, okW := resolveCoord(sh.W, sh.WExpr)
+		shDim, okH := resolveCoord(sh.H, sh.HExpr)
+		r, okR := resolveCoord(sh.R, sh.RExpr)
+		if !okX || !okY || !okW || !okH || !okR {
+			continue
+		}
+		// Lines and text fall back to a theme color when no color is set;
+		// "none" hides them like any other shape.
+		lineCol, lineVisible := strokeCol, strokeVisible
+		if !strokeSet {
+			lineCol, lineVisible = uiPalette.Accent, true
+		}
 
 		switch sh.Kind {
 		case "rect":
@@ -1375,10 +1814,10 @@ func (a *App) layoutCanvasNode(gtx layout.Context, env map[string]any, spec *hit
 			}
 			b := image.Rect(int(x), int(y), int(x+swDim), int(y+shDim))
 			cr := clip.UniformRRect(b, 4)
-			if hasFill {
+			if fillVisible {
 				paint.FillShape(gtx.Ops, fillCol, cr.Op(gtx.Ops))
 			}
-			if hasStroke {
+			if strokeVisible {
 				paint.FillShape(gtx.Ops, strokeCol, clip.Stroke{Path: cr.Path(gtx.Ops), Width: sw}.Op())
 			}
 		case "circle":
@@ -1389,23 +1828,25 @@ func (a *App) layoutCanvasNode(gtx layout.Context, env map[string]any, spec *hit
 				Min: image.Pt(int(x-r), int(y-r)),
 				Max: image.Pt(int(x+r), int(y+r)),
 			}
-			if hasFill {
+			if fillVisible {
 				paint.FillShape(gtx.Ops, fillCol, el.Op(gtx.Ops))
 			}
-			if hasStroke {
+			if strokeVisible {
 				paint.FillShape(gtx.Ops, strokeCol, clip.Stroke{Path: el.Path(gtx.Ops), Width: sw}.Op())
 			}
 		case "line":
+			if !lineVisible {
+				continue
+			}
 			var p clip.Path
 			p.Begin(gtx.Ops)
 			p.MoveTo(f32.Pt(x, y))
 			p.LineTo(f32.Pt(clampCanvasCoord(sh.X2), clampCanvasCoord(sh.Y2)))
-			col := strokeCol
-			if !hasStroke {
-				col = uiPalette.Accent
-			}
-			paint.FillShape(gtx.Ops, col, clip.Stroke{Path: p.End(), Width: sw}.Op())
+			paint.FillShape(gtx.Ops, lineCol, clip.Stroke{Path: p.End(), Width: sw}.Op())
 		case "bezier":
+			if !lineVisible {
+				continue
+			}
 			var p clip.Path
 			p.Begin(gtx.Ops)
 			p.MoveTo(f32.Pt(x, y))
@@ -1414,11 +1855,7 @@ func (a *App) layoutCanvasNode(gtx layout.Context, env map[string]any, spec *hit
 				f32.Pt(clampCanvasCoord(sh.CX2), clampCanvasCoord(sh.CY2)),
 				f32.Pt(clampCanvasCoord(sh.X2), clampCanvasCoord(sh.Y2)),
 			)
-			col := strokeCol
-			if !hasStroke {
-				col = uiPalette.Accent
-			}
-			paint.FillShape(gtx.Ops, col, clip.Stroke{Path: p.End(), Width: sw}.Op())
+			paint.FillShape(gtx.Ops, lineCol, clip.Stroke{Path: p.End(), Width: sw}.Op())
 		case "polygon":
 			if len(sh.Points) >= 3 {
 				var p clip.Path
@@ -1433,19 +1870,21 @@ func (a *App) layoutCanvasNode(gtx layout.Context, env map[string]any, spec *hit
 				}
 				p.Close()
 				specPath := p.End()
-				if hasFill {
+				if fillVisible {
 					paint.FillShape(gtx.Ops, fillCol, clip.Outline{Path: specPath}.Op())
 				}
-				if hasStroke {
+				if strokeVisible {
 					paint.FillShape(gtx.Ops, strokeCol, clip.Stroke{Path: specPath, Width: sw}.Op())
 				}
 			}
 		case "text":
-			col := fillCol
-			if !hasFill {
-				col = uiPalette.Text
+			col, visible := fillCol, fillVisible
+			if !fillSet {
+				col, visible = uiPalette.Text, true
 			}
-			drawSmallTextAt(canvasGtx, a.th, hitl.InterpolateTemplate(sh.Text, env), int(x), int(y), col)
+			if visible {
+				drawSmallTextAt(canvasGtx, a.th, hitl.InterpolateTemplate(sh.Text, env), int(x), int(y), col)
+			}
 		}
 	}
 
@@ -1466,42 +1905,27 @@ func drawSmallTextAt(gtx layout.Context, th *material.Theme, s string, x, y int,
 	off.Pop()
 }
 
-func resolveNodeValue(raw string, env map[string]any) string {
-	if strings.Contains(raw, "{{") {
-		return hitl.InterpolateTemplate(raw, env)
+// parseColor resolves a visual color string (see hitl.ParseColor) to a paint
+// color. set reports whether s names a color at all (false for the empty
+// string, where the caller's default applies); visible is false for "none"
+// and "transparent", and for strings validation would have rejected, meaning
+// nothing is painted. Tone names map to the theme's tone foreground colors.
+func parseColor(s string) (col color.NRGBA, set, visible bool) {
+	c, err := hitl.ParseColor(s)
+	if err != nil {
+		return color.NRGBA{}, true, false
 	}
-	if v, err := hitl.EvalExpr(raw, env); err == nil {
-		if f, ok := v.(float64); ok {
-			return formatFloatTrim(f)
-		}
-		return fmt.Sprintf("%v", v)
+	switch c.Kind {
+	case hitl.ColorUnset:
+		return color.NRGBA{}, false, false
+	case hitl.ColorNone:
+		return color.NRGBA{}, true, false
+	case hitl.ColorTone:
+		fg, _ := toneColors(c.Tone)
+		return fg, true, true
+	default:
+		return c.RGBA, true, c.RGBA.A > 0
 	}
-	return raw
-}
-
-func parseColor(s string) (color.NRGBA, bool) {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return color.NRGBA{}, false
-	}
-	if strings.HasPrefix(s, "#") && len(s) == 4 {
-		r, err1 := strconv.ParseUint(string([]byte{s[1], s[1]}), 16, 8)
-		g, err2 := strconv.ParseUint(string([]byte{s[2], s[2]}), 16, 8)
-		b, err3 := strconv.ParseUint(string([]byte{s[3], s[3]}), 16, 8)
-		if err1 == nil && err2 == nil && err3 == nil {
-			return color.NRGBA{R: uint8(r), G: uint8(g), B: uint8(b), A: 255}, true
-		}
-	}
-	if strings.HasPrefix(s, "#") && len(s) == 7 {
-		r, err1 := strconv.ParseUint(s[1:3], 16, 8)
-		g, err2 := strconv.ParseUint(s[3:5], 16, 8)
-		b, err3 := strconv.ParseUint(s[5:7], 16, 8)
-		if err1 == nil && err2 == nil && err3 == nil {
-			return color.NRGBA{R: uint8(r), G: uint8(g), B: uint8(b), A: 255}, true
-		}
-	}
-	fg, _ := toneColors(s)
-	return fg, true
 }
 
 func anyToFloat(v any) (float64, bool) {
@@ -1519,38 +1943,10 @@ func anyToFloat(v any) (float64, bool) {
 	}
 }
 
+// formatFloatTrim renders a number for slider values and plot axis labels
+// using the same rules as {{expr}} interpolation (hitl.FormatNumber).
 func formatFloatTrim(v float64) string {
-	if math.IsNaN(v) || math.IsInf(v, 0) {
-		return "—"
-	}
-	if math.Abs(v-math.Round(v)) < 1e-6 && math.Abs(v) < 1e12 {
-		return strconv.FormatInt(int64(math.Round(v)), 10)
-	}
-	return strconv.FormatFloat(v, 'f', 2, 64)
-}
-
-func truthy(v any) bool {
-	switch x := v.(type) {
-	case bool:
-		return x
-	case float64:
-		return x != 0 && !math.IsNaN(x)
-	case string:
-		return x != "" && x != "false" && x != "0"
-	case []string:
-		return len(x) > 0
-	case []any:
-		return len(x) > 0
-	case map[string]bool:
-		for _, on := range x {
-			if on {
-				return true
-			}
-		}
-		return false
-	default:
-		return v != nil
-	}
+	return hitl.FormatNumber(v)
 }
 
 func normalizeCheckboxState(raw any) map[string]bool {
@@ -1573,7 +1969,7 @@ func normalizeCheckboxState(raw any) map[string]bool {
 		}
 	case map[string]any:
 		for k, val := range v {
-			if truthy(val) {
+			if hitl.Truthy(val) {
 				sel[k] = true
 			}
 		}

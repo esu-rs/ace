@@ -30,6 +30,9 @@ type Telemetry struct {
 	WaitingForHuman      bool               `json:"waiting_for_human"`
 	Phase                string             `json:"phase"`
 	SteeringQueued       int                `json:"steering_queued"`
+	// ShellWarning is the shell detection warning (for example, a failed
+	// process-containment self-test), empty when there is none.
+	ShellWarning string `json:"shell_warning,omitempty"`
 }
 
 // ApprovalPrompt describes a blocking command/attachment escalation in the GUI.

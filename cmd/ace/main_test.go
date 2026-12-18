@@ -3,8 +3,18 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 )
+
+func TestSignalExitCode(t *testing.T) {
+	if got := signalExitCode(os.Interrupt); got != 130 {
+		t.Fatalf("interrupt should exit 130, got %d", got)
+	}
+	if got := signalExitCode(syscall.SIGTERM); got != 143 {
+		t.Fatalf("SIGTERM should exit 143, got %d", got)
+	}
+}
 
 func TestValidateStartupFlags(t *testing.T) {
 	for _, eff := range []string{"none", "minimal", "low", "medium", "high", "xhigh", "max"} {

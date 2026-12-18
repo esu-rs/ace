@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"image"
 	"image/color"
+	"image/gif"
 	"image/png"
 	"math"
 	"os"
@@ -318,7 +320,7 @@ func TestEngineReviewerRejectCapEscalatesAndHarnessDirBlocked(t *testing.T) {
 		case ev := <-events:
 			switch ev.Kind {
 			case EventApprovalRequested:
-				if ev.Approval.CallID == "c3" && strings.Contains(ev.Approval.Reason, "3 consecutive auto-rejects") {
+				if ev.Approval.CallID == "c3" && strings.Contains(ev.Approval.Reason, "rejected 3 calls in a row") && strings.Contains(ev.Approval.Reason, "bad syntax 3") {
 					escalated = true
 				}
 				eng.ResolveApproval(ev.Approval.CallID, false, "Stop retrying")
@@ -333,6 +335,35 @@ func TestEngineReviewerRejectCapEscalatesAndHarnessDirBlocked(t *testing.T) {
 	}
 	if !escalated {
 		t.Fatal("expected 3rd consecutive reviewer reject to escalate to ask_human")
+	}
+
+	// c1 and c2 were auto-rejected back to the model; c3 went to the human,
+	// whose denial and feedback reach the model and the reviewer transcript.
+	results := make(map[string]session.Item)
+	for _, r := range store.Records() {
+		if r.Kind == session.RecordItem && r.Item != nil && r.Item.Kind == session.KindToolResult {
+			results[r.Item.CallID] = *r.Item
+		}
+	}
+	for i, id := range []string{"c1", "c2"} {
+		res := results[id]
+		if !res.IsError || !strings.Contains(res.OutputText, "reviewer rejected") || !strings.Contains(res.OutputText, fmt.Sprintf("fix %d", i+1)) || res.HumanText != "" {
+			t.Fatalf("expected %s auto-rejected with suggested fix and no human input, got %+v", id, res)
+		}
+	}
+	c3 := results["c3"]
+	if !c3.IsError || !strings.Contains(c3.OutputText, "denied") || !strings.Contains(c3.OutputText, "Stop retrying") ||
+		!strings.Contains(c3.HumanText, "Denied") || !strings.Contains(c3.HumanText, "Stop retrying") {
+		t.Fatalf("expected c3 denied by the human with feedback, got %+v", c3)
+	}
+	sawDenial := false
+	for _, entry := range store.TopLevelTranscript() {
+		if entry.Via == "approval_prompt" && strings.Contains(entry.Text, "Stop retrying") {
+			sawDenial = true
+		}
+	}
+	if !sawDenial {
+		t.Fatal("expected the human's denial in the reviewer's top-level transcript")
 	}
 }
 
@@ -412,6 +443,8 @@ func TestEngineBlocksHarnessDirViewAttachmentAndPairsCanceledBatch(t *testing.T)
 		mainSteps: [][]session.Item{
 			{
 				{Kind: session.KindToolCall, CallID: "c-att", ToolName: "view_attachment", Arguments: string(badAttach)},
+			},
+			{
 				{Kind: session.KindToolCall, CallID: "c-s1", ToolName: "shell", Arguments: string(sleepArgs)},
 				{Kind: session.KindToolCall, CallID: "c-s2", ToolName: "shell", Arguments: string(sleepArgs)},
 			},
@@ -471,6 +504,9 @@ func TestEngineBlocksHarnessDirViewAttachmentAndPairsCanceledBatch(t *testing.T)
 	if !results["c-att"].IsError || !strings.Contains(results["c-att"].OutputText, ".ace_harness") {
 		t.Fatalf("expected c-att blocked with .ace_harness error, got %+v", results["c-att"])
 	}
+	if s1 := results["c-s1"]; !s1.IsError || !strings.Contains(s1.OutputText, "exit_code: -1") || !strings.Contains(strings.ToLower(s1.OutputText), "cancel") {
+		t.Fatalf("expected running c-s1 killed and reported canceled with exit code -1, got %+v", s1)
+	}
 	if !results["c-s2"].IsError || !strings.Contains(results["c-s2"].OutputText, "canceled") {
 		t.Fatalf("expected skipped c-s2 paired with cancel result, got %+v", results["c-s2"])
 	}
@@ -529,11 +565,11 @@ func TestEngineAgentCompactHandlesTLSDowngradeAndSpillPagination(t *testing.T) {
 	}
 
 	// Verify ReadSpillPage paginates cleanly through engine boundary.
-	p1, err := eng.ReadSpillPage("c-spill", 1, 2)
+	p1, err := eng.ReadSpillPage(0, "c-spill", 1, 0, 2)
 	if err != nil || !p1.HasMore || p1.EndLine != 2 || !strings.Contains(p1.SpillText, "1: alpha") {
 		t.Fatalf("unexpected spill page 1: %+v err=%v", p1, err)
 	}
-	p2, err := eng.ReadSpillPage("c-spill", 3, 2)
+	p2, err := eng.ReadSpillPage(0, "c-spill", 3, 0, 2)
 	if err != nil || p2.HasMore || p2.EndLine != 4 || !strings.Contains(p2.SpillText, "4: delta") {
 		t.Fatalf("unexpected spill page 2: %+v err=%v", p2, err)
 	}
@@ -693,12 +729,12 @@ func TestEngineEmitNeverDropsCriticalEventsUnderSnapshotFlood(t *testing.T) {
 			t.Fatal(err)
 		}
 		attArgs, _ := json.Marshal(map[string]any{"path": linkPath})
-		res, _ := eng2.runReviewedViewAttachment(context.Background(), 1, session.Item{
+		res, _ := eng2.runReviewedViewAttachment(context.Background(), 1, pendingCall{item: session.Item{
 			Kind:      session.KindToolCall,
 			CallID:    "c-hardlink",
 			ToolName:  "view_attachment",
 			Arguments: string(attArgs),
-		})
+		}})
 		if !res.IsError || !strings.Contains(res.OutputText, "Blocked") {
 			t.Fatalf("expected hardlink to protected config.json blocked, got %+v", res)
 		}
@@ -722,12 +758,12 @@ func TestEngineEmitNeverDropsCriticalEventsUnderSnapshotFlood(t *testing.T) {
 			t.Fatal(err)
 		}
 		attArgs, _ := json.Marshal(map[string]any{"path": sessLinkPath})
-		res, _ := eng3.runReviewedViewAttachment(context.Background(), 1, session.Item{
+		res, _ := eng3.runReviewedViewAttachment(context.Background(), 1, pendingCall{item: session.Item{
 			Kind:      session.KindToolCall,
 			CallID:    "c-hardlink-events",
 			ToolName:  "view_attachment",
 			Arguments: string(attArgs),
-		})
+		}})
 		if !res.IsError || !strings.Contains(res.OutputText, "Blocked") {
 			t.Fatalf("expected hardlink to protected session events.jsonl blocked, got %+v", res)
 		}
@@ -790,12 +826,12 @@ func TestEngineShellHarnessCWDGuardManualCompactSteeringAndPreDecisionWatermark(
 		"command": "echo should-not-run",
 		"cwd":     harnessDir,
 	})
-	shellRes, _ := eng.runReviewedShell(context.Background(), 0, session.Item{
+	shellRes, _ := eng.runReviewedShell(context.Background(), 0, pendingCall{item: session.Item{
 		Kind:      session.KindToolCall,
 		CallID:    "c-bad-cwd",
 		ToolName:  "shell",
 		Arguments: string(badShellArgs),
-	})
+	}})
 	if !shellRes.IsError || !strings.Contains(shellRes.OutputText, "Blocked") {
 		t.Fatalf("expected shell cwd inside HarnessDir blocked, got %+v", shellRes)
 	}
@@ -876,11 +912,24 @@ func TestEngineShellHarnessCWDGuardManualCompactSteeringAndPreDecisionWatermark(
 	if err := eng.ValidateAttachmentFile(regPath, regInfo); err != nil {
 		t.Fatalf("expected ValidateAttachmentFile to accept regular workspace file, got %v", err)
 	}
-	if got := sniffMIME("misnamed.png", []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F'}); got != "image/jpeg" {
-		t.Fatalf("expected JPEG magic bytes to win over .png extension, got %q", got)
+	var gifBuf bytes.Buffer
+	if err := gif.Encode(&gifBuf, image.NewPaletted(image.Rect(0, 0, 3, 2), color.Palette{color.Black, color.White}), nil); err != nil {
+		t.Fatal(err)
 	}
-	if got := sniffMIME("plain.txt", []byte("hello world")); got != "text/plain" {
-		t.Fatalf("expected stripped MIME without charset suffix, got %q", got)
+	if mime, cfg, ok := DetectImage(gifBuf.Bytes()); !ok || mime != "image/gif" || cfg.Width != 3 || cfg.Height != 2 {
+		t.Fatalf("expected content-detected 3x2 GIF, got %q %+v ok=%v", mime, cfg, ok)
+	}
+	if _, _, ok := DetectImage([]byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F'}); ok {
+		t.Fatal("expected bare JPEG magic bytes without a decodable header to be rejected")
+	}
+	if _, _, ok := DetectImage([]byte(`<svg xmlns="http://www.w3.org/2000/svg"/>`)); ok {
+		t.Fatal("expected SVG to be rejected as an image")
+	}
+	if part := ComposerAttachmentPart(`C:\docs\report.pdf`, []byte("%PDF-1.7 ...")); part.Kind != session.PartText || part.Text != `[User attached file: C:\docs\report.pdf]` || part.DataBase64 != "" {
+		t.Fatalf("expected a PDF to be sent as a path reference without bytes, got %+v", part)
+	}
+	if part := ComposerAttachmentPart("/tmp/pic.dat", gifBuf.Bytes()); part.Kind != session.PartImage || part.MIMEType != "image/gif" || part.Filename != "pic.dat" {
+		t.Fatalf("expected an image detected by content regardless of name, got %+v", part)
 	}
 }
 

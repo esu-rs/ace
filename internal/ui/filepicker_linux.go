@@ -3,13 +3,9 @@
 package ui
 
 import (
-	"crypto/rand"
-	"encoding/hex"
-	"errors"
+	"context"
 	"fmt"
-	"io"
 	"mime"
-	"os"
 	"strings"
 	"sync/atomic"
 
@@ -28,90 +24,48 @@ func (p *filePickerOS) listenEvents(evt event.Event) {
 	}
 }
 
-func (p *filePickerOS) chooseFile(extensions ...string) (io.ReadCloser, error) {
-	conn, err := dbus.SessionBusPrivate()
+// chooseFile shows the XDG Desktop Portal file chooser and returns the chosen
+// local path. Canceling ctx closes the portal dialog. If the portal service
+// exits while the dialog is open, or ends the request without a selection
+// (response code 2), an error is returned instead of waiting forever or
+// reporting a silent cancel.
+func (p *filePickerOS) chooseFile(ctx context.Context, extensions ...string) (string, error) {
+	conn, err := dialSessionBus()
 	if err != nil {
-		return nil, fmt.Errorf("connect session D-Bus: %w", err)
+		return "", err
 	}
 	defer conn.Close()
-	if err := conn.Auth(nil); err != nil {
-		return nil, fmt.Errorf("authenticate session D-Bus: %w", err)
-	}
-	if err := conn.Hello(); err != nil {
-		return nil, fmt.Errorf("initialize session D-Bus: %w", err)
-	}
-
-	var tokenBytes [16]byte
-	if _, err := rand.Read(tokenBytes[:]); err != nil {
-		return nil, fmt.Errorf("generate portal token: %w", err)
-	}
-	token := "ace_" + hex.EncodeToString(tokenBytes[:])
-
-	names := conn.Names()
-	if len(names) == 0 {
-		return nil, errors.New("session D-Bus connection has no unique name")
-	}
-	sender := strings.TrimPrefix(names[0], ":")
-	sender = strings.ReplaceAll(sender, ".", "_")
-	expectedHandle := dbus.ObjectPath(fmt.Sprintf("/org/freedesktop/portal/desktop/request/%s/%s", sender, token))
-	if err := conn.AddMatchSignal(
-		dbus.WithMatchInterface("org.freedesktop.portal.Request"),
-		dbus.WithMatchMember("Response"),
-		dbus.WithMatchObjectPath(expectedHandle),
-	); err != nil {
-		return nil, fmt.Errorf("subscribe portal response: %w", err)
-	}
-
-	signals := make(chan *dbus.Signal, 2)
-	conn.Signal(signals)
 
 	parentWindow := ""
 	if xid := p.x11Window.Load(); xid != 0 {
 		parentWindow = fmt.Sprintf("x11:%x", xid)
 	}
 	options := map[string]dbus.Variant{
-		"handle_token": dbus.MakeVariant(token),
-		"multiple":     dbus.MakeVariant(false),
+		"multiple": dbus.MakeVariant(false),
 	}
 	if v, ok := buildPortalFilter(extensions); ok {
 		options["filters"] = v
 	}
 
-	portal := conn.Object("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop")
-	var actualHandle dbus.ObjectPath
-	if err := portal.Call("org.freedesktop.portal.FileChooser.OpenFile", 0, parentWindow, "Attach File", options).Store(&actualHandle); err != nil {
-		return nil, fmt.Errorf("open desktop portal file chooser: %w", err)
-	}
-	if actualHandle != "" && actualHandle != expectedHandle {
-		if err := conn.AddMatchSignal(
-			dbus.WithMatchInterface("org.freedesktop.portal.Request"),
-			dbus.WithMatchMember("Response"),
-			dbus.WithMatchObjectPath(actualHandle),
-		); err != nil {
-			return nil, fmt.Errorf("subscribe portal response path: %w", err)
+	resp, err := callPortalRequest(ctx, conn, "org.freedesktop.portal.FileChooser.OpenFile", options, parentWindow, "Attach File")
+	if err != nil {
+		if ctx.Err() != nil {
+			return "", errFilePickerCanceled
 		}
+		return "", fmt.Errorf("desktop portal file chooser: %w", err)
 	}
-
-	sig, ok := <-signals
-	if !ok || sig == nil || len(sig.Body) < 2 {
-		return nil, errFilePickerCanceled
+	if err := fileChooserResponseErr(resp.code); err != nil {
+		return "", err
 	}
-	if code, ok := sig.Body[0].(uint32); ok && code != 0 {
-		return nil, errFilePickerCanceled
-	}
-	results, ok := sig.Body[1].(map[string]dbus.Variant)
-	if !ok {
-		return nil, errFilePickerCanceled
-	}
-	uris, ok := results["uris"].Value().([]string)
+	uris, ok := resp.results["uris"].Value().([]string)
 	if !ok || len(uris) == 0 {
-		return nil, errFilePickerCanceled
+		return "", errFilePickerCanceled
 	}
 	filePath, ok := parseFileURIPath(uris[0])
 	if !ok || strings.TrimSpace(filePath) == "" {
-		return nil, errFilePickerCanceled
+		return "", fmt.Errorf("the file chooser returned a location that is not a local file: %q", uris[0])
 	}
-	return os.Open(filePath)
+	return filePath, nil
 }
 
 func buildPortalFilter(extensions []string) (dbus.Variant, bool) {

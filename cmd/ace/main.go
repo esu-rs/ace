@@ -1,8 +1,10 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -45,6 +47,18 @@ func main() {
 	harnessDir, err := config.HarnessDir()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "ace: %v\n", err)
+		os.Exit(1)
+	}
+	if _, err := os.Stat(harnessDir); errors.Is(err, fs.ErrNotExist) {
+		// First run: create the harness directory with owner-only access so
+		// the config file the user adds next starts out private.
+		if err := config.EnsureHarnessDir(harnessDir); err != nil {
+			fmt.Fprintf(os.Stderr, "ace: %v\n", err)
+			os.Exit(1)
+		}
+	}
+	if err := config.CheckPrivate(harnessDir); err != nil {
+		fmt.Fprintf(os.Stderr, "ace: refusing to start because the harness holds your API key and session logs.\n%v\n", err)
 		os.Exit(1)
 	}
 	workDir, err = resolveWorkspaceDir(workDir, harnessDir)
@@ -119,18 +133,18 @@ func main() {
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 	go func() {
-		<-sigCh
+		sig := <-sigCh
 		fmt.Fprintln(os.Stderr, "\nace: interrupt received, canceling active work and exiting...")
-		eng.Cancel()
+		eng.Shutdown()
 		eng.WaitIdle(3 * time.Second)
-		os.Exit(0)
+		os.Exit(signalExitCode(sig))
 	}()
 
 	gui := ui.NewApp(eng)
 	go func() {
 		w := new(app.Window)
 		err := gui.Run(w)
-		eng.Cancel()
+		eng.Shutdown()
 		eng.WaitIdle(3 * time.Second)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "ace: window error: %v\n", err)
@@ -141,6 +155,15 @@ func main() {
 
 	// Runs Gio's OS main loop in the foreground (never backgrounds).
 	app.Main()
+}
+
+// signalExitCode follows the shell convention of 128 + signal number:
+// 130 for an interrupt (Ctrl+C) and 143 for SIGTERM.
+func signalExitCode(sig os.Signal) int {
+	if sig == syscall.SIGTERM {
+		return 143
+	}
+	return 130
 }
 
 func validateStartupFlags(modelSlug, effort, reviewerModel, reviewerEffort string, extraArgs []string) error {

@@ -3,7 +3,9 @@ package hitl
 import (
 	"errors"
 	"fmt"
+	"image/color"
 	"math"
+	"sort"
 	"strings"
 )
 
@@ -23,7 +25,12 @@ const (
 	MaxDiffLines     = 1000
 	MaxOptions       = 64
 	MaxQuizQuestions = 20
+	MaxComputedVars  = 128
 )
+
+// DefaultPlotSamples is the number of formula samples drawn when a plot series
+// leaves samples unset (or below 2).
+const DefaultPlotSamples = 48
 
 // VisualPanel is the declarative specification accepted by present_visual
 // (and optionally embedded inside decision_prompt).
@@ -50,9 +57,9 @@ type UINode struct {
 	Title       string      `json:"title,omitempty"`
 	Label       string      `json:"label,omitempty"`
 	Text        string      `json:"text,omitempty"`
-	Value       string      `json:"value,omitempty"` // static or {{expr}} / expr
+	Value       string      `json:"value,omitempty"` // shown as written except {{expr}} placeholders, which are evaluated (\{{ is a literal {{)
 	Unit        string      `json:"unit,omitempty"`
-	Tone        string      `json:"tone,omitempty"` // neutral | info | good | warn | danger
+	Tone        string      `json:"tone,omitempty"` // neutral | muted | info | good | warn | danger | violet; others render as neutral
 	Bind        string      `json:"bind,omitempty"` // state key for interactive controls
 	Min         float64     `json:"min,omitempty"`
 	Max         float64     `json:"max,omitempty"`
@@ -80,7 +87,7 @@ type GraphNode struct {
 	ID        string `json:"id"`
 	Label     string `json:"label"`
 	Subtitle  string `json:"subtitle,omitempty"`
-	Tone      string `json:"tone,omitempty"`      // neutral | info | good | warn | danger
+	Tone      string `json:"tone,omitempty"`      // neutral | muted | info | good | warn | danger | violet; others render as neutral
 	Highlight string `json:"highlight,omitempty"` // optional reactive bool expression
 }
 
@@ -105,7 +112,7 @@ type PlotSpec struct {
 
 type PlotSeries struct {
 	Name    string      `json:"name"`
-	Color   string      `json:"color,omitempty"` // hex or tone name
+	Color   string      `json:"color,omitempty"` // see ParseColor; "none" is not allowed for series
 	Points  []PlotPoint `json:"points,omitempty"`
 	Formula string      `json:"formula,omitempty"` // reactive expression in variable "x" plus panel state
 	Samples int         `json:"samples,omitempty"`
@@ -144,10 +151,130 @@ type CanvasShape struct {
 	HExpr  string       `json:"h_expr,omitempty"`
 	RExpr  string       `json:"r_expr,omitempty"`
 	Points [][2]float64 `json:"points,omitempty"`
-	Fill   string       `json:"fill,omitempty"`
-	Stroke string       `json:"stroke,omitempty"`
+	Fill   string       `json:"fill,omitempty"`   // see ParseColor
+	Stroke string       `json:"stroke,omitempty"` // see ParseColor
 	Width  float64      `json:"stroke_width,omitempty"`
 	Text   string       `json:"text,omitempty"`
+}
+
+// ColorKind classifies a parsed color string.
+type ColorKind int
+
+const (
+	ColorUnset ColorKind = iota // empty string: the renderer's default applies
+	ColorNone                   // "none" or "transparent": paint nothing
+	ColorRGBA                   // hex or named color, see Color.RGBA
+	ColorTone                   // theme tone name, see Color.Tone
+)
+
+// Color is a parsed color specification.
+type Color struct {
+	Kind ColorKind
+	RGBA color.NRGBA // set for ColorRGBA
+	Tone string      // set for ColorTone (lowercase tone name)
+}
+
+// ColorTones are the theme tone names accepted as colors.
+var ColorTones = []string{"neutral", "muted", "info", "good", "warn", "danger", "violet"}
+
+// namedColors is the small set of CSS named colors accepted by ParseColor,
+// with their CSS values.
+var namedColors = map[string]color.NRGBA{
+	"black":   {0x00, 0x00, 0x00, 0xff},
+	"white":   {0xff, 0xff, 0xff, 0xff},
+	"gray":    {0x80, 0x80, 0x80, 0xff},
+	"grey":    {0x80, 0x80, 0x80, 0xff},
+	"silver":  {0xc0, 0xc0, 0xc0, 0xff},
+	"red":     {0xff, 0x00, 0x00, 0xff},
+	"maroon":  {0x80, 0x00, 0x00, 0xff},
+	"orange":  {0xff, 0xa5, 0x00, 0xff},
+	"yellow":  {0xff, 0xff, 0x00, 0xff},
+	"olive":   {0x80, 0x80, 0x00, 0xff},
+	"lime":    {0x00, 0xff, 0x00, 0xff},
+	"green":   {0x00, 0x80, 0x00, 0xff},
+	"teal":    {0x00, 0x80, 0x80, 0xff},
+	"cyan":    {0x00, 0xff, 0xff, 0xff},
+	"aqua":    {0x00, 0xff, 0xff, 0xff},
+	"blue":    {0x00, 0x00, 0xff, 0xff},
+	"navy":    {0x00, 0x00, 0x80, 0xff},
+	"purple":  {0x80, 0x00, 0x80, 0xff},
+	"magenta": {0xff, 0x00, 0xff, 0xff},
+	"fuchsia": {0xff, 0x00, 0xff, 0xff},
+	"pink":    {0xff, 0xc0, 0xcb, 0xff},
+	"brown":   {0xa5, 0x2a, 0x2a, 0xff},
+}
+
+// NamedColors returns the accepted CSS color names in sorted order.
+func NamedColors() []string {
+	return sortedKeys(namedColors)
+}
+
+func colorFormatsHint() string {
+	return fmt.Sprintf("use #RGB, #RRGGBB, #RRGGBBAA, none, transparent, a tone (%s), or a named color (%s)",
+		strings.Join(ColorTones, ", "), strings.Join(NamedColors(), ", "))
+}
+
+// ParseColor parses a visual color string. Accepted forms (case-insensitive,
+// surrounding spaces ignored) are #RGB, #RRGGBB, #RRGGBBAA, none or
+// transparent (paint nothing), the tones in ColorTones, and the CSS names in
+// NamedColors. The empty string parses as ColorUnset.
+func ParseColor(raw string) (Color, error) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	switch {
+	case s == "":
+		return Color{Kind: ColorUnset}, nil
+	case s == "none" || s == "transparent":
+		return Color{Kind: ColorNone}, nil
+	case strings.HasPrefix(s, "#"):
+		hex := s[1:]
+		var digits [8]uint8
+		if len(hex) != 3 && len(hex) != 6 && len(hex) != 8 {
+			break
+		}
+		ok := true
+		for i := 0; i < len(hex); i++ {
+			d, valid := hexDigit(hex[i])
+			if !valid {
+				ok = false
+				break
+			}
+			digits[i] = d
+		}
+		if !ok {
+			break
+		}
+		c := color.NRGBA{A: 0xff}
+		switch len(hex) {
+		case 3:
+			c.R, c.G, c.B = digits[0]*17, digits[1]*17, digits[2]*17
+		default:
+			c.R, c.G, c.B = digits[0]<<4|digits[1], digits[2]<<4|digits[3], digits[4]<<4|digits[5]
+			if len(hex) == 8 {
+				c.A = digits[6]<<4 | digits[7]
+			}
+		}
+		return Color{Kind: ColorRGBA, RGBA: c}, nil
+	default:
+		if c, ok := namedColors[s]; ok {
+			return Color{Kind: ColorRGBA, RGBA: c}, nil
+		}
+		for _, tone := range ColorTones {
+			if s == tone {
+				return Color{Kind: ColorTone, Tone: tone}, nil
+			}
+		}
+	}
+	return Color{}, fmt.Errorf("unsupported color %q; %s", raw, colorFormatsHint())
+}
+
+func hexDigit(c byte) (uint8, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return c - '0', true
+	case c >= 'a' && c <= 'f':
+		return c - 'a' + 10, true
+	}
+	return 0, false
 }
 
 // DecisionQuestion represents one interactive input inside a blocking decision_prompt.
@@ -189,8 +316,15 @@ type QuizSpec struct {
 	Questions []QuizQuestion `json:"questions"`
 }
 
-// ValidateVisualPanel enforces strict structural and resource bounds so a
-// malformed or adversarial spec cannot hang or crash Gio.
+// ValidateVisualPanel checks a present_visual / decision_prompt panel before
+// it is shown and normalizes some fields in place (trimmed IDs and binds,
+// canonical graph direction, default canvas size, clamped sample counts). It
+// enforces structural and size limits so the work needed to render one frame
+// of a panel is bounded, checks expression syntax and builtin arities, and
+// rejects expressions that reference undefined variables, computed variables
+// that depend on themselves, state/computed/bind keys that expressions cannot
+// name, and unsupported color strings. Error messages name the offending
+// field and say how to fix it.
 func ValidateVisualPanel(p *VisualPanel) error {
 	if p == nil {
 		return errors.New("visual panel is nil")
@@ -198,20 +332,183 @@ func ValidateVisualPanel(p *VisualPanel) error {
 	if strings.TrimSpace(p.Title) == "" {
 		return errors.New("visual panel title must be non-empty")
 	}
-	if strings.TrimSpace(p.ID) == "" {
-		p.ID = "panel"
-	}
+	p.ID = strings.TrimSpace(p.ID)
+	v := &panelValidator{binds: make(map[string]bool)}
+	v.addTemplates("panel", "title", p.Title)
+	v.addTemplates("panel", "subtitle", p.Subtitle)
 	count := 0
-	if err := validateNode(&p.Root, 0, &count); err != nil {
+	if err := v.validateNode(&p.Root, 0, &count, "root"); err != nil {
 		return err
 	}
-	for k, expr := range p.Computed {
-		if strings.TrimSpace(k) == "" {
-			return errors.New("computed variable name must be non-empty")
+
+	if len(p.Computed) > MaxComputedVars {
+		return fmt.Errorf("computed variable count %d exceeds %d", len(p.Computed), MaxComputedVars)
+	}
+	for _, k := range sortedKeys(p.State) {
+		if err := checkIdentifier("state key", k); err != nil {
+			return err
 		}
-		if err := ValidateExpr(expr); err != nil {
+	}
+	computedKeys := sortedKeys(p.Computed)
+	for _, k := range computedKeys {
+		if err := checkIdentifier("computed variable name", k); err != nil {
+			return err
+		}
+		if _, clash := p.State[k]; clash {
+			return fmt.Errorf("computed variable %q has the same name as a state key; rename one of them so controls and expressions refer to a single value", k)
+		}
+		if v.binds[k] {
+			return fmt.Errorf("computed variable %q has the same name as a control's bind; rename one of them so controls and expressions refer to a single value", k)
+		}
+		if err := ValidateExpr(p.Computed[k]); err != nil {
 			return fmt.Errorf("computed expression %q invalid: %w", k, err)
 		}
+	}
+	if _, err := computedOrder(p.Computed); err != nil {
+		return err
+	}
+
+	defined := make(map[string]bool, len(p.State)+len(p.Computed)+len(v.binds))
+	for k := range p.State {
+		defined[k] = true
+	}
+	for k := range p.Computed {
+		defined[k] = true
+	}
+	for k := range v.binds {
+		defined[k] = true
+	}
+	for _, k := range computedKeys {
+		if err := checkReferences(fmt.Sprintf("computed %q", k), p.Computed[k], defined, false); err != nil {
+			return err
+		}
+	}
+	for _, ref := range v.refs {
+		err := ValidateExpr(ref.expr)
+		if err != nil {
+			err = fmt.Errorf("%s is invalid: %w", ref.where, err)
+		} else {
+			err = checkReferences(ref.where, ref.expr, defined, ref.allowX)
+		}
+		if err != nil && ref.placeholder {
+			return fmt.Errorf("%w (to show {{ as literal text instead, write \\{{)", err)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// panelValidator collects bind keys and expression references while walking
+// a panel tree so cross-references can be checked once the walk is complete.
+type panelValidator struct {
+	binds map[string]bool
+	refs  []exprRef
+}
+
+type exprRef struct {
+	where       string // human-readable location used in error messages
+	expr        string
+	allowX      bool // plot series formulas may reference the sample variable x
+	placeholder bool // a {{expr}} in text, which can be escaped instead
+}
+
+func (v *panelValidator) addExpr(where, expr string, allowX bool) {
+	v.refs = append(v.refs, exprRef{where: where, expr: expr, allowX: allowX})
+}
+
+// addTemplates records every {{expr}} placeholder in text. Placeholders are
+// always evaluated, so their syntax and variables are validated like any
+// other expression; errors point out the \{{ escape for literal braces.
+func (v *panelValidator) addTemplates(where, field, text string) {
+	forEachTemplateExpr(text, func(expr string) {
+		v.refs = append(v.refs, exprRef{where: fmt.Sprintf("%s %s placeholder {{%s}}", where, field, expr), expr: expr, placeholder: true})
+	})
+}
+
+func (v *panelValidator) addBind(what, bind string) error {
+	if err := checkIdentifier(what, bind); err != nil {
+		return err
+	}
+	v.binds[bind] = true
+	return nil
+}
+
+func sortedKeys[V any](m map[string]V) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// isExprIdentifier reports whether name can be referenced as a variable in an
+// expression: an ASCII letter or underscore followed by ASCII letters,
+// digits, underscores, or dots, and not the literal true or false.
+func isExprIdentifier(name string) bool {
+	if name == "" || name == "true" || name == "false" {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c == '_':
+		case i > 0 && (c >= '0' && c <= '9' || c == '.'):
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func checkIdentifier(what, name string) error {
+	if isExprIdentifier(name) {
+		return nil
+	}
+	var sb strings.Builder
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9', c == '_', c == '.':
+			sb.WriteByte(c)
+		default:
+			sb.WriteByte('_')
+		}
+	}
+	suggestion := sb.String()
+	if suggestion == "" || suggestion[0] >= '0' && suggestion[0] <= '9' || suggestion[0] == '.' || suggestion == "true" || suggestion == "false" {
+		suggestion = "v_" + suggestion
+	}
+	return fmt.Errorf("%s %q is not a valid expression identifier; use only ASCII letters, digits, underscores, and dots, starting with a letter or underscore, and not true or false (for example %q)", what, name, suggestion)
+}
+
+func checkReferences(where, expr string, defined map[string]bool, allowX bool) error {
+	vars, err := exprVars(expr)
+	if err != nil {
+		return fmt.Errorf("%s is invalid: %w", where, err)
+	}
+	for _, name := range vars {
+		if defined[name] || (allowX && name == "x") {
+			continue
+		}
+		if name == "x" {
+			return fmt.Errorf("%s references undefined variable \"x\"; x is only defined inside plot series formulas, so add x to state or computed to use it here", where)
+		}
+		known := sortedKeys(defined)
+		if allowX {
+			known = append(known, "x")
+			sort.Strings(known)
+		}
+		list := "none"
+		if len(known) > 0 {
+			if len(known) > 24 {
+				known = append(known[:24], "...")
+			}
+			list = strings.Join(known, ", ")
+		}
+		return fmt.Errorf("%s references undefined variable %q; add %q to state or computed, bind a control to it, or use a defined variable (defined: %s)", where, name, name, list)
 	}
 	return nil
 }
@@ -233,7 +530,7 @@ func validateSliderRange(owner string, minV, maxV, stepV float64) error {
 	return nil
 }
 
-func validateNode(n *UINode, depth int, count *int) error {
+func (v *panelValidator) validateNode(n *UINode, depth int, count *int, path string) error {
 	if depth > MaxVisualDepth {
 		return fmt.Errorf("visual tree depth exceeds %d", MaxVisualDepth)
 	}
@@ -247,12 +544,20 @@ func validateNode(n *UINode, depth int, count *int) error {
 	default:
 		return fmt.Errorf("unsupported visual node type %q", n.Type)
 	}
+	where := fmt.Sprintf("%s (%s)", path, n.Type)
+	v.addTemplates(where, "title", n.Title)
+	v.addTemplates(where, "label", n.Label)
+	v.addTemplates(where, "text", n.Text)
+	v.addTemplates(where, "value", n.Value)
 
 	switch n.Type {
 	case "slider", "toggle", "select", "checkbox_group", "text_input":
 		n.Bind = strings.TrimSpace(n.Bind)
 		if n.Bind == "" {
 			return fmt.Errorf("%s control requires a non-empty bind state key", n.Type)
+		}
+		if err := v.addBind(where+" bind", n.Bind); err != nil {
+			return err
 		}
 	}
 
@@ -278,9 +583,15 @@ func validateNode(n *UINode, depth int, count *int) error {
 		if len(n.Rows) > MaxTableRows {
 			return fmt.Errorf("table row count exceeds %d", MaxTableRows)
 		}
+		for ci, col := range n.Columns {
+			v.addTemplates(where, fmt.Sprintf("columns[%d]", ci), col)
+		}
 		for rIdx, row := range n.Rows {
 			if len(row) > MaxTableCols {
 				return fmt.Errorf("table row %d cell count exceeds %d", rIdx+1, MaxTableCols)
+			}
+			for ci, cell := range row {
+				v.addTemplates(where, fmt.Sprintf("rows[%d][%d]", rIdx, ci), cell)
 			}
 		}
 	}
@@ -313,6 +624,11 @@ func validateNode(n *UINode, depth int, count *int) error {
 			return fmt.Errorf("unsupported graph direction %q (expected TB or LR)", n.Graph.Direction)
 		}
 		n.Graph.SelectBind = strings.TrimSpace(n.Graph.SelectBind)
+		if n.Graph.SelectBind != "" {
+			if err := v.addBind(where+" select_bind", n.Graph.SelectBind); err != nil {
+				return err
+			}
+		}
 		nodeIDs := make(map[string]bool, len(n.Graph.Nodes))
 		for i := range n.Graph.Nodes {
 			gn := &n.Graph.Nodes[i]
@@ -328,10 +644,14 @@ func validateNode(n *UINode, depth int, count *int) error {
 				return fmt.Errorf("duplicate graph node id %q", gn.ID)
 			}
 			nodeIDs[gn.ID] = true
+			nodeWhere := fmt.Sprintf("%s graph node %q", where, gn.ID)
+			v.addTemplates(nodeWhere, "label", gn.Label)
+			v.addTemplates(nodeWhere, "subtitle", gn.Subtitle)
 			if strings.TrimSpace(gn.Highlight) != "" {
 				if err := ValidateExpr(gn.Highlight); err != nil {
 					return fmt.Errorf("graph node %q highlight expression invalid: %w", gn.ID, err)
 				}
+				v.addExpr(nodeWhere+" highlight", gn.Highlight, false)
 			}
 		}
 		for i := range n.Graph.Edges {
@@ -341,10 +661,13 @@ func validateNode(n *UINode, depth int, count *int) error {
 			if !nodeIDs[ge.From] || !nodeIDs[ge.To] {
 				return fmt.Errorf("graph edge %d (%q -> %q) references unknown node id", i+1, ge.From, ge.To)
 			}
+			edgeWhere := fmt.Sprintf("%s graph edge %d (%s -> %s)", where, i+1, ge.From, ge.To)
+			v.addTemplates(edgeWhere, "label", ge.Label)
 			if strings.TrimSpace(ge.Highlight) != "" {
 				if err := ValidateExpr(ge.Highlight); err != nil {
 					return fmt.Errorf("graph edge %d highlight expression invalid: %w", i+1, err)
 				}
+				v.addExpr(edgeWhere+" highlight", ge.Highlight, false)
 			}
 		}
 	}
@@ -353,12 +676,25 @@ func validateNode(n *UINode, depth int, count *int) error {
 		if n.Plot == nil || len(n.Plot.Series) == 0 {
 			return errors.New("plot node requires at least one series")
 		}
+		kind := strings.ToLower(strings.TrimSpace(n.Plot.Kind))
+		switch kind {
+		case "", "line", "bar", "scatter":
+			if kind == "" {
+				kind = "line"
+			}
+			n.Plot.Kind = kind
+		default:
+			return fmt.Errorf("plot kind %q is not supported (expected line, bar, or scatter)", n.Plot.Kind)
+		}
 		if len(n.Plot.Series) > MaxPlotSeries {
 			return fmt.Errorf("plot series count exceeds %d", MaxPlotSeries)
 		}
 		if !isFinite(n.Plot.XMin) || !isFinite(n.Plot.XMax) {
 			return errors.New("plot x_min/x_max must be finite")
 		}
+		v.addTemplates(where, "plot title", n.Plot.Title)
+		v.addTemplates(where, "plot x_label", n.Plot.XLabel)
+		v.addTemplates(where, "plot y_label", n.Plot.YLabel)
 		for i := range n.Plot.Series {
 			s := &n.Plot.Series[i]
 			if s.Samples > MaxPlotSamples {
@@ -374,11 +710,19 @@ func validateNode(n *UINode, depth int, count *int) error {
 				if err := ValidateExpr(s.Formula); err != nil {
 					return fmt.Errorf("plot series %q formula invalid: %w", s.Name, err)
 				}
+				v.addExpr(fmt.Sprintf("%s plot series %q formula", where, s.Name), s.Formula, true)
 			}
 			for pi, pt := range s.Points {
 				if !isFinite(pt.X) || !isFinite(pt.Y) {
 					return fmt.Errorf("plot series %q point %d has non-finite coordinate", s.Name, pi+1)
 				}
+			}
+			c, err := ParseColor(s.Color)
+			if err != nil {
+				return fmt.Errorf("plot series %q color: %w", s.Name, err)
+			}
+			if c.Kind == ColorNone || (c.Kind == ColorRGBA && c.RGBA.A == 0) {
+				return fmt.Errorf("plot series %q color %q would hide the series; omit color for the default palette or %s", s.Name, s.Color, colorFormatsHint())
 			}
 		}
 	}
@@ -423,18 +767,29 @@ func validateNode(n *UINode, depth int, count *int) error {
 					return fmt.Errorf("canvas shape %d has non-finite polygon point", i+1)
 				}
 			}
-			for _, expr := range []string{sh.XExpr, sh.YExpr, sh.WExpr, sh.HExpr, sh.RExpr} {
-				if strings.TrimSpace(expr) != "" {
-					if err := ValidateExpr(expr); err != nil {
+			shapeWhere := fmt.Sprintf("%s canvas shape %d (%s)", where, i+1, sh.Kind)
+			for _, field := range []struct{ name, expr string }{
+				{"x_expr", sh.XExpr}, {"y_expr", sh.YExpr}, {"w_expr", sh.WExpr}, {"h_expr", sh.HExpr}, {"r_expr", sh.RExpr},
+			} {
+				if strings.TrimSpace(field.expr) != "" {
+					if err := ValidateExpr(field.expr); err != nil {
 						return fmt.Errorf("canvas shape %d reactive expression invalid: %w", i+1, err)
 					}
+					v.addExpr(shapeWhere+" "+field.name, field.expr, false)
 				}
+			}
+			v.addTemplates(shapeWhere, "text", sh.Text)
+			if _, err := ParseColor(sh.Fill); err != nil {
+				return fmt.Errorf("canvas shape %d fill: %w", i+1, err)
+			}
+			if _, err := ParseColor(sh.Stroke); err != nil {
+				return fmt.Errorf("canvas shape %d stroke: %w", i+1, err)
 			}
 		}
 	}
 
 	for i := range n.Children {
-		if err := validateNode(&n.Children[i], depth+1, count); err != nil {
+		if err := v.validateNode(&n.Children[i], depth+1, count, fmt.Sprintf("%s.children[%d]", path, i)); err != nil {
 			return err
 		}
 	}
@@ -537,6 +892,9 @@ func ValidateDecisionSpec(d *DecisionSpec) error {
 	if d.Visual != nil {
 		if err := ValidateVisualPanel(d.Visual); err != nil {
 			return fmt.Errorf("embedded visual invalid: %w", err)
+		}
+		if d.Visual.ID == "" {
+			d.Visual.ID = "decision-visual"
 		}
 	}
 	return nil

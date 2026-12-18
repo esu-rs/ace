@@ -104,10 +104,12 @@ func TestAppLayoutRendersAllFourPanelsDynamicVisualsAndTimeTravel(t *testing.T) 
 	if _, err := store.WriteSpill("c1", []byte("line 1\nline 2\nline 3\n")); err != nil {
 		t.Fatal(err)
 	}
-	appUI.toolExpanded["c1"] = true
-	sv := appUI.spillView("c1")
-	appUI.loadSpillPage(sv, "c1", 1)
-	if !sv.active || sv.totalLines != 3 {
+	c1Key := toolCardKey{turn: 1, step: "step-2", callID: "c1"}
+	appUI.toolExpanded[c1Key] = true
+	sv := appUI.spillView(c1Key)
+	appUI.requestSpillPage(sv, st2.Tools[0], spillFirst)
+	waitForUI(t, appUI, func() bool { return !sv.loading })
+	if !sv.active || sv.totalLines != 3 || !reflect.DeepEqual(sv.pageStarts, []spillPos{{line: 1}}) {
 		t.Fatalf("expected lazy spill page loaded, got %+v", sv)
 	}
 	vis := hitl.VisualPanel{
@@ -205,10 +207,36 @@ func TestAppLayoutRendersAllFourPanelsDynamicVisualsAndTimeTravel(t *testing.T) 
 	if dims2.Size.X != 1380 || dims2.Size.Y != 860 {
 		t.Fatalf("unexpected time-travel dimensions: %v", dims2.Size)
 	}
+	router.Frame(gtx.Ops)
+	labels := renderedLabels(&router)
+	for _, want := range []string{
+		"Live step is blocked waiting for your input!", // Middle banner (decision pending on step-2)
+		"Baseline environment",                         // Middle header: step-1 description
+		"Marked complete with no separate narration or tool calls recorded while this step was active.", // Middle body: step-1 has no items
+		"CARRIED THOUGHTS • step-1", // Right pane bound to step-1's snapshot
+	} {
+		if !containsLabel(labels, want) {
+			t.Fatalf("time-travel frame missing %q; rendered labels: %q", want, labels)
+		}
+	}
+	for _, unwanted := range []string{"Interactive latency vs. RAM", "go test ./...", "Select eviction policy", "CARRIED THOUGHTS • LIVE"} {
+		if containsLabel(labels, unwanted) {
+			t.Fatalf("time-travel frame still shows live step-2 content %q", unwanted)
+		}
+	}
 
-	// Verify attachment reader helper + composer chip rendering.
-	part, err := readAttachmentFromReader(namedReadCloser{ReadCloser: io.NopCloser(strings.NewReader("fake-png-bytes")), name: "/tmp/shot.png"})
-	if err != nil || part.Kind != session.PartImage || part.MIMEType != "image/png" || part.Filename != "shot.png" {
+	// Verify attachment loading + composer chip rendering.
+	attachDir := t.TempDir()
+	shotPath := filepath.Join(attachDir, "shot.png")
+	var shot bytes.Buffer
+	if err := png.Encode(&shot, image.NewRGBA(image.Rect(0, 0, 2, 2))); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(shotPath, shot.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	part, err := appUI.loadAttachmentFromPath(shotPath)
+	if err != nil || part.Kind != session.PartImage || part.MIMEType != "image/png" || part.Filename != "shot.png" || part.DataBase64 == "" {
 		t.Fatalf("unexpected attachment part: %+v err=%v", part, err)
 	}
 	appUI.mu.Lock()
@@ -235,7 +263,7 @@ func TestAppLayoutRendersAllFourPanelsDynamicVisualsAndTimeTravel(t *testing.T) 
 	}
 
 	// Verify standalone and decision-embedded visuals sharing panel.ID have isolated runtime states.
-	stepKey := "step:1:step-2:tradeoff-1"
+	stepKey := stepPanelScopeKey(1, "step-2", "tradeoff-1")
 	decKey := decisionPanelScopeKey(*appUI.pendingDecision)
 	if stepKey == decKey {
 		t.Fatalf("expected distinct runtime scope keys, both=%q", stepKey)
@@ -356,7 +384,7 @@ func TestComposerCtrlReturnSubmitsWhenFocused(t *testing.T) {
 
 	var ops op.Ops
 	var router input.Router
-	frame := func() {
+	frame := func(focusComposer bool) {
 		ops.Reset()
 		gtx := layout.Context{
 			Ops:         &ops,
@@ -364,28 +392,35 @@ func TestComposerCtrlReturnSubmitsWhenFocused(t *testing.T) {
 			Metric:      unit.Metric{PxPerDp: 1, PxPerSp: 1},
 			Constraints: layout.Exact(image.Pt(1200, 800)),
 		}
+		if focusComposer {
+			gtx.Execute(key.FocusCmd{Tag: &appUI.composer})
+		}
 		_ = appUI.layoutRoot(gtx)
 		router.Frame(gtx.Ops)
 	}
 
-	// Frame 1 registers key filters and focuses composer.
-	frame()
+	// Frame 1 registers key filters and requests composer focus; frame 2
+	// confirms the focus took effect before the shortcut is sent.
+	frame(true)
+	frame(false)
+	if !router.Source().Focused(&appUI.composer) {
+		t.Fatal("expected the composer to hold keyboard focus before Ctrl+Return")
+	}
 	router.Queue(key.Event{Name: key.NameReturn, Modifiers: key.ModCtrl, State: key.Press})
-	// Frame 2 dispatches Ctrl+Return and clears composer upon submission.
-	frame()
+	// Frame 3 dispatches Ctrl+Return to the root shortcut while the composer is focused.
+	frame(false)
 	if appUI.composer.Text() != "" {
 		t.Fatalf("expected Ctrl+Return to submit and clear composer, remaining=%q", appUI.composer.Text())
 	}
+	if !router.Source().Focused(&appUI.composer) {
+		t.Fatal("expected the composer to keep focus after submitting")
+	}
 	eng.Cancel()
-	eng.WaitIdle(2_000_000_000)
+	eng.WaitIdle(2 * time.Second)
+	if !storeHasUserMessage(store, "run check") {
+		t.Fatal("expected Ctrl+Return to submit 'run check' to the engine")
+	}
 }
-
-type namedReadCloser struct {
-	io.ReadCloser
-	name string
-}
-
-func (n namedReadCloser) Name() string { return n.name }
 
 func TestVisualBoundsInPlaceResyncDecisionDraftRestoreAndAttachmentGuards(t *testing.T) {
 	harnessDir := t.TempDir()
@@ -561,25 +596,30 @@ func TestVisualBoundsInPlaceResyncDecisionDraftRestoreAndAttachmentGuards(t *tes
 		t.Fatal("mutating submitted _visual_state leaked back into UI panelRuntime state")
 	}
 
-	// 4. Composer file attachment validation must block ~/.ace_harness files and route SVG to PartFile.
+	// 4. Composer file attachment validation must block ~/.ace_harness files and attach non-images as path references (PartText).
 	cfgPath := filepath.Join(harnessDir, config.ConfigFileName)
 	if err := os.WriteFile(cfgPath, []byte(`{"api_key":"sk-secret"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	fSecret, err := os.Open(cfgPath)
-	if err != nil {
-		t.Fatal(err)
+	if _, err := appUI.loadAttachmentFromPath(cfgPath); err == nil || !strings.Contains(err.Error(), "~/.ace_harness") || !strings.Contains(err.Error(), "prohibited") {
+		t.Fatalf("expected loadAttachmentFromPath to fail with the ~/.ace_harness rejection, got %v", err)
 	}
-	defer fSecret.Close()
-	if _, err := appUI.readValidatedAttachment(fSecret); err == nil {
-		t.Fatal("expected readValidatedAttachment to reject ~/.ace_harness/config.json")
-	}
-	svgPart, err := readAttachmentFromReader(namedReadCloser{
-		ReadCloser: io.NopCloser(strings.NewReader(`<svg xmlns="http://www.w3.org/2000/svg"></svg>`)),
-		name:       "diagram.svg",
-	})
-	if err != nil || svgPart.Kind != session.PartFile || svgPart.MIMEType != "image/svg+xml" {
-		t.Fatalf("expected SVG routed to PartFile with image/svg+xml, got %+v err=%v", svgPart, err)
+	// Anything that does not decode as PNG, JPEG, GIF, or WebP (SVG, PDF, or
+	// bytes merely named .png) is attached as a path reference, never as bytes.
+	otherDir := t.TempDir()
+	for name, content := range map[string]string{
+		"diagram.svg": `<svg xmlns="http://www.w3.org/2000/svg"></svg>`,
+		"paper.pdf":   "%PDF-1.7\n%%EOF\n",
+		"fake.png":    "fake-png-bytes",
+	} {
+		p := filepath.Join(otherDir, name)
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		got, err := appUI.loadAttachmentFromPath(p)
+		if err != nil || got.Kind != session.PartText || got.Text != "[User attached file: "+p+"]" || got.DataBase64 != "" || got.Filename != name {
+			t.Fatalf("expected %s attached as a path reference, got %+v err=%v", name, got, err)
+		}
 	}
 }
 
@@ -615,7 +655,7 @@ func TestIBMPlexGlyphCoverageInlineImagePreviewAndEmptyStepCard(t *testing.T) {
 	// 1. Every non-ASCII glyph retained as text in ace's UI chrome must resolve to a
 	// non-.notdef glyph index in both IBM Plex Sans and IBM Plex Mono (without relying on OS fonts).
 	strictShaper := text.NewShaper(text.NoSystemFonts(), text.WithCollection(col))
-	requiredRunes := []rune{'✓', '–', '—', '•', '×'}
+	requiredRunes := []rune{'✓', '–', '—', '•', '×', '…', escapeOpen, escapeClose}
 	for _, tf := range []font.Typeface{fonts.SansTypeface, fonts.MonoTypeface} {
 		for _, r := range requiredRunes {
 			strictShaper.LayoutString(text.Parameters{
@@ -666,7 +706,8 @@ func TestIBMPlexGlyphCoverageInlineImagePreviewAndEmptyStepCard(t *testing.T) {
 		ImageBytes:      pngBytes,
 		ImageFilename:   "seahorse.png",
 	}
-	if !appUI.isToolExpanded(imgCard) {
+	imgKey := toolCardKey{turn: 1, step: "t3", callID: "call-img-1"}
+	if !appUI.isToolExpanded(imgKey, imgCard) {
 		t.Fatal("expected view_attachment image card to expand inline by default")
 	}
 	st3.Tools = []hitl.ToolCard{imgCard}
@@ -692,13 +733,18 @@ func TestIBMPlexGlyphCoverageInlineImagePreviewAndEmptyStepCard(t *testing.T) {
 	if dims.Size.X != 1380 || dims.Size.Y != 860 {
 		t.Fatalf("unexpected root dimensions with inline image: %v", dims.Size)
 	}
-	firstCached := appUI.toolImages["call-img-1"]
-	if firstCached == nil || !firstCached.ready || firstCached.width != 24 || firstCached.height != 16 {
+	imgCacheKey := toolImageKey{card: imgKey, byteLen: len(pngBytes)}
+	firstCached := appUI.previews.get(imgCacheKey)
+	if firstCached == nil {
+		t.Fatal("expected the first frame to start decoding the inline image")
+	}
+	waitForUI(t, appUI, func() bool { return firstCached.state != previewLoading })
+	if firstCached.state != previewReady || firstCached.size != image.Pt(24, 16) || firstCached.srcSize != image.Pt(24, 16) {
 		t.Fatalf("expected cached decoded 24x16 image op, got %+v", firstCached)
 	}
 	_ = render()
-	if appUI.toolImages["call-img-1"] != firstCached {
-		t.Fatal("expected resolveToolImage to reuse cachedToolImage pointer across frames")
+	if appUI.previews.get(imgCacheKey) != firstCached {
+		t.Fatal("expected the preview cache to reuse the decoded entry across frames")
 	}
 
 	// Render empty completed step t1 to exercise empty-step status card.
@@ -711,10 +757,11 @@ func TestIBMPlexGlyphCoverageInlineImagePreviewAndEmptyStepCard(t *testing.T) {
 	}
 
 	// 3. Decompression-bomb guard: craft a minimal PNG IHDR header advertising 20000x20000
-	// (400 MP > 25 MP cap) and verify resolveToolImage skips full pixel allocation safely.
+	// (400 MP > 25 MP cap) and verify toolImagePreview skips full pixel allocation safely.
 	bombHdr := buildMinimalPNGHeader(20000, 20000)
-	bombEntry := appUI.resolveToolImage("call-bomb", bombHdr)
-	if bombEntry == nil || bombEntry.ready || !strings.Contains(bombEntry.errMsg, "exceeds") {
+	bombEntry := appUI.toolImagePreview(toolCardKey{turn: 1, step: "t3", callID: "call-bomb"}, bombHdr)
+	waitForUI(t, appUI, func() bool { return bombEntry.state != previewLoading })
+	if bombEntry.state != previewFailed || !strings.Contains(bombEntry.errMsg, "exceeds") || bombEntry.srcSize != image.Pt(20000, 20000) {
 		t.Fatalf("expected oversized PNG dimensions blocked by decompression-bomb cap, got %+v", bombEntry)
 	}
 
@@ -1070,6 +1117,7 @@ func TestMarkdownParserAndNativePureGioRenderer(t *testing.T) {
 
 	var ops op.Ops
 	var router input.Router
+	prevHeight := 0
 	for _, width := range []int{900, 220, 12} {
 		ops.Reset()
 		gtx := layout.Context{
@@ -1079,9 +1127,10 @@ func TestMarkdownParserAndNativePureGioRenderer(t *testing.T) {
 			Constraints: layout.Constraints{Max: image.Pt(width, 10_000)},
 		}
 		dims := appUI.layoutMarkdown(gtx, "test:md:1", sample, defaultMDTheme())
-		if dims.Size.X <= 0 || dims.Size.Y <= 0 {
-			t.Fatalf("expected positive Markdown dimensions at width=%d, got %v", width, dims.Size)
+		if dims.Size.X <= 0 || dims.Size.X > width || (dims.Size.Y <= prevHeight && dims.Size.Y < 10_000) {
+			t.Fatalf("Markdown at width=%d should fit the width and wrap taller than %dpx at the previous width, got %v", width, prevHeight, dims.Size)
 		}
+		prevHeight = dims.Size.Y
 	}
 	if _, cached := appUI.mdCache["test:md:1"]; !cached {
 		t.Fatal("expected parsed Markdown AST cached under key 'test:md:1'")
@@ -1139,26 +1188,48 @@ func TestBottomBarRollingTPSAndFileDropURIValidation(t *testing.T) {
 	}
 	appUI := NewApp(eng)
 
+	// The engine publishes its rolling-window TPS in each telemetry event; the
+	// bar must show the latest window value (rising or falling), not a peak
+	// or cumulative figure.
 	var ops op.Ops
 	var router input.Router
-	for _, tps := range []float64{0, 123.4} {
+	for _, tc := range []struct {
+		tps  float64
+		want string
+	}{
+		{0, "— TPS"},
+		{123.4, "123 TPS"},
+		{87.6, "88 TPS"},
+		{0.2, "— TPS"},
+	} {
+		appUI.handleEngineEvent(engine.Event{Kind: engine.EventTelemetry, Telemetry: &engine.Telemetry{
+			MainModel:          "deepseek/deepseek-v4.1",
+			MainEffort:         "high",
+			ReviewerModel:      "openai/gpt-5-mini",
+			ReviewerEffort:     "low",
+			TokensPerSec:       tc.tps,
+			CurrentInputTokens: 24_500,
+		}})
 		ops.Reset()
 		gtx := layout.Context{
 			Ops:         &ops,
 			Source:      router.Source(),
 			Metric:      unit.Metric{PxPerDp: 1, PxPerSp: 1},
-			Constraints: layout.Exact(image.Pt(1380, 48)),
+			Constraints: layout.Exact(image.Pt(1380, 860)),
 		}
-		dims := appUI.layoutBottomBar(gtx, engine.Telemetry{
-			MainModel:          "deepseek/deepseek-v4.1",
-			MainEffort:         "high",
-			ReviewerModel:      "openai/gpt-5-mini",
-			ReviewerEffort:     "low",
-			TokensPerSec:       tps,
-			CurrentInputTokens: 24_500,
-		}, true)
-		if dims.Size.X != 1380 || dims.Size.Y <= 0 {
-			t.Fatalf("unexpected bottom bar dimensions for tps=%v: %v", tps, dims.Size)
+		dims := appUI.layoutRoot(gtx)
+		if dims.Size.X != 1380 || dims.Size.Y != 860 {
+			t.Fatalf("unexpected root dimensions for tps=%v: %v", tc.tps, dims.Size)
+		}
+		router.Frame(gtx.Ops)
+		stats := ""
+		for _, l := range renderedLabels(&router) {
+			if strings.Contains(l, "Ctx 24.5k / 400k") {
+				stats = l
+			}
+		}
+		if !strings.HasPrefix(stats, tc.want+"  •  Ctx 24.5k / 400k") {
+			t.Fatalf("tps=%v: expected bottom bar stats to start with %q, got %q", tc.tps, tc.want, stats)
 		}
 	}
 
@@ -1183,6 +1254,7 @@ func TestBottomBarRollingTPSAndFileDropURIValidation(t *testing.T) {
 
 	uriList := toFileURI("localhost", validPath) + "\r\n" + toFileURI("", secretPath) + "\r\n"
 	appUI.handleComposerFileDrop(io.NopCloser(strings.NewReader(uriList)))
+	waitForAttachments(t, appUI)
 
 	appUI.mu.Lock()
 	gotCount := len(appUI.pendingAttachments)
@@ -1190,13 +1262,13 @@ func TestBottomBarRollingTPSAndFileDropURIValidation(t *testing.T) {
 	if gotCount > 0 {
 		gotName = appUI.pendingAttachments[0].Filename
 	}
-	gotErr := appUI.attachErr
+	gotErrs := append([]string(nil), appUI.attachErrs...)
 	appUI.mu.Unlock()
 
 	if gotCount != 1 || gotName != "drop 100%20zoom.png" {
 		t.Fatalf("expected valid workspace PNG with literal '%%20' attached intact, got count=%d name=%q", gotCount, gotName)
 	}
-	if !strings.Contains(gotErr, "prohibited") {
-		t.Fatalf("expected protected ~/.ace_harness drop rejected with prohibited error, got %q", gotErr)
+	if len(gotErrs) != 1 || !strings.HasPrefix(gotErrs[0], config.ConfigFileName+": ") || !strings.Contains(gotErrs[0], "prohibited") {
+		t.Fatalf("expected protected ~/.ace_harness drop rejected with a prohibited error naming the file, got %q", gotErrs)
 	}
 }

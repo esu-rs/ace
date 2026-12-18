@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode"
 )
 
@@ -15,9 +16,143 @@ const (
 	maxExprLength = 512
 	maxExprDepth  = 24
 	maxExprNodes  = 128
+
+	// exprCacheGeneration is the number of compiled expressions kept per cache
+	// generation; the cache holds at most two generations.
+	exprCacheGeneration = 1024
 )
 
-// ParseAST validates and compiles expr into a bounded AST.
+// NonNumberMarker is the text rendered wherever a numeric result is not a
+// finite number (NaN or ±Inf): in {{expr}} interpolation, string
+// concatenation, fmt(), metric values, and slider/plot labels. Invalid math
+// such as x/0, x%0, sqrt(-1), log(0), or a NaN power yields NaN rather than a
+// fake 0, so it always renders as this marker.
+const NonNumberMarker = "—"
+
+// compiledExpr is an immutable parsed expression shared by all evaluations of
+// the same source text.
+type compiledExpr struct {
+	root *astNode
+	vars []string // distinct variable names referenced, sorted
+}
+
+type exprCacheEntry struct {
+	expr *compiledExpr
+	err  error
+}
+
+// exprCache memoizes parse results keyed by trimmed expression text so the
+// 60 FPS UI does not re-tokenize unchanged formulas. It is safe for
+// concurrent use and bounded to two generations of exprCacheGeneration
+// entries: when the current generation fills up it becomes the previous one,
+// and entries still in use are promoted back on their next lookup. Panels
+// that use more distinct expressions than fit in the cache (for example a
+// large table with a different placeholder in each cell) re-parse some of
+// them every frame.
+type exprCache struct {
+	mu   sync.Mutex
+	cur  map[string]exprCacheEntry
+	prev map[string]exprCacheEntry
+}
+
+var sharedExprCache = &exprCache{cur: make(map[string]exprCacheEntry)}
+
+func (c *exprCache) lookup(key string) (exprCacheEntry, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if e, ok := c.cur[key]; ok {
+		return e, true
+	}
+	if e, ok := c.prev[key]; ok {
+		// key may be a substring of a larger template, so clone it as store
+		// does rather than keep the whole template alive.
+		c.insertLocked(strings.Clone(key), e)
+		return e, true
+	}
+	return exprCacheEntry{}, false
+}
+
+func (c *exprCache) store(key string, e exprCacheEntry) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.insertLocked(strings.Clone(key), e)
+}
+
+func (c *exprCache) insertLocked(key string, e exprCacheEntry) {
+	if len(c.cur) >= exprCacheGeneration {
+		c.prev = c.cur
+		c.cur = make(map[string]exprCacheEntry, exprCacheGeneration)
+	}
+	c.cur[key] = e
+}
+
+func (c *exprCache) len() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.cur) + len(c.prev)
+}
+
+// compileExpr returns the cached compiled form of expr, parsing it on first use.
+func compileExpr(expr string) (*compiledExpr, error) {
+	key := strings.TrimSpace(expr)
+	if key == "" {
+		return nil, errors.New("empty expression")
+	}
+	if len(key) > maxExprLength {
+		return nil, fmt.Errorf("expression exceeds max length %d", maxExprLength)
+	}
+	if e, ok := sharedExprCache.lookup(key); ok {
+		return e.expr, e.err
+	}
+	// Clone before parsing/storing so cached AST variable names and map keys
+	// never pin a large caller template buffer in memory.
+	ownedKey := strings.Clone(key)
+	var entry exprCacheEntry
+	if root, err := parseExprAST(ownedKey); err != nil {
+		entry.err = err
+	} else {
+		entry.expr = &compiledExpr{root: root, vars: collectVars(root)}
+	}
+	sharedExprCache.store(ownedKey, entry)
+	return entry.expr, entry.err
+}
+
+func collectVars(n *astNode) []string {
+	seen := make(map[string]bool)
+	var walk func(*astNode)
+	walk = func(n *astNode) {
+		if n == nil {
+			return
+		}
+		if n.kind == "var" {
+			seen[n.name] = true
+		}
+		walk(n.cond)
+		walk(n.left)
+		walk(n.right)
+		for _, a := range n.args {
+			walk(a)
+		}
+	}
+	walk(n)
+	out := make([]string, 0, len(seen))
+	for name := range seen {
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// exprVars returns the sorted distinct variable names referenced by expr.
+func exprVars(expr string) ([]string, error) {
+	ce, err := compileExpr(expr)
+	if err != nil {
+		return nil, err
+	}
+	return ce.vars, nil
+}
+
+// parseExprAST validates and compiles expr into a bounded AST.
 func parseExprAST(expr string) (*astNode, error) {
 	expr = strings.TrimSpace(expr)
 	if expr == "" {
@@ -44,11 +179,11 @@ func parseExprAST(expr string) (*astNode, error) {
 // ValidateExpr checks expression length, syntax, nesting bounds, and builtin
 // function names/arities at tool-validation time without requiring runtime variables.
 func ValidateExpr(expr string) error {
-	node, err := parseExprAST(expr)
+	ce, err := compileExpr(expr)
 	if err != nil {
 		return err
 	}
-	return validateASTBuiltins(node)
+	return validateASTBuiltins(ce.root)
 }
 
 func validateASTBuiltins(n *astNode) error {
@@ -94,17 +229,28 @@ func validateASTBuiltins(n *astNode) error {
 	return nil
 }
 
-// EvalExpr parses and evaluates a pure, bounded reactive expression against vars.
-// Zero loops, zero I/O, deterministic 60 FPS evaluation for interactive knobs.
+// EvalExpr evaluates a pure, bounded reactive expression against vars.
+// Zero loops, zero I/O, deterministic 60 FPS evaluation for interactive knobs;
+// the parsed form of each distinct expression text is cached.
+//
+// Numeric results follow IEEE-754 except that every invalid operation yields
+// NaN instead of a substitute value: x/0, x%0, sqrt of a negative number, log
+// or log10 of a non-positive number, and ^ or pow() with an undefined result
+// such as (-8)^(1/3). NaN propagates through arithmetic (including ^ and
+// pow(), even with a zero exponent), min(), max(), and clamp(); it is falsy in
+// conditions and renders as NonNumberMarker. Overflow (for example exp(1000))
+// still yields ±Inf.
 func EvalExpr(expr string, vars map[string]any) (any, error) {
-	node, err := parseExprAST(expr)
+	ce, err := compileExpr(expr)
 	if err != nil {
 		return nil, err
 	}
-	return evalNode(node, vars)
+	return evalNode(ce.root, vars)
 }
 
-// EvalNumber evaluates expr and converts the result to a finite float64.
+// EvalNumber evaluates expr and converts the result to a float64. It returns
+// an error when the expression fails or its result is not a finite number,
+// so a successful result is always finite.
 func EvalNumber(expr string, vars map[string]any) (float64, error) {
 	v, err := EvalExpr(expr, vars)
 	if err != nil {
@@ -121,83 +267,230 @@ func EvalNumber(expr string, vars map[string]any) (float64, error) {
 }
 
 // EvalComputed resolves a panel's computed expressions against its base state
-// (up to 4 passes to support simple dependency chains without cycles).
-func EvalComputed(state map[string]any, computed map[string]string) map[string]any {
+// and returns the combined environment. Computed variables are evaluated once
+// each in dependency order (a variable is evaluated after every computed
+// variable it references; ties are broken by name), so chains of any length
+// resolve in a single pass. Variables that fail to evaluate, that belong to a
+// dependency cycle, or that depend on a cycle are left out of the
+// environment (a computed variable that shares a state key's name leaves the
+// state value in place). The returned error describes every evaluation
+// failure and names one dependency cycle when there are any; variables on
+// other cycles, or that depend on a cycle, are left out without being named.
+// The environment is always returned, even when the error is non-nil.
+func EvalComputed(state map[string]any, computed map[string]string) (map[string]any, error) {
 	env := make(map[string]any, len(state)+len(computed))
 	for k, v := range state {
 		env[k] = v
 	}
 	if len(computed) == 0 {
-		return env
+		return env, nil
 	}
+	order, cycleErr := computedOrder(computed)
+	var errs []error
+	for _, k := range order {
+		val, err := EvalExpr(computed[k], env)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("computed %q: %w", k, err))
+			continue
+		}
+		env[k] = val
+	}
+	if cycleErr != nil {
+		errs = append(errs, cycleErr)
+	}
+	return env, errors.Join(errs...)
+}
+
+// computedOrder returns the computed variable names in dependency order. Names
+// that cannot be ordered because they are part of, or depend on, a dependency
+// cycle are omitted, and the returned error names one of the cycles.
+func computedOrder(computed map[string]string) ([]string, error) {
 	keys := make([]string, 0, len(computed))
 	for k := range computed {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
-	for pass := 0; pass < 4; pass++ {
-		changed := false
-		for _, k := range keys {
-			val, err := EvalExpr(computed[k], env)
-			if err != nil {
-				continue
-			}
-			if prev, exists := env[k]; !exists || !reflect.DeepEqual(prev, val) {
-				env[k] = val
-				changed = true
-			}
+
+	deps := make(map[string][]string, len(keys))
+	dependents := make(map[string][]string, len(keys))
+	indeg := make(map[string]int, len(keys))
+	for _, k := range keys {
+		vars, err := exprVars(computed[k])
+		if err != nil {
+			continue
 		}
-		if !changed {
-			break
+		for _, v := range vars {
+			if _, ok := computed[v]; ok {
+				deps[k] = append(deps[k], v)
+				dependents[v] = append(dependents[v], k)
+				indeg[k]++
+			}
 		}
 	}
-	return env
+
+	ready := make([]string, 0, len(keys))
+	for _, k := range keys {
+		if indeg[k] == 0 {
+			ready = append(ready, k)
+		}
+	}
+	order := make([]string, 0, len(keys))
+	for len(ready) > 0 {
+		k := ready[0]
+		ready = ready[1:]
+		order = append(order, k)
+		for _, d := range dependents[k] {
+			indeg[d]--
+			if indeg[d] == 0 {
+				pos := sort.SearchStrings(ready, d)
+				ready = append(ready, "")
+				copy(ready[pos+1:], ready[pos:])
+				ready[pos] = d
+			}
+		}
+	}
+	if len(order) == len(keys) {
+		return order, nil
+	}
+
+	unordered := make(map[string]bool)
+	for _, k := range keys {
+		if indeg[k] > 0 {
+			unordered[k] = true
+		}
+	}
+	return order, &ComputedCycleError{Cycle: findComputedCycle(keys, deps, unordered)}
 }
 
-// InterpolateTemplate replaces {{expr}} placeholders in text using vars.
+// findComputedCycle returns one dependency cycle among the unordered names as
+// a path whose first and last elements are equal.
+func findComputedCycle(keys []string, deps map[string][]string, unordered map[string]bool) []string {
+	state := make(map[string]int) // 0 = unvisited, 1 = on stack, 2 = done
+	var stack []string
+	var cycle []string
+	var visit func(k string) bool
+	visit = func(k string) bool {
+		state[k] = 1
+		stack = append(stack, k)
+		for _, d := range deps[k] {
+			if !unordered[d] {
+				continue
+			}
+			switch state[d] {
+			case 1:
+				for i, s := range stack {
+					if s == d {
+						cycle = append(append([]string(nil), stack[i:]...), d)
+						return true
+					}
+				}
+			case 0:
+				if visit(d) {
+					return true
+				}
+			}
+		}
+		stack = stack[:len(stack)-1]
+		state[k] = 2
+		return false
+	}
+	for _, k := range keys {
+		if unordered[k] && state[k] == 0 && visit(k) {
+			return cycle
+		}
+	}
+	return nil
+}
+
+// ComputedCycleError reports computed variables that reference each other in
+// a loop and therefore can never be evaluated.
+type ComputedCycleError struct {
+	Cycle []string // dependency path whose first and last names are equal
+}
+
+func (e *ComputedCycleError) Error() string {
+	return fmt.Sprintf("computed variables form a dependency cycle (%s); each computed expression may only reference state keys, control binds, and computed variables that do not depend back on it", strings.Join(e.Cycle, " -> "))
+}
+
+// scanTemplate splits text into literal runs and {{expr}} placeholders, in
+// order. lit receives literal text; placeholder receives the text between
+// the braces exactly as written. A backslash directly before {{ escapes it:
+// the pair becomes a literal {{, so text such as GitHub Actions
+// ${{ github.ref }} or Helm {{ .Values.image }} can be shown by writing
+// $\{{ github.ref }} or \{{ .Values.image }}. A {{ with no later }} is
+// literal.
+func scanTemplate(text string, lit, placeholder func(string)) {
+	cur := text
+	for {
+		start := strings.Index(cur, "{{")
+		if start < 0 {
+			lit(cur)
+			return
+		}
+		if start > 0 && cur[start-1] == '\\' {
+			lit(cur[:start-1])
+			lit("{{")
+			cur = cur[start+2:]
+			continue
+		}
+		rest := cur[start+2:]
+		end := strings.Index(rest, "}}")
+		if end < 0 {
+			lit(cur[:start+2])
+			cur = rest
+			continue
+		}
+		lit(cur[:start])
+		placeholder(rest[:end])
+		cur = rest[end+2:]
+	}
+}
+
+// forEachTemplateExpr calls fn with the trimmed expression of every {{expr}}
+// placeholder in text, in order, using the same scanning rules as
+// InterpolateTemplate.
+func forEachTemplateExpr(text string, fn func(expr string)) {
+	if !strings.Contains(text, "{{") {
+		return
+	}
+	scanTemplate(text, func(string) {}, func(raw string) {
+		fn(strings.TrimSpace(raw))
+	})
+}
+
+// InterpolateTemplate replaces {{expr}} placeholders in text using vars. Text
+// outside placeholders is copied verbatim except that \{{ becomes a literal
+// {{; a placeholder whose expression fails to evaluate is left exactly as
+// written. Values are formatted with FormatValue, so non-finite numbers
+// render as NonNumberMarker.
 func InterpolateTemplate(text string, vars map[string]any) string {
 	if !strings.Contains(text, "{{") {
 		return text
 	}
 	var out strings.Builder
-	cur := text
-	for {
-		start := strings.Index(cur, "{{")
-		if start < 0 {
-			out.WriteString(cur)
-			break
-		}
-		out.WriteString(cur[:start])
-		rest := cur[start+2:]
-		end := strings.Index(rest, "}}")
-		if end < 0 {
-			out.WriteString(cur[start:])
-			break
-		}
-		expr := strings.TrimSpace(rest[:end])
-		val, err := EvalExpr(expr, vars)
+	scanTemplate(text, func(s string) {
+		out.WriteString(s)
+	}, func(raw string) {
+		val, err := EvalExpr(strings.TrimSpace(raw), vars)
 		if err != nil {
 			out.WriteString("{{")
-			out.WriteString(expr)
+			out.WriteString(raw)
 			out.WriteString("}}")
-		} else {
-			out.WriteString(formatExprValue(val))
+			return
 		}
-		cur = rest[end+2:]
-	}
+		out.WriteString(FormatValue(val))
+	})
 	return out.String()
 }
 
-func formatExprValue(v any) string {
+// FormatValue renders an expression result for display: numbers via
+// FormatNumber, booleans as true/false, strings verbatim.
+func FormatValue(v any) string {
 	switch x := v.(type) {
 	case float64:
-		if math.IsNaN(x) || math.IsInf(x, 0) {
-			return "—"
-		}
-		if math.Abs(x-math.Round(x)) < 1e-9 && math.Abs(x) < 1e12 {
-			return strconv.FormatInt(int64(math.Round(x)), 10)
-		}
-		return strconv.FormatFloat(x, 'f', 2, 64)
+		return FormatNumber(x)
+	case float32:
+		return FormatNumber(float64(x))
 	case int:
 		return strconv.Itoa(x)
 	case int64:
@@ -212,6 +505,105 @@ func formatExprValue(v any) string {
 	default:
 		return fmt.Sprintf("%v", v)
 	}
+}
+
+// FormatNumber renders v for display without ever showing a non-zero value as
+// zero:
+//   - NaN and ±Inf render as NonNumberMarker;
+//   - whole numbers below 1e15 in magnitude render without a fractional part;
+//   - magnitudes in [1, 1e15) render with at most two decimals;
+//   - magnitudes in [1e-4, 1) render with three significant digits
+//     (0.004 -> "0.004", 0.012345 -> "0.0123");
+//   - smaller non-zero magnitudes and magnitudes of at least 1e15 render in
+//     exponent notation with three significant digits (1.23e-07);
+//
+// and trailing fractional zeros are dropped. fmt(decimals, value) is the
+// expression-level way to request an exact number of decimals instead.
+func FormatNumber(v float64) string {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return NonNumberMarker
+	}
+	if v == 0 {
+		return "0"
+	}
+	abs := math.Abs(v)
+	if abs >= 1e15 || abs < 1e-4 {
+		return strconv.FormatFloat(v, 'g', 3, 64)
+	}
+	if r := math.Round(v); math.Abs(v-r) <= math.Min(1e-6, 1e-9*math.Max(1, abs)) {
+		return strconv.FormatFloat(r, 'f', 0, 64)
+	}
+	decimals := 2
+	if abs < 1 {
+		decimals = 2 - int(math.Floor(math.Log10(abs)))
+	}
+	return trimFractionZeros(strconv.FormatFloat(v, 'f', decimals, 64))
+}
+
+func trimFractionZeros(s string) string {
+	if !strings.Contains(s, ".") {
+		return s
+	}
+	s = strings.TrimRight(s, "0")
+	s = strings.TrimSuffix(s, ".")
+	if s == "-0" {
+		return "0"
+	}
+	return s
+}
+
+// formatFixed implements fmt(decimals, value): exactly decimals digits after
+// the decimal point (clamped to 0..6), no negative zero, and NonNumberMarker
+// for non-finite values.
+func formatFixed(decimals int, v float64) string {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return NonNumberMarker
+	}
+	decimals = max(0, min(decimals, 6))
+	s := strconv.FormatFloat(v, 'f', decimals, 64)
+	if strings.HasPrefix(s, "-") && strings.Trim(s[1:], "0.") == "" {
+		s = s[1:]
+	}
+	return s
+}
+
+// Truthy reports whether v counts as true in conditions: ternaries, if(),
+// &&, ||, !, and graph highlight expressions. false, nil, 0, NaN, the empty
+// string, the strings "false" and "0", and empty lists and maps are false
+// (so a checkbox_group, whose state is the list of selected option IDs, is
+// true when any option is selected); a map[string]bool is true when any
+// entry is true; every other value is true.
+func Truthy(v any) bool {
+	switch x := v.(type) {
+	case nil:
+		return false
+	case bool:
+		return x
+	case float64:
+		return x != 0 && !math.IsNaN(x)
+	case float32:
+		return x != 0 && !math.IsNaN(float64(x))
+	case int:
+		return x != 0
+	case int64:
+		return x != 0
+	case string:
+		return x != "" && x != "false" && x != "0"
+	case map[string]bool:
+		for _, on := range x {
+			if on {
+				return true
+			}
+		}
+		return false
+	}
+	switch rv := reflect.ValueOf(v); rv.Kind() {
+	case reflect.Slice, reflect.Array, reflect.Map:
+		return rv.Len() > 0
+	case reflect.Pointer, reflect.Interface:
+		return !rv.IsNil()
+	}
+	return true
 }
 
 type tokKind int
@@ -662,7 +1054,7 @@ func evalNode(n *astNode, vars map[string]any) (any, error) {
 			return nil, err
 		}
 		if n.op == "!" {
-			return !toBool(v), nil
+			return !Truthy(v), nil
 		}
 		f, err := toFloat(v)
 		if err != nil {
@@ -677,7 +1069,7 @@ func evalNode(n *astNode, vars map[string]any) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		if toBool(c) {
+		if Truthy(c) {
 			return evalNode(n.left, vars)
 		}
 		return evalNode(n.right, vars)
@@ -687,28 +1079,28 @@ func evalNode(n *astNode, vars map[string]any) (any, error) {
 			if err != nil {
 				return nil, err
 			}
-			if !toBool(lv) {
+			if !Truthy(lv) {
 				return false, nil
 			}
 			rv, err := evalNode(n.right, vars)
 			if err != nil {
 				return nil, err
 			}
-			return toBool(rv), nil
+			return Truthy(rv), nil
 		}
 		if n.op == "||" {
 			lv, err := evalNode(n.left, vars)
 			if err != nil {
 				return nil, err
 			}
-			if toBool(lv) {
+			if Truthy(lv) {
 				return true, nil
 			}
 			rv, err := evalNode(n.right, vars)
 			if err != nil {
 				return nil, err
 			}
-			return toBool(rv), nil
+			return Truthy(rv), nil
 		}
 		lv, err := evalNode(n.left, vars)
 		if err != nil {
@@ -725,10 +1117,10 @@ func evalNode(n *astNode, vars map[string]any) (any, error) {
 			return !valuesEqual(lv, rv), nil
 		case "+":
 			if ls, ok := lv.(string); ok {
-				return ls + formatExprValue(rv), nil
+				return ls + FormatValue(rv), nil
 			}
 			if rs, ok := rv.(string); ok {
-				return formatExprValue(lv) + rs, nil
+				return FormatValue(lv) + rs, nil
 			}
 			lf, err := toFloat(lv)
 			if err != nil {
@@ -755,20 +1147,13 @@ func evalNode(n *astNode, vars map[string]any) (any, error) {
 				return lf * rf, nil
 			case "/":
 				if rf == 0 {
-					return 0.0, nil
+					return math.NaN(), nil
 				}
 				return lf / rf, nil
 			case "%":
-				if rf == 0 {
-					return 0.0, nil
-				}
 				return math.Mod(lf, rf), nil
 			case "^":
-				res := math.Pow(lf, rf)
-				if math.IsNaN(res) {
-					return 0.0, nil
-				}
-				return res, nil
+				return exprPow(lf, rf), nil
 			case "<":
 				return lf < rf, nil
 			case "<=":
@@ -794,7 +1179,7 @@ func evalBuiltin(name string, args []*astNode, vars map[string]any) (any, error)
 		if err != nil {
 			return nil, err
 		}
-		if toBool(c) {
+		if Truthy(c) {
 			return evalNode(args[1], vars)
 		}
 		return evalNode(args[2], vars)
@@ -821,14 +1206,12 @@ func evalBuiltin(name string, args []*astNode, vars map[string]any) (any, error)
 		if err != nil {
 			return nil, err
 		}
-		prec := int(decF)
-		if prec < 0 {
-			prec = 0
+		if math.IsNaN(decF) {
+			// No decimal count is valid here, so the result is invalid like
+			// any other undefined operation.
+			return math.NaN(), nil
 		}
-		if prec > 6 {
-			prec = 6
-		}
-		return strconv.FormatFloat(valF, 'f', prec, 64), nil
+		return formatFixed(int(max(-1, min(decF, 6))), valF), nil
 	}
 
 	nums := make([]float64, len(vals))
@@ -839,115 +1222,75 @@ func evalBuiltin(name string, args []*astNode, vars map[string]any) (any, error)
 		}
 		nums[i] = f
 	}
+	anyNaN := false
+	for _, v := range nums {
+		if math.IsNaN(v) {
+			anyNaN = true
+			break
+		}
+	}
 
 	switch name {
-	case "min":
+	case "min", "max":
 		if len(nums) == 0 {
-			return nil, errors.New("min() requires at least 1 argument")
+			return nil, fmt.Errorf("%s() requires at least 1 argument", name)
 		}
-		m := math.NaN()
-		for _, v := range nums {
-			if math.IsNaN(v) {
-				continue
-			}
-			if math.IsNaN(m) || v < m {
+		if anyNaN {
+			return math.NaN(), nil
+		}
+		m := nums[0]
+		for _, v := range nums[1:] {
+			if (name == "min" && v < m) || (name == "max" && v > m) {
 				m = v
 			}
-		}
-		if math.IsNaN(m) {
-			return 0.0, nil
-		}
-		return m, nil
-	case "max":
-		if len(nums) == 0 {
-			return nil, errors.New("max() requires at least 1 argument")
-		}
-		m := math.NaN()
-		for _, v := range nums {
-			if math.IsNaN(v) {
-				continue
-			}
-			if math.IsNaN(m) || v > m {
-				m = v
-			}
-		}
-		if math.IsNaN(m) {
-			return 0.0, nil
 		}
 		return m, nil
 	case "clamp":
 		if len(nums) != 3 {
 			return nil, errors.New("clamp(v, lo, hi) requires 3 arguments")
 		}
+		if anyNaN {
+			return math.NaN(), nil
+		}
 		lo, hi := nums[1], nums[2]
 		if lo > hi {
 			lo, hi = hi, lo
 		}
-		if math.IsNaN(nums[0]) || nums[0] < lo {
-			return lo, nil
-		}
-		if nums[0] > hi {
-			return hi, nil
-		}
-		return nums[0], nil
-	case "abs":
+		return math.Max(lo, math.Min(nums[0], hi)), nil
+	case "abs", "round", "floor", "ceil", "sqrt", "log", "log10", "exp":
 		if len(nums) != 1 {
-			return nil, errors.New("abs() requires 1 argument")
+			return nil, fmt.Errorf("%s() requires 1 argument", name)
 		}
-		return math.Abs(nums[0]), nil
-	case "round":
-		if len(nums) != 1 {
-			return nil, errors.New("round() requires 1 argument")
+		x := nums[0]
+		switch name {
+		case "abs":
+			return math.Abs(x), nil
+		case "round":
+			return math.Round(x), nil
+		case "floor":
+			return math.Floor(x), nil
+		case "ceil":
+			return math.Ceil(x), nil
+		case "sqrt":
+			return math.Sqrt(x), nil
+		case "log":
+			if x <= 0 {
+				return math.NaN(), nil
+			}
+			return math.Log(x), nil
+		case "log10":
+			if x <= 0 {
+				return math.NaN(), nil
+			}
+			return math.Log10(x), nil
+		default:
+			return math.Exp(x), nil
 		}
-		return math.Round(nums[0]), nil
-	case "floor":
-		if len(nums) != 1 {
-			return nil, errors.New("floor() requires 1 argument")
-		}
-		return math.Floor(nums[0]), nil
-	case "ceil":
-		if len(nums) != 1 {
-			return nil, errors.New("ceil() requires 1 argument")
-		}
-		return math.Ceil(nums[0]), nil
-	case "sqrt":
-		if len(nums) != 1 {
-			return nil, errors.New("sqrt() requires 1 argument")
-		}
-		if nums[0] < 0 {
-			return 0.0, nil
-		}
-		return math.Sqrt(nums[0]), nil
-	case "log":
-		if len(nums) != 1 {
-			return nil, errors.New("log() requires 1 argument")
-		}
-		if nums[0] <= 0 {
-			return 0.0, nil
-		}
-		return math.Log(nums[0]), nil
-	case "log10":
-		if len(nums) != 1 {
-			return nil, errors.New("log10() requires 1 argument")
-		}
-		if nums[0] <= 0 {
-			return 0.0, nil
-		}
-		return math.Log10(nums[0]), nil
-	case "exp":
-		if len(nums) != 1 {
-			return nil, errors.New("exp() requires 1 argument")
-		}
-		return math.Exp(nums[0]), nil
 	case "pow":
 		if len(nums) != 2 {
 			return nil, errors.New("pow() requires 2 arguments")
 		}
-		res := math.Pow(nums[0], nums[1])
-		if math.IsNaN(res) {
-			return 0.0, nil
-		}
-		return res, nil
+		return exprPow(nums[0], nums[1]), nil
 	default:
 		return nil, fmt.Errorf("unknown function %q", name)
 	}
@@ -985,21 +1328,6 @@ func toFloat(v any) (float64, error) {
 		return strconv.ParseFloat(strings.TrimSpace(x), 64)
 	default:
 		return 0, fmt.Errorf("cannot convert %T to number", v)
-	}
-}
-
-func toBool(v any) bool {
-	switch x := v.(type) {
-	case bool:
-		return x
-	case float64:
-		return x != 0
-	case int:
-		return x != 0
-	case string:
-		return x != "" && x != "false" && x != "0"
-	default:
-		return v != nil
 	}
 }
 
@@ -1046,4 +1374,14 @@ func valuesEqual(a, b any) bool {
 		return math.Abs(af-bf) <= 1e-12*scale
 	}
 	return reflect.DeepEqual(a, b)
+}
+
+// exprPow implements ^ and pow(). Unlike math.Pow, which returns 1 for
+// NaN^0 and 1^NaN and +Inf for 0^-1, NaN operands and zero to a negative power
+// yield NaN consistently with division by zero.
+func exprPow(base, exp float64) float64 {
+	if math.IsNaN(base) || math.IsNaN(exp) || (base == 0 && exp < 0) {
+		return math.NaN()
+	}
+	return math.Pow(base, exp)
 }

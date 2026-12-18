@@ -97,7 +97,32 @@ var compactionPlanSchema = json.RawMessage(`{
 // all active items up to the computed cutoff sequence, preserving verbatim
 // bytes from store for kept items and never leaving orphan tool_calls or
 // broken encrypted reasoning bindings.
+//
+// Unless keep_recent_turns selects the cutoff, the newest model response and
+// everything after it (its tool results, which the model has not answered
+// yet) stay uncompacted; when that would leave nothing to compact, the cutoff
+// falls back to the end of the active context.
 func MaterializePlan(store *session.Store, plan Plan) (materialized []session.Item, upToSeq int64, err error) {
+	return materializePlan(store, plan, true)
+}
+
+// lastResponseStart returns the index of the first item of the newest model
+// response (its reasoning, message, and tool calls), or -1 if there is none.
+func lastResponseStart(active []session.SequencedItem) int {
+	i := len(active) - 1
+	for i >= 0 && !isAssistantStepItem(active[i].Item) {
+		i--
+	}
+	if i < 0 {
+		return -1
+	}
+	for i > 0 && isAssistantStepItem(active[i-1].Item) {
+		i--
+	}
+	return i
+}
+
+func materializePlan(store *session.Store, plan Plan, protectTail bool) (materialized []session.Item, upToSeq int64, err error) {
 	switch plan.Preset {
 	case "", "tier1_prune_tools", "tier2_full":
 	default:
@@ -160,17 +185,36 @@ func MaterializePlan(store *session.Store, plan Plan) (materialized []session.It
 		} else {
 			cutoffIdx = -1
 		}
-	}
-
-	var target []session.SequencedItem
-	if cutoffIdx >= 0 {
-		// Ensure cutoff never splits an assistant response or separates a function_call from its function_call_output.
-		cutoffIdx = adjustCutoffToCleanBoundary(active, cutoffIdx)
-		if cutoffIdx < 0 && !droppingPrev {
-			return nil, 0, errors.New("unable to find a protocol-clean compaction boundary")
+		if cutoffIdx >= 0 {
+			// Ensure cutoff never splits an assistant response or separates a function_call from its function_call_output.
+			cutoffIdx = adjustCutoffToCleanBoundary(active, cutoffIdx)
+			if cutoffIdx < 0 && !droppingPrev {
+				return nil, 0, errors.New("unable to find a protocol-clean compaction boundary")
+			}
+		}
+	} else {
+		protected := -1
+		if protectTail {
+			if start := lastResponseStart(active); start > 0 {
+				protected = adjustCutoffToCleanBoundary(active, start-1)
+			}
+		}
+		switch {
+		case protected >= 0:
+			cutoffIdx = protected
+		case protectTail && droppingPrev && lastResponseStart(active) >= 0:
+			// Only the previous checkpoint is compactable without touching the
+			// newest response; replace just that.
+			cutoffIdx = -1
+		default:
+			cutoffIdx = adjustCutoffToCleanBoundary(active, len(active)-1)
+			if cutoffIdx < 0 && !droppingPrev {
+				return nil, 0, errors.New("unable to find a protocol-clean compaction boundary")
+			}
 		}
 	}
 
+	var target []session.SequencedItem
 	if cutoffIdx >= 0 {
 		target = active[:cutoffIdx+1]
 		upToSeq = target[len(target)-1].Seq
@@ -178,6 +222,50 @@ func MaterializePlan(store *session.Store, plan Plan) (materialized []session.It
 		upToSeq = prevCP.UpToSeq
 	} else {
 		return nil, 0, errors.New("unable to find a protocol-clean compaction boundary")
+	}
+
+	// Reject ops that would silently do nothing, and keep ops on the replaced
+	// previous checkpoint, whose originals are not part of the active context.
+	var priorCeiling int64
+	if droppingPrev {
+		priorCeiling = prevCP.UpToSeq
+	}
+	describeCompactable := func() string {
+		var parts []string
+		if droppingPrev {
+			parts = append(parts, fmt.Sprintf("seq 1..%d (the previous checkpoint, which this plan replaces)", priorCeiling))
+		}
+		if len(target) > 0 {
+			parts = append(parts, fmt.Sprintf("seq %d..%d", target[0].Seq, upToSeq))
+		}
+		desc := "compactable items are " + strings.Join(parts, " and ")
+		if prevCP != nil && !droppingPrev {
+			desc += fmt.Sprintf("; seq 1..%d are already in the previous checkpoint (set drop_previous_checkpoint=true to replace it)", prevCP.UpToSeq)
+		}
+		if len(active) > 0 && upToSeq < active[len(active)-1].Seq {
+			firstProtected := upToSeq + 1
+			if len(target) < len(active) {
+				firstProtected = active[len(target)].Seq
+			}
+			desc += fmt.Sprintf("; seq %d onward stays uncompacted", firstProtected)
+		}
+		return desc
+	}
+	for i, op := range plan.Ops {
+		if droppingPrev && op.Action == session.CompactKeep && op.FromSeq <= priorCeiling {
+			return nil, 0, fmt.Errorf("ops[%d] keeps seq %d..%d, but seq 1..%d belong to the previous checkpoint that this plan replaces and cannot be kept; summarize them, or leave drop_previous_checkpoint false to carry the checkpoint forward",
+				i, op.FromSeq, op.ToSeq, priorCeiling)
+		}
+		covers := droppingPrev && op.FromSeq <= priorCeiling
+		for _, si := range target {
+			if si.Seq >= op.FromSeq && si.Seq <= op.ToSeq {
+				covers = true
+				break
+			}
+		}
+		if !covers {
+			return nil, 0, fmt.Errorf("ops[%d] (%s %d..%d) covers no item this compaction can change; %s", i, op.Action, op.FromSeq, op.ToSeq, describeCompactable())
+		}
 	}
 
 	// Sort wider spans before narrower spans (preserving plan.Ops order on ties)
@@ -211,68 +299,95 @@ func MaterializePlan(store *session.Store, plan Plan) (materialized []session.It
 		}
 	}
 
+	summaryItem := func(op session.CompactionOp) session.Item {
+		body := strings.TrimSpace(op.Summary)
+		if body == "" {
+			body = "(summary omitted; inspect originals via session_history)"
+		}
+		spanFrom := op.FromSeq
+		if !droppingPrev && len(target) > 0 && spanFrom < target[0].Seq {
+			spanFrom = target[0].Seq
+		}
+		if spanFrom < 1 {
+			spanFrom = 1
+		}
+		spanTo := op.ToSeq
+		if spanTo > upToSeq {
+			spanTo = upToSeq
+		}
+		return session.Item{
+			Kind:  session.KindMessage,
+			Role:  session.RoleUser,
+			Parts: []session.ContentPart{{Kind: session.PartText, Text: fmt.Sprintf("[Summary of seq %d..%d]\n%s", spanFrom, spanTo, body)}},
+		}
+	}
+	tombstone := func(from, to int64, note string) session.Item {
+		note = strings.TrimSpace(note)
+		if note == "" {
+			note = "compacted out; original content remains retrievable via session_history"
+		}
+		label := fmt.Sprintf("[Dropped seq %d..%d: %s]", from, to, note)
+		if from == to {
+			label = fmt.Sprintf("[Dropped seq %d: %s]", from, note)
+		}
+		return session.Item{Kind: session.KindMessage, Role: session.RoleUser, Parts: []session.ContentPart{{Kind: session.PartText, Text: label}}}
+	}
+
 	var out []session.Item
 	if prevCP != nil && !droppingPrev {
 		for _, item := range prevCP.MaterializedItems {
 			out = append(out, item.Clone())
 		}
-	} else if droppingPrev && prevCP != nil {
-		// Emit any explicit summarize/drop ops targeting the discarded prior
-		// checkpoint range (1..prevCP.UpToSeq) that do not overlap target.
-		type indexedOp struct {
-			idx int
-			op  session.CompactionOp
-		}
-		var priorOps []indexedOp
-		priorCeiling := prevCP.UpToSeq
-		if len(target) > 0 && target[0].Seq-1 < priorCeiling {
-			priorCeiling = target[0].Seq - 1
-		}
-		for idx, op := range ops {
-			if op.FromSeq <= priorCeiling && (len(target) == 0 || op.ToSeq < target[0].Seq) {
-				priorOps = append(priorOps, indexedOp{idx: idx, op: op})
+	} else if droppingPrev {
+		// Replace the previous checkpoint (seq 1..priorCeiling) in seq order:
+		// each part covered by an op becomes that op's summary or tombstone,
+		// and every uncovered part gets a tombstone, so nothing disappears
+		// without a trace. The narrowest covering op wins, as for active items.
+		bounds := map[int64]bool{1: true, priorCeiling + 1: true}
+		for _, op := range ops {
+			if op.FromSeq <= priorCeiling {
+				bounds[max(op.FromSeq, 1)] = true
+				bounds[min(op.ToSeq, priorCeiling)+1] = true
 			}
 		}
-		sort.SliceStable(priorOps, func(i, j int) bool {
-			return priorOps[i].op.FromSeq < priorOps[j].op.FromSeq
-		})
-		for _, po := range priorOps {
-			summaryEmitted[po.idx] = true
-			spanFrom := po.op.FromSeq
-			if spanFrom < 1 {
-				spanFrom = 1
+		points := make([]int64, 0, len(bounds))
+		for b := range bounds {
+			points = append(points, b)
+		}
+		sort.Slice(points, func(i, j int) bool { return points[i] < points[j] })
+		type segment struct {
+			from, to int64
+			op       int // index into ops, or -1 when no op covers it
+		}
+		var segs []segment
+		for i := 0; i+1 < len(points); i++ {
+			from, to := points[i], points[i+1]-1
+			winner := -1
+			for idx, op := range ops {
+				if op.FromSeq <= from && from <= op.ToSeq {
+					winner = idx
+				}
 			}
-			spanTo := po.op.ToSeq
-			if spanTo > priorCeiling {
-				spanTo = priorCeiling
+			if n := len(segs); n > 0 && segs[n-1].op == winner && segs[n-1].to+1 == from {
+				segs[n-1].to = to
+				continue
 			}
-			switch po.op.Action {
+			segs = append(segs, segment{from: from, to: to, op: winner})
+		}
+		for _, sg := range segs {
+			if sg.op < 0 {
+				out = append(out, tombstone(sg.from, sg.to, "previously compacted context, replaced by this compaction; originals remain retrievable via session_history"))
+				continue
+			}
+			op := ops[sg.op]
+			switch op.Action {
 			case session.CompactSummarize:
-				body := strings.TrimSpace(po.op.Summary)
-				if body == "" {
-					body = "(summary omitted; inspect originals via session_history)"
+				if !summaryEmitted[sg.op] {
+					summaryEmitted[sg.op] = true
+					out = append(out, summaryItem(op))
 				}
-				out = append(out, session.Item{
-					Kind: session.KindMessage,
-					Role: session.RoleUser,
-					Parts: []session.ContentPart{{
-						Kind: session.PartText,
-						Text: fmt.Sprintf("[Summary of seq %d..%d]\n%s", spanFrom, spanTo, body),
-					}},
-				})
 			case session.CompactDrop:
-				note := strings.TrimSpace(po.op.Note)
-				if note == "" {
-					note = "compacted out; original content remains retrievable via session_history"
-				}
-				out = append(out, session.Item{
-					Kind: session.KindMessage,
-					Role: session.RoleUser,
-					Parts: []session.ContentPart{{
-						Kind: session.PartText,
-						Text: fmt.Sprintf("[Dropped seq %d..%d: %s]", spanFrom, spanTo, note),
-					}},
-				})
+				out = append(out, tombstone(sg.from, sg.to, op.Note))
 			}
 		}
 	}
@@ -286,27 +401,8 @@ func MaterializePlan(store *session.Store, plan Plan) (materialized []session.It
 		if dropStart == 0 {
 			return
 		}
-		note := strings.TrimSpace(dropNote)
-		if note == "" {
-			note = "compacted out; original content remains retrievable via session_history"
-		}
-		var label string
-		if dropStart == dropEnd {
-			label = fmt.Sprintf("[Dropped seq %d: %s]", dropStart, note)
-		} else {
-			label = fmt.Sprintf("[Dropped seq %d..%d: %s]", dropStart, dropEnd, note)
-		}
-		out = append(out, session.Item{
-			Kind:  session.KindMessage,
-			Role:  session.RoleUser,
-			Parts: []session.ContentPart{{Kind: session.PartText, Text: label}},
-		})
+		out = append(out, tombstone(dropStart, dropEnd, dropNote))
 		dropStart, dropEnd, dropNote = 0, 0, ""
-	}
-
-	minSpanSeq := int64(1)
-	if len(target) > 0 && !droppingPrev {
-		minSpanSeq = target[0].Seq
 	}
 
 	for _, si := range target {
@@ -347,26 +443,7 @@ func MaterializePlan(store *session.Store, plan Plan) (materialized []session.It
 				}
 				summaryEmitted[opIdx] = true
 			}
-			body := strings.TrimSpace(op.Summary)
-			if body == "" {
-				body = "(summary omitted; inspect originals via session_history)"
-			}
-			spanFrom := op.FromSeq
-			if spanFrom < minSpanSeq {
-				spanFrom = minSpanSeq
-			}
-			spanTo := op.ToSeq
-			if spanTo > upToSeq {
-				spanTo = upToSeq
-			}
-			out = append(out, session.Item{
-				Kind: session.KindMessage,
-				Role: session.RoleUser,
-				Parts: []session.ContentPart{{
-					Kind: session.PartText,
-					Text: fmt.Sprintf("[Summary of seq %d..%d]\n%s", spanFrom, spanTo, body),
-				}},
-			})
+			out = append(out, summaryItem(op))
 
 		case session.CompactKeep:
 			flushDrop()
@@ -580,10 +657,40 @@ func buildCandidateContext(store *session.Store, systemPrompt string, materializ
 	return out
 }
 
+// errZeroProbe reports a token probe that measured nothing, which would
+// otherwise pass every budget check unverified.
+var errZeroProbe = errors.New("the token probe reported 0 input tokens, so the compacted size cannot be verified")
+
+// probeCandidate measures candidate with the provider's exact token count.
+func probeCandidate(ctx context.Context, client provider.Client, opts Options, candidate []session.Item) (int, provider.Usage, error) {
+	u, err := client.ProbeInputTokens(ctx, provider.Request{
+		Model:  opts.Model,
+		Effort: opts.Effort,
+		Input:  candidate,
+		Tools:  opts.Tools,
+	})
+	if err != nil {
+		return 0, u, err
+	}
+	if u.InputTokens <= 0 {
+		return 0, u, errZeroProbe
+	}
+	return u.InputTokens, u, nil
+}
+
+// isFatalCompactionErr reports errors that must end compaction at once:
+// cancellation and TLS downgrades (which need the human).
+func isFatalCompactionErr(ctx context.Context, err error) bool {
+	var tlsErr *provider.TLSDowngradeError
+	return ctx.Err() != nil || errors.As(err, &tlsErr)
+}
+
 // VerifyAndCommitAgentPlan materializes and exact-probes a plan submitted via
 // the agent's compact_context tool. If it fits within TargetMaxTokens (100k),
-// it commits the checkpoint immediately; otherwise it returns exact measured
-// input_tokens so the agent can trim further.
+// it commits the checkpoint immediately; otherwise it returns committed=false
+// with the exact measured input_tokens (> TargetMaxTokens), or afterTokens=-1
+// if the candidate still exceeded the model's context window so no exact count
+// could be measured.
 func VerifyAndCommitAgentPlan(
 	ctx context.Context,
 	client provider.Client,
@@ -600,19 +707,18 @@ func VerifyAndCommitAgentPlan(
 	}
 	candidate := buildCandidateContext(store, opts.SystemPrompt, materialized, upToSeq)
 
-	probeUsage, err = client.ProbeInputTokens(ctx, provider.Request{
-		Model:  opts.Model,
-		Effort: opts.Effort,
-		Input:  candidate,
-		Tools:  opts.Tools,
-	})
-	if err != nil {
-		return false, 0, provider.Usage{}, session.CompactionCheckpoint{}, err
-	}
-	if opts.OnUsage != nil {
+	afterTokens, probeUsage, err = probeCandidate(ctx, client, opts, candidate)
+	if opts.OnUsage != nil && probeUsage != (provider.Usage{}) {
 		opts.OnUsage(probeUsage)
 	}
-	afterTokens = probeUsage.InputTokens
+	if err != nil {
+		if provider.IsContextLengthError(err) && !isFatalCompactionErr(ctx, err) {
+			// Still larger than the context window: signal over-window without
+			// fabricating a token count.
+			return false, -1, probeUsage, session.CompactionCheckpoint{}, nil
+		}
+		return false, 0, probeUsage, session.CompactionCheckpoint{}, err
+	}
 	if afterTokens > TargetMaxTokens {
 		return false, afterTokens, probeUsage, session.CompactionCheckpoint{}, nil
 	}
@@ -640,6 +746,11 @@ func VerifyAndCommitAgentPlan(
 // cache using the pinned main model, verifies with ProbeInputTokens (zero
 // heuristics), retries up to MaxTrimRetries (3) times if over 100k tokens, and
 // falls back automatically to a Tier 2 full summary if still over budget.
+//
+// When the context is too large for any model call (the provider rejects
+// the planning or summary call as longer than the context window), it falls
+// back to model-free compaction instead: the Tier 1 default, then dropping
+// everything compactable with tombstones, each verified by the token probe.
 func RunAutoOrManual(
 	ctx context.Context,
 	client provider.Client,
@@ -680,7 +791,10 @@ func RunAutoOrManual(
 		}
 	}
 
+	attempts := 0
+	cause := ""
 	for attempt := 0; attempt <= MaxTrimRetries; attempt++ {
+		attempts = attempt + 1
 		planText, u, err := callStructuredCompaction(ctx, client, opts.Model, opts.Effort, compThread, opts.Tools, &provider.JSONSchemaFormat{
 			Name:        "ace_compaction_plan",
 			Description: "Declarative keep/drop/summarize compaction plan",
@@ -689,10 +803,14 @@ func RunAutoOrManual(
 		})
 		addUsage(u)
 		if err != nil {
-			var tlsErr *provider.TLSDowngradeError
-			if errors.As(err, &tlsErr) || ctx.Err() != nil {
+			if isFatalCompactionErr(ctx, err) {
 				return Outcome{TotalUsage: totalUsage}, err
 			}
+			if provider.IsContextLengthError(err) {
+				return runModelFreeFallback(ctx, client, store, opts, &totalUsage, addUsage, attempt,
+					"the context is too large for a model call to plan the compaction")
+			}
+			cause = fmt.Sprintf("the planning call failed: %v", err)
 			break // Fall through to automatic Tier 2 full summary fallback.
 		}
 
@@ -702,15 +820,19 @@ func RunAutoOrManual(
 			Role:  session.RoleAssistant,
 			Parts: []session.ContentPart{{Kind: session.PartText, Text: planText}},
 		})
+		retry := func(format string, args ...any) {
+			compThread = append(compThread, session.Item{
+				Kind:  session.KindMessage,
+				Role:  session.RoleUser,
+				Parts: []session.ContentPart{{Kind: session.PartText, Text: fmt.Sprintf(format, args...)}},
+			})
+		}
 
 		var plan Plan
 		if err := json.Unmarshal([]byte(stripCodeFence(planText)), &plan); err != nil {
+			cause = fmt.Sprintf("the plan was not valid JSON (%v)", err)
 			if attempt < MaxTrimRetries {
-				compThread = append(compThread, session.Item{
-					Kind:  session.KindMessage,
-					Role:  session.RoleUser,
-					Parts: []session.ContentPart{{Kind: session.PartText, Text: fmt.Sprintf("Invalid JSON plan (%v). Return valid JSON matching the schema. Target: <= %d tokens.", err, TargetMaxTokens)}},
-				})
+				retry("Invalid JSON plan (%v). Return valid JSON matching the schema. Target: <= %d tokens.", err, TargetMaxTokens)
 				continue
 			}
 			break
@@ -718,34 +840,33 @@ func RunAutoOrManual(
 
 		materialized, upToSeq, err := MaterializePlan(store, plan)
 		if err != nil {
+			cause = fmt.Sprintf("the plan could not be applied (%v)", err)
 			if attempt < MaxTrimRetries {
-				compThread = append(compThread, session.Item{
-					Kind:  session.KindMessage,
-					Role:  session.RoleUser,
-					Parts: []session.ContentPart{{Kind: session.PartText, Text: fmt.Sprintf("Compaction plan could not be materialized (%v). Revise and return a valid plan targeting <= %d tokens.", err, TargetMaxTokens)}},
-				})
+				retry("Compaction plan could not be materialized (%v). Revise and return a valid plan targeting <= %d tokens.", err, TargetMaxTokens)
 				continue
 			}
 			break
 		}
 
 		candidate := buildCandidateContext(store, opts.SystemPrompt, materialized, upToSeq)
-		probeUsage, err := client.ProbeInputTokens(ctx, provider.Request{
-			Model:  opts.Model,
-			Effort: opts.Effort,
-			Input:  candidate,
-			Tools:  opts.Tools,
-		})
+		tokens, probeUsage, err := probeCandidate(ctx, client, opts, candidate)
 		addUsage(probeUsage)
 		if err != nil {
-			var tlsErr *provider.TLSDowngradeError
-			if errors.As(err, &tlsErr) || ctx.Err() != nil {
+			if isFatalCompactionErr(ctx, err) {
 				return Outcome{TotalUsage: totalUsage}, err
 			}
-			break
+			if !provider.IsContextLengthError(err) {
+				cause = fmt.Sprintf("the token probe failed: %v", err)
+				break
+			}
+			cause = "the compacted context was still larger than the model's context window"
+			if attempt < MaxTrimRetries {
+				retry("The compacted context is still larger than the model's context window (retry %d of %d). Drop or summarize much more and return a revised JSON plan targeting <= %d tokens.", attempt+1, MaxTrimRetries, TargetMaxTokens)
+			}
+			continue
 		}
 
-		if probeUsage.InputTokens <= TargetMaxTokens {
+		if tokens <= TargetMaxTokens {
 			tier := plan.Preset
 			if tier == "" {
 				tier = "agent_plan"
@@ -755,7 +876,7 @@ func RunAutoOrManual(
 				Tier:              tier,
 				Reason:            plan.Reason,
 				BeforeTokens:      opts.CurrentInput,
-				AfterTokens:       probeUsage.InputTokens,
+				AfterTokens:       tokens,
 				Retries:           attempt,
 				Ops:               append([]session.CompactionOp(nil), plan.Ops...),
 				MaterializedItems: materialized,
@@ -766,29 +887,25 @@ func RunAutoOrManual(
 			return Outcome{Checkpoint: cp, TotalUsage: totalUsage}, nil
 		}
 
+		cause = fmt.Sprintf("no plan fit the %d-token target (the last measured %d tokens)", TargetMaxTokens, tokens)
 		if attempt < MaxTrimRetries {
 			// Give only exact current and target — no per-span heuristic counts.
-			compThread = append(compThread, session.Item{
-				Kind: session.KindMessage,
-				Role: session.RoleUser,
-				Parts: []session.ContentPart{{
-					Kind: session.PartText,
-					Text: fmt.Sprintf(
-						"Compacted context measured %d tokens, exceeding the maximum target of %d tokens (retry %d of %d). Trim further (drop or summarize more spans) and return a revised JSON plan.",
-						probeUsage.InputTokens,
-						TargetMaxTokens,
-						attempt+1,
-						MaxTrimRetries,
-					),
-				}},
-			})
+			retry("Compacted context measured %d tokens, exceeding the maximum target of %d tokens (retry %d of %d). Trim further (drop or summarize more spans) and return a revised JSON plan.",
+				tokens, TargetMaxTokens, attempt+1, MaxTrimRetries)
 		}
 	}
 
-	// Automatic Tier 2 full summary fallback after failed trim retries.
-	return runFullSummaryFallback(ctx, client, store, opts, &totalUsage, addUsage)
+	// Automatic Tier 2 full summary fallback.
+	return runFullSummaryFallback(ctx, client, store, opts, &totalUsage, addUsage, attempts-1, cause)
 }
 
+// runFullSummaryFallback asks the model for one handoff summary that
+// replaces everything compactable. retries is the number of plan retries made
+// before it, and cause says why the plan path failed; both are recorded in
+// the checkpoint. If keeping the newest response verbatim still exceeds
+// TargetMaxTokens, it retries summarizing the entire session without tail
+// protection before falling back to model-free compaction so a huge tail
+// cannot permanently wedge the session.
 func runFullSummaryFallback(
 	ctx context.Context,
 	client provider.Client,
@@ -796,100 +913,194 @@ func runFullSummaryFallback(
 	opts Options,
 	totalUsage *provider.Usage,
 	addUsage func(provider.Usage),
+	retries int,
+	cause string,
 ) (Outcome, error) {
+	if cause == "" {
+		cause = "the compaction plan failed"
+	}
 	active := store.ActiveSequencedItems()
 	if len(active) == 0 {
-		return Outcome{TotalUsage: *totalUsage}, errors.New("no active items available for full-summary fallback")
+		return Outcome{TotalUsage: *totalUsage}, errors.New("full-summary fallback: nothing to compact")
 	}
-	cutoffIdx := adjustCutoffToCleanBoundary(active, len(active)-1)
-	if cutoffIdx < 0 {
-		return Outcome{TotalUsage: *totalUsage}, errors.New("unable to find protocol-clean boundary for full-summary fallback")
-	}
-	upToSeq := active[cutoffIdx].Seq
-	firstSeq := active[0].Seq
-	spanStart := firstSeq
-	scopeDesc := fmt.Sprintf("seq %d..%d", firstSeq, upToSeq)
-	if prevCP, _ := store.LastCompaction(); prevCP != nil {
-		spanStart = 1
-		scopeDesc = fmt.Sprintf("the entire session through seq %d (incorporating the prior compacted checkpoint context up to seq %d plus seq %d..%d)", upToSeq, prevCP.UpToSeq, firstSeq, upToSeq)
-	}
+	lastSeq := active[len(active)-1].Seq
+	prevCP, _ := store.LastCompaction()
 
-	// Build directly from the clean active prefix (without failed JSON plan retry
-	// messages) so prompt cache stays warm without risking context overflow.
-	fallbackThread := store.ActiveContext(opts.SystemPrompt)
-	fallbackThread = append(fallbackThread, session.Item{
-		Kind: session.KindMessage,
-		Role: session.RoleUser,
-		Parts: []session.ContentPart{{
-			Kind: session.PartText,
-			Text: fmt.Sprintf(
-				"Automatic full-summary fallback: write one concise, self-contained handoff summary covering %s (goals, hard constraints, user corrections, architectural decisions, files modified, verification status, and exact next steps). Keep it well under %d tokens. All verbatim history remains retrievable via session_history.",
-				scopeDesc, TargetMaxTokens,
-			),
-		}},
-	})
+	for _, protectTail := range []bool{true, false} {
+		_, upToSeq, err := materializePlan(store, Plan{Preset: "tier2_full", DefaultAction: "drop"}, protectTail)
+		if err != nil {
+			if protectTail {
+				continue
+			}
+			return Outcome{TotalUsage: *totalUsage}, fmt.Errorf("full-summary fallback: %w", err)
+		}
+		firstSeq := active[0].Seq
+		spanStart := firstSeq
+		var scopeDesc string
+		switch {
+		case prevCP != nil && upToSeq <= prevCP.UpToSeq:
+			spanStart = 1
+			scopeDesc = fmt.Sprintf("the prior compacted checkpoint through seq %d", upToSeq)
+		case prevCP != nil:
+			spanStart = 1
+			scopeDesc = fmt.Sprintf("the entire session through seq %d (incorporating the prior compacted checkpoint context up to seq %d plus seq %d..%d)", upToSeq, prevCP.UpToSeq, firstSeq, upToSeq)
+		default:
+			scopeDesc = fmt.Sprintf("seq %d..%d", firstSeq, upToSeq)
+		}
 
-	summaryText, u, err := callStructuredCompaction(ctx, client, opts.Model, opts.Effort, fallbackThread, opts.Tools, nil)
-	addUsage(u)
-	if err != nil {
-		return Outcome{TotalUsage: *totalUsage}, fmt.Errorf("automatic full-summary fallback failed: %w", err)
-	}
+		tailNote := fmt.Sprintf("Do not summarize anything after seq %d; it stays in context verbatim.", upToSeq)
+		if upToSeq >= lastSeq {
+			tailNote = "This replaces the entire active context, including the newest response and its tool results, because keeping the tail verbatim still exceeded the token target."
+		}
 
-	summaryText = strings.TrimSpace(summaryText)
-	if summaryText == "" {
-		summaryText = fmt.Sprintf("Session history seq %d..%d compacted; query exact records via session_history.", spanStart, upToSeq)
-	}
-
-	materialized := []session.Item{
-		{
+		// Build directly from the clean active prefix (without failed JSON plan retry
+		// messages) so prompt cache stays warm without risking context overflow.
+		fallbackThread := store.ActiveContext(opts.SystemPrompt)
+		fallbackThread = append(fallbackThread, session.Item{
 			Kind: session.KindMessage,
 			Role: session.RoleUser,
 			Parts: []session.ContentPart{{
 				Kind: session.PartText,
-				Text: fmt.Sprintf("[Full Compaction Summary | seq %d..%d | all originals available via session_history]\n%s", spanStart, upToSeq, summaryText),
+				Text: fmt.Sprintf(
+					"Automatic full-summary fallback: write one concise, self-contained handoff summary covering %s: the user's goals, hard constraints, user corrections, decisions made and why, files changed, verification status, open problems, and exact next steps. %s Keep it well under %d tokens. All verbatim history remains retrievable via session_history.",
+					scopeDesc, tailNote, TargetMaxTokens,
+				),
 			}},
-		},
-	}
+		})
 
-	candidate := buildCandidateContext(store, opts.SystemPrompt, materialized, upToSeq)
-	probeU, probeErr := client.ProbeInputTokens(ctx, provider.Request{
-		Model:  opts.Model,
-		Effort: opts.Effort,
-		Input:  candidate,
-		Tools:  opts.Tools,
-	})
-	addUsage(probeU)
-	if probeErr != nil {
-		var tlsErr *provider.TLSDowngradeError
-		if errors.As(probeErr, &tlsErr) || ctx.Err() != nil {
-			return Outcome{TotalUsage: *totalUsage}, probeErr
+		summaryText, u, err := callStructuredCompaction(ctx, client, opts.Model, opts.Effort, fallbackThread, opts.Tools, nil)
+		addUsage(u)
+		if err != nil {
+			if !isFatalCompactionErr(ctx, err) && provider.IsContextLengthError(err) {
+				return runModelFreeFallback(ctx, client, store, opts, totalUsage, addUsage, retries+1,
+					"the context is too large for a model call to write a summary")
+			}
+			return Outcome{TotalUsage: *totalUsage}, fmt.Errorf("automatic full-summary fallback failed: %w", err)
 		}
-		return Outcome{TotalUsage: *totalUsage}, fmt.Errorf("verify full-summary compaction token budget: %w", probeErr)
-	}
-	if probeU.InputTokens > TargetMaxTokens {
-		return Outcome{TotalUsage: *totalUsage}, fmt.Errorf(
-			"full-summary fallback context measured %d tokens, exceeding maximum target of %d tokens",
-			probeU.InputTokens, TargetMaxTokens,
-		)
-	}
 
-	cp := session.CompactionCheckpoint{
-		UpToSeq:           upToSeq,
-		Tier:              "tier2_full",
-		Reason:            "automatic full summary fallback after trim retries",
-		BeforeTokens:      opts.CurrentInput,
-		AfterTokens:       probeU.InputTokens,
-		Retries:           MaxTrimRetries,
-		MaterializedItems: materialized,
-	}.Clone()
-	if _, err := store.AppendCompaction(opts.TurnID, opts.StepID, cp); err != nil {
-		return Outcome{TotalUsage: *totalUsage}, err
+		summaryText = strings.TrimSpace(summaryText)
+		if summaryText == "" {
+			summaryText = fmt.Sprintf("Session history seq %d..%d compacted; query exact records via session_history.", spanStart, upToSeq)
+		}
+
+		materialized := []session.Item{
+			{
+				Kind: session.KindMessage,
+				Role: session.RoleUser,
+				Parts: []session.ContentPart{{
+					Kind: session.PartText,
+					Text: fmt.Sprintf("[Full Compaction Summary | seq %d..%d | all originals available via session_history]\n%s", spanStart, upToSeq, summaryText),
+				}},
+			},
+		}
+
+		candidate := buildCandidateContext(store, opts.SystemPrompt, materialized, upToSeq)
+		tokens, probeU, probeErr := probeCandidate(ctx, client, opts, candidate)
+		addUsage(probeU)
+		if probeErr != nil {
+			if isFatalCompactionErr(ctx, probeErr) {
+				return Outcome{TotalUsage: *totalUsage}, probeErr
+			}
+			if provider.IsContextLengthError(probeErr) {
+				return runModelFreeFallback(ctx, client, store, opts, totalUsage, addUsage, retries+1,
+					"even the full summary left the context larger than the model's context window")
+			}
+			return Outcome{TotalUsage: *totalUsage}, fmt.Errorf("verify full-summary compaction token budget: %w", probeErr)
+		}
+		if tokens > TargetMaxTokens {
+			if protectTail && upToSeq < lastSeq {
+				// The protected tail alone kept the compacted context over 100k;
+				// retry full summary across the entire session including the tail.
+				continue
+			}
+			return runModelFreeFallback(ctx, client, store, opts, totalUsage, addUsage, retries+1,
+				fmt.Sprintf("full-summary fallback measured %d tokens, over the %d-token target", tokens, TargetMaxTokens))
+		}
+
+		cp := session.CompactionCheckpoint{
+			UpToSeq:           upToSeq,
+			Tier:              "tier2_full",
+			Reason:            "automatic full-summary fallback because " + cause,
+			BeforeTokens:      opts.CurrentInput,
+			AfterTokens:       tokens,
+			Retries:           retries,
+			MaterializedItems: materialized,
+		}.Clone()
+		if _, err := store.AppendCompaction(opts.TurnID, opts.StepID, cp); err != nil {
+			return Outcome{TotalUsage: *totalUsage}, err
+		}
+		return Outcome{
+			Checkpoint:   cp,
+			TotalUsage:   *totalUsage,
+			UsedFallback: true,
+		}, nil
 	}
-	return Outcome{
-		Checkpoint:   cp,
-		TotalUsage:   *totalUsage,
-		UsedFallback: true,
-	}, nil
+	return runModelFreeFallback(ctx, client, store, opts, totalUsage, addUsage, retries+1, cause)
+}
+
+// runModelFreeFallback compacts without any model call, for a context too
+// large for one. It tries, in order, until one fits TargetMaxTokens: the
+// Tier 1 default (prune tool traffic and reasoning, keep messages), dropping
+// everything compactable with tombstones, and the same without protecting
+// the newest model response. Originals stay retrievable via session_history.
+func runModelFreeFallback(
+	ctx context.Context,
+	client provider.Client,
+	store *session.Store,
+	opts Options,
+	totalUsage *provider.Usage,
+	addUsage func(provider.Usage),
+	retries int,
+	cause string,
+) (Outcome, error) {
+	steps := []struct {
+		plan        Plan
+		protectTail bool
+		desc        string
+	}{
+		{Plan{Preset: "tier1_prune_tools"}, true, "pruning tool output and reasoning"},
+		{Plan{Preset: "tier2_full", DefaultAction: "drop"}, true, "dropping all older context"},
+		{Plan{Preset: "tier2_full", DefaultAction: "drop"}, false, "dropping all context, including the newest response"},
+	}
+	var failures []string
+	for _, st := range steps {
+		materialized, upToSeq, err := materializePlan(store, st.plan, st.protectTail)
+		if err != nil {
+			failures = append(failures, fmt.Sprintf("%s: %v", st.desc, err))
+			continue
+		}
+		candidate := buildCandidateContext(store, opts.SystemPrompt, materialized, upToSeq)
+		tokens, u, err := probeCandidate(ctx, client, opts, candidate)
+		addUsage(u)
+		if err != nil {
+			if isFatalCompactionErr(ctx, err) {
+				return Outcome{TotalUsage: *totalUsage}, err
+			}
+			if provider.IsContextLengthError(err) {
+				failures = append(failures, st.desc+": still larger than the context window")
+				continue
+			}
+			return Outcome{TotalUsage: *totalUsage}, fmt.Errorf("verify model-free compaction token budget: %w", err)
+		}
+		if tokens > TargetMaxTokens {
+			failures = append(failures, fmt.Sprintf("%s: %d tokens, over the %d-token target", st.desc, tokens, TargetMaxTokens))
+			continue
+		}
+		cp := session.CompactionCheckpoint{
+			UpToSeq:           upToSeq,
+			Tier:              st.plan.Preset,
+			Reason:            fmt.Sprintf("model-free fallback (%s) because %s", st.desc, cause),
+			BeforeTokens:      opts.CurrentInput,
+			AfterTokens:       tokens,
+			Retries:           retries,
+			MaterializedItems: materialized,
+		}.Clone()
+		if _, err := store.AppendCompaction(opts.TurnID, opts.StepID, cp); err != nil {
+			return Outcome{TotalUsage: *totalUsage}, err
+		}
+		return Outcome{Checkpoint: cp, TotalUsage: *totalUsage, UsedFallback: true}, nil
+	}
+	return Outcome{TotalUsage: *totalUsage}, fmt.Errorf("model-free compaction failed (%s): %s", cause, strings.Join(failures, "; "))
 }
 
 func addProviderUsage(a, b provider.Usage) provider.Usage {
@@ -985,7 +1196,9 @@ func callStructuredCompaction(
 	text, usage, err := runOnce(len(tools) == 0)
 	if err != nil && len(tools) > 0 {
 		var apiErr *provider.APIError
-		if errors.As(err, &apiErr) && apiErr.StatusCode == 400 {
+		// A 400 may mean the provider rejects tool_choice="none"; retry without
+		// tools, unless the request was simply too long, which would fail again.
+		if errors.As(err, &apiErr) && apiErr.StatusCode == 400 && !provider.IsContextLengthError(err) {
 			text2, usage2, err2 := runOnce(true)
 			return text2, addProviderUsage(usage, usage2), err2
 		}
@@ -1020,14 +1233,18 @@ func buildCompactionPrompt(manifest []session.ManifestEntry, prevCP *session.Com
 	}
 	b.WriteString(`
 Return a JSON compaction plan over the active sequence items below.
-- Default Tier 1 ("tier1_prune_tools") keeps user/assistant messages verbatim and prunes tool/reasoning traffic.
-- Default Tier 2 ("tier2_full") drops uncovered items (and the prior checkpoint) so your summary ops replace them concisely.
-- Set drop_previous_checkpoint=true if you want to discard/re-summarize a previously compacted checkpoint instead of carrying it forward.
-- You may override any individual seq or span (from_seq..to_seq) with:
-  * "keep": preserve exact original bytes verbatim (no need to re-type text)
-  * "drop": remove with a short tombstone "note"
+- Default Tier 1 ("tier1_prune_tools") keeps user and assistant messages verbatim and prunes tool and reasoning traffic.
+- Tier 2 ("tier2_full") drops every item no op covers, and replaces the previous checkpoint, so your summarize ops carry what matters.
+- Set drop_previous_checkpoint=true to replace a previous checkpoint instead of carrying it forward verbatim. Ops over its seq range may summarize or drop parts of it (not keep them); parts no op covers become tombstones.
+- Override any seq or span (from_seq..to_seq) with:
+  * "keep": preserve the original item verbatim (no need to re-type it)
+  * "drop": remove it, leaving a tombstone with your short "note"
   * "summarize": replace the span with your concise "summary"
-- Every original item (including dropped/summarized spans) remains permanently stored and retrievable via session_history.
+  When spans overlap, the narrowest one wins.
+- What to preserve in your keep/summarize ops: the user's goals, hard constraints, user corrections, decisions made and why, relevant file paths and edits, verification status, open errors or blockers, and unfinished work.
+- What can be compacted: with keep_recent_turns=0 (the default), everything except the newest model response and its tool results; with keep_recent_turns=N, everything before the latest N turns. An op that covers no compactable item is rejected, so do not target the protected tail.
+- The result is measured with the real model and must fit the target. An invalid or oversized plan is sent back for revision up to 3 times; after that, an automatic full summary is used instead.
+- Every original item, including dropped and summarized spans, stays permanently stored and retrievable via session_history.
 
 Active item manifest (factual byte/line counts):
 `)

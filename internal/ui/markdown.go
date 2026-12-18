@@ -4,12 +4,14 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"sort"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 
 	"gioui.org/f32"
 	"gioui.org/font"
+	"gioui.org/io/pointer"
 	"gioui.org/layout"
 	"gioui.org/op"
 	"gioui.org/op/clip"
@@ -35,6 +37,27 @@ const (
 	mdBlockRule
 )
 
+const (
+	// mdTabWidth is the tab stop width used when rendering code.
+	mdTabWidth = 4
+	// maxListDepth is the deepest list nesting level; more deeply indented
+	// items render at this level.
+	maxListDepth = 4
+	// maxQuoteDepth is the deepest blockquote nesting level; quote markers
+	// beyond it are dropped and their content renders at this level.
+	maxQuoteDepth = 4
+	// maxInlineNesting bounds nested emphasis, strikethrough, link labels, and
+	// image descriptions; delimiters nested deeper render as plain text.
+	maxInlineNesting = 16
+	// maxMDImageHeight caps the rendered height of a Markdown image.
+	maxMDImageHeight = unit.Dp(480)
+	// maxTableCols and maxTableCells bound a pipe table rendered as a grid,
+	// which lays out every cell on every frame; a larger table renders as
+	// its source lines in a code block instead, so no content is lost.
+	maxTableCols  = 64
+	maxTableCells = 5000
+)
+
 type mdDoc struct {
 	Blocks []mdBlock
 }
@@ -53,9 +76,9 @@ type mdBlock struct {
 }
 
 type mdListItem struct {
-	Depth   int // 0..4 nesting depth
+	Depth   int // 0..maxListDepth nesting depth
 	Ordered bool
-	Number  int
+	Number  int // displayed number: a list's first item sets the start, later items count up
 	Task    int // 0 = normal bullet/number, 1 = unchecked [ ], 2 = checked [x]
 	Spans   []mdSpan
 }
@@ -67,6 +90,21 @@ type mdSpan struct {
 	Code   bool
 	Strike bool
 	Link   bool
+	URL    string // link destination when Link is set
+	Title  string // optional link or image title
+	Image  bool   // inline image; Text holds its alt text
+	Src    string // image destination when Image is set
+	Muted  bool   // secondary text added at render time (link destinations, image errors)
+}
+
+// MarkdownImage is the state of a local Markdown image, as reported by the
+// mdThemeOpts.Image hook.
+type MarkdownImage struct {
+	Ready  bool
+	Failed bool
+	Err    string
+	Op     paint.ImageOp
+	Size   image.Point // pixel size of Op
 }
 
 type cachedMarkdown struct {
@@ -79,6 +117,20 @@ type mdThemeOpts struct {
 	TextColor color.NRGBA
 	MutedCol  color.NRGBA
 	CodeBg    color.NRGBA
+
+	// OpenLink, when non-nil, makes links whose URL scheme is http, https,
+	// or mailto clickable and is called with the destination when one is
+	// clicked. Other links render styled but inert, followed by their URL in
+	// muted text when it differs from the label.
+	OpenLink func(url string)
+	// Image, when non-nil, resolves local image destinations (relative or
+	// absolute paths and file: URLs), passed as written in the Markdown
+	// except that backslash escapes are resolved. It is called every frame
+	// the image is laid out, so it must be cheap; it owns path resolution,
+	// access checks, decoding, caching, and invalidating the window once a
+	// pending image is ready. Images with any other scheme, or starting with
+	// two slashes or backslashes in any mix, never reach the hook.
+	Image func(dest string) MarkdownImage
 }
 
 func defaultMDTheme() mdThemeOpts {
@@ -88,6 +140,91 @@ func defaultMDTheme() mdThemeOpts {
 		MutedCol:  uiPalette.TextMuted,
 		CodeBg:    uiPalette.CardAlt,
 	}
+}
+
+// linkClickable reports whether a link to url gets a click target.
+func (o mdThemeOpts) linkClickable(url string) bool {
+	if o.OpenLink == nil {
+		return false
+	}
+	switch mdURLScheme(url) {
+	case "http", "https", "mailto":
+		return true
+	}
+	return false
+}
+
+// mdURLScheme returns the lowercase URI scheme of dest, or "" when it has
+// none. A single letter before the colon is a Windows drive letter
+// (C:\img.png), not a scheme.
+func mdURLScheme(dest string) string {
+	dest = strings.TrimSpace(dest)
+	colon := strings.IndexByte(dest, ':')
+	if colon < 2 {
+		return ""
+	}
+	for i := 0; i < colon; i++ {
+		c := dest[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z':
+		case i > 0 && (c >= '0' && c <= '9' || c == '+' || c == '-' || c == '.'):
+		default:
+			return ""
+		}
+	}
+	return strings.ToLower(dest[:colon])
+}
+
+// isRemoteImageSource reports whether an image destination must not be
+// handed to the local image hook: any control character, any scheme other than
+// local file:, remote/UNC file: URLs (file://host/..., file://///...,
+// file:/\...), and network-path references starting with two slashes or
+// backslashes in any mix (//, \\, /\, or \/, all UNC paths on Windows).
+func isRemoteImageSource(dest string) bool {
+	dest = strings.TrimSpace(dest)
+	for i := 0; i < len(dest); i++ {
+		if dest[i] < 0x20 || dest[i] == 0x7f {
+			return true
+		}
+	}
+	if len(dest) >= 2 && (dest[0] == '/' || dest[0] == '\\') && (dest[1] == '/' || dest[1] == '\\') {
+		return true
+	}
+	scheme := mdURLScheme(dest)
+	if scheme == "" {
+		return false
+	}
+	if scheme != "file" {
+		return true
+	}
+	rest := dest[len("file:"):]
+	// Reject file: UNC/remote authorities and mixed slash prefixes:
+	// - file://host/... where host is neither empty nor localhost
+	// - file://///... (4+ slashes after file:, leaving //host/... path)
+	// - file:\\..., file:/\..., file:\/..., file:///\\...
+	if len(rest) >= 2 && (rest[0] == '/' || rest[0] == '\\') && (rest[1] == '/' || rest[1] == '\\') {
+		if rest[0] != '/' || rest[1] != '/' {
+			return true
+		}
+		afterSlashes := rest[2:]
+		endAuth := strings.IndexAny(afterSlashes, `/\?#`)
+		auth := afterSlashes
+		pathPart := ""
+		if endAuth >= 0 {
+			auth = afterSlashes[:endAuth]
+			pathPart = afterSlashes[endAuth:]
+		}
+		if auth != "" && !strings.EqualFold(auth, "localhost") {
+			return true
+		}
+		if len(pathPart) >= 1 && pathPart[0] == '\\' {
+			return true
+		}
+		if len(pathPart) >= 2 && (pathPart[0] == '/' || pathPart[0] == '\\') && (pathPart[1] == '/' || pathPart[1] == '\\') {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *App) parseMarkdownCached(key, raw string) mdDoc {
@@ -109,10 +246,15 @@ func (a *App) parseMarkdownCached(key, raw string) mdDoc {
 	return doc
 }
 
-// layoutMarkdown renders CommonMark + GFM Markdown (headings, bold, italic,
-// bold-italic, inline code pills, fenced code blocks with copy/selection,
-// nested ordered/unordered/task lists, blockquotes, GFM pipe tables, links,
-// strikethrough, and horizontal rules) using pure standard gioui.org packages.
+// layoutMarkdown renders the Markdown subset parseMarkdown recognizes using
+// standard gioui.org packages: ATX headings; paragraphs with hard line
+// breaks; emphasis, strong, strikethrough, and inline code; inline links with
+// optional titles, <scheme:...> and <email> autolinks, and inline images;
+// fenced code blocks with a copy button; ordered, unordered, and task lists
+// nested up to maxListDepth; blockquotes nested up to maxQuoteDepth; GFM pipe
+// tables with column alignment; and thematic breaks. Setext headings,
+// indented code blocks, reference links, raw HTML, and footnotes are not
+// recognized and render as plain text.
 func (a *App) layoutMarkdown(gtx layout.Context, cacheKey, src string, opts mdThemeOpts) layout.Dimensions {
 	if strings.TrimSpace(src) == "" {
 		return layout.Dimensions{}
@@ -179,7 +321,7 @@ func (a *App) layoutMDBlock(gtx layout.Context, blockKey string, b mdBlock, opts
 		if b.Level <= 2 {
 			return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					return a.layoutRichSpans(gtx, headSpans, sz, col, opts, text.Start)
+					return a.layoutMDText(gtx, blockKey, headSpans, sz, col, opts, text.Start)
 				}),
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 					if b.Level != 1 {
@@ -189,10 +331,10 @@ func (a *App) layoutMDBlock(gtx layout.Context, blockKey string, b mdBlock, opts
 				}),
 			)
 		}
-		return a.layoutRichSpans(gtx, headSpans, sz, col, opts, text.Start)
+		return a.layoutMDText(gtx, blockKey, headSpans, sz, col, opts, text.Start)
 
 	case mdBlockParagraph:
-		return a.layoutRichSpans(gtx, b.Spans, opts.BaseSize, opts.TextColor, opts, text.Start)
+		return a.layoutMDText(gtx, blockKey, b.Spans, opts.BaseSize, opts.TextColor, opts, text.Start)
 
 	case mdBlockRule:
 		return layout.Inset{Top: unit.Dp(4), Bottom: unit.Dp(4)}.Layout(gtx, drawDividerH)
@@ -241,6 +383,7 @@ func (a *App) layoutMDBlock(gtx layout.Context, blockKey string, b mdBlock, opts
 		rows := make([]layout.FlexChild, 0, len(b.ListItems)*2)
 		for li, item := range b.ListItems {
 			it := item
+			itemKey := fmt.Sprintf("%s:li%d", blockKey, li)
 			if li > 0 {
 				rows = append(rows, layout.Rigid(layout.Spacer{Height: unit.Dp(4)}.Layout))
 			}
@@ -252,7 +395,7 @@ func (a *App) layoutMDBlock(gtx layout.Context, blockKey string, b mdBlock, opts
 							return a.layoutMDListMarker(gtx, it, opts)
 						}),
 						layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-							return a.layoutRichSpans(gtx, it.Spans, opts.BaseSize, opts.TextColor, opts, text.Start)
+							return a.layoutMDText(gtx, itemKey, it.Spans, opts.BaseSize, opts.TextColor, opts, text.Start)
 						}),
 					)
 				})
@@ -261,7 +404,7 @@ func (a *App) layoutMDBlock(gtx layout.Context, blockKey string, b mdBlock, opts
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx, rows...)
 
 	case mdBlockTable:
-		return a.layoutMDTable(gtx, b, opts)
+		return a.layoutMDTable(gtx, blockKey, b, opts)
 	}
 	return layout.Dimensions{}
 }
@@ -316,6 +459,39 @@ func (a *App) layoutMDListMarker(gtx layout.Context, it mdListItem, opts mdTheme
 	return layout.Inset{Right: unit.Dp(7)}.Layout(gtx, lbl.Layout)
 }
 
+// expandTabs replaces every tab in s with spaces up to the next multiple of
+// tabWidth columns (a tabWidth below 1 counts as 1). Each rune occupies one
+// column, columns restart after '\n' and '\r', and all other bytes,
+// including invalid UTF-8, are copied unchanged.
+func expandTabs(s string, tabWidth int) string {
+	if !strings.Contains(s, "\t") {
+		return s
+	}
+	tabWidth = max(tabWidth, 1)
+	var sb strings.Builder
+	sb.Grow(len(s) + 8)
+	col := 0
+	for i := 0; i < len(s); {
+		_, size := utf8.DecodeRuneInString(s[i:])
+		switch s[i] {
+		case '\t':
+			n := tabWidth - col%tabWidth
+			for range n {
+				sb.WriteByte(' ')
+			}
+			col += n
+		case '\n', '\r':
+			sb.WriteByte(s[i])
+			col = 0
+		default:
+			sb.WriteString(s[i : i+size])
+			col++
+		}
+		i += size
+	}
+	return sb.String()
+}
+
 func (a *App) layoutMDCodeBlock(gtx layout.Context, blockKey string, b mdBlock, opts mdThemeOpts) layout.Dimensions {
 	cpClk := a.copyClick("mdcode:" + blockKey)
 	if cpClk.Clicked(gtx) {
@@ -347,7 +523,7 @@ func (a *App) layoutMDCodeBlock(gtx layout.Context, blockKey string, b mdBlock, 
 			}))
 		}
 		rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			lbl := material.Caption(a.th, b.CodeText)
+			lbl := material.Caption(a.th, expandTabs(b.CodeText, mdTabWidth))
 			lbl.State = a.selectable("mdcode:" + blockKey)
 			lbl.Font.Typeface = fonts.MonoTypeface
 			lbl.TextSize = codeSize
@@ -367,13 +543,8 @@ func (a *App) layoutMDCodeBlock(gtx layout.Context, blockKey string, b mdBlock, 
 	})
 }
 
-func (a *App) layoutMDTable(gtx layout.Context, b mdBlock, opts mdThemeOpts) layout.Dimensions {
+func (a *App) layoutMDTable(gtx layout.Context, blockKey string, b mdBlock, opts mdThemeOpts) layout.Dimensions {
 	numCols := len(b.TableHead)
-	for _, r := range b.TableRows {
-		if len(r) > numCols {
-			numCols = len(r)
-		}
-	}
 	if numCols == 0 {
 		return layout.Dimensions{}
 	}
@@ -399,9 +570,10 @@ func (a *App) layoutMDTable(gtx layout.Context, b mdBlock, opts mdThemeOpts) lay
 						cellSpans[si] = sp
 					}
 				}
+				cellKey := fmt.Sprintf("%s:h%d", blockKey, colIdx)
 				cols[ci] = layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 					return layout.UniformInset(unit.Dp(6)).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-						return a.layoutRichSpans(gtx, cellSpans, cellSize, uiPalette.Accent, opts, colAlign(colIdx))
+						return a.layoutMDText(gtx, cellKey, cellSpans, cellSize, uiPalette.Accent, opts, colAlign(colIdx))
 					})
 				})
 			}
@@ -411,7 +583,7 @@ func (a *App) layoutMDTable(gtx layout.Context, b mdBlock, opts mdThemeOpts) lay
 	}
 
 	for ri, row := range b.TableRows {
-		rCells := row
+		rIdx, rCells := ri, row
 		alt := ri%2 == 1
 		rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 			return layout.Stack{}.Layout(gtx,
@@ -429,9 +601,10 @@ func (a *App) layoutMDTable(gtx layout.Context, b mdBlock, opts mdThemeOpts) lay
 						if colIdx < len(rCells) {
 							cellSpans = rCells[colIdx]
 						}
+						cellKey := fmt.Sprintf("%s:r%d:c%d", blockKey, rIdx, colIdx)
 						cols[ci] = layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 							return layout.UniformInset(unit.Dp(6)).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-								return a.layoutRichSpans(gtx, cellSpans, cellSize, opts.TextColor, opts, colAlign(colIdx))
+								return a.layoutMDText(gtx, cellKey, cellSpans, cellSize, opts.TextColor, opts, colAlign(colIdx))
 							})
 						})
 					}
@@ -446,10 +619,191 @@ func (a *App) layoutMDTable(gtx layout.Context, b mdBlock, opts mdThemeOpts) lay
 	})
 }
 
-// --- Multi-span rich-text layout engine using standard gioui.org/text ---
+// --- Images and links ---
+
+// soleImage returns the image span when spans hold exactly one image and
+// otherwise only whitespace.
+func soleImage(spans []mdSpan) (mdSpan, bool) {
+	var img mdSpan
+	found := false
+	for _, sp := range spans {
+		if sp.Image {
+			if found {
+				return mdSpan{}, false
+			}
+			img, found = sp, true
+			continue
+		}
+		if strings.TrimSpace(sp.Text) != "" {
+			return mdSpan{}, false
+		}
+	}
+	return img, found
+}
+
+// layoutMDText lays out a paragraph-like run of spans. An image alone in the
+// run renders as an image block in its place; otherwise images render inline
+// as alt-text chips and their image blocks follow the text, in order.
+func (a *App) layoutMDText(gtx layout.Context, key string, spans []mdSpan, baseSize unit.Sp, baseCol color.NRGBA, opts mdThemeOpts, align text.Alignment) layout.Dimensions {
+	if img, ok := soleImage(spans); ok {
+		return a.layoutMDImage(gtx, key+":img0", img, opts)
+	}
+	var images []mdSpan
+	for _, sp := range spans {
+		if sp.Image {
+			images = append(images, sp)
+		}
+	}
+	if len(images) == 0 {
+		return a.layoutRichSpans(gtx, key, spans, baseSize, baseCol, opts, align)
+	}
+	children := make([]layout.FlexChild, 0, 1+2*len(images))
+	children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+		return a.layoutRichSpans(gtx, key, spans, baseSize, baseCol, opts, align)
+	}))
+	for i, img := range images {
+		imgKey, sp := fmt.Sprintf("%s:img%d", key, i), img
+		children = append(children,
+			layout.Rigid(layout.Spacer{Height: unit.Dp(6)}.Layout),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return a.layoutMDImage(gtx, imgKey, sp, opts)
+			}),
+		)
+	}
+	return layout.Flex{Axis: layout.Vertical}.Layout(gtx, children...)
+}
+
+func imageAltLabel(sp mdSpan) string {
+	alt := strings.TrimSpace(sp.Text)
+	if alt == "" {
+		alt = "image"
+	}
+	return "[image: " + alt + "]"
+}
+
+// resolveMDImage decides how an image span renders. It returns fallback
+// text spans when the image cannot be drawn: remote images, which are never
+// fetched, render as their alt text and URL, and local images without a
+// hook, or whose loading failed, render as their alt text and the error.
+// Otherwise it returns the hook's state, which is either ready or pending.
+func resolveMDImage(sp mdSpan, opts mdThemeOpts) (MarkdownImage, []mdSpan) {
+	alt := mdSpan{Text: imageAltLabel(sp), Link: sp.Link, URL: sp.URL}
+	if isRemoteImageSource(sp.Src) {
+		if sp.Link && sp.URL != "" && sp.URL == sp.Src {
+			return MarkdownImage{}, []mdSpan{{Text: imageAltLabel(sp)}, {Text: " "}, {Text: sp.Src, Link: true, URL: sp.Src}}
+		}
+		return MarkdownImage{}, []mdSpan{alt, {Text: " "}, {Text: sp.Src, Link: true, URL: sp.Src}}
+	}
+	if opts.Image == nil {
+		return MarkdownImage{}, []mdSpan{alt}
+	}
+	img := opts.Image(sp.Src)
+	if img.Failed || (img.Ready && (img.Size.X <= 0 || img.Size.Y <= 0)) {
+		if img.Err == "" {
+			return img, []mdSpan{alt}
+		}
+		return img, []mdSpan{alt, {Text: " " + img.Err, Muted: true}}
+	}
+	return img, nil
+}
+
+// layoutMDImage renders one image block: the image itself, a placeholder
+// while it loads, or the fallback text from resolveMDImage.
+func (a *App) layoutMDImage(gtx layout.Context, key string, sp mdSpan, opts mdThemeOpts) layout.Dimensions {
+	img, fallback := resolveMDImage(sp, opts)
+	if fallback != nil {
+		return a.layoutRichSpans(gtx, key, fallback, opts.BaseSize, opts.TextColor, opts, text.Start)
+	}
+	if !img.Ready {
+		return fillRoundedCard(gtx, opts.CodeBg, uiPalette.Border, unit.Dp(5), unit.Dp(8), func(gtx layout.Context) layout.Dimensions {
+			lbl := material.Caption(a.th, "Loading image…")
+			lbl.Color = opts.MutedCol
+			return lbl.Layout(gtx)
+		})
+	}
+
+	size := mdImageDisplaySize(img.Size, gtx.Constraints.Max.X, gtx.Dp(maxMDImageHeight))
+	if size.X <= 0 || size.Y <= 0 {
+		return layout.Dimensions{}
+	}
+	draw := func(gtx layout.Context) layout.Dimensions {
+		area := clip.Rect{Max: size}.Push(gtx.Ops)
+		scale := f32.Pt(float32(size.X)/float32(img.Size.X), float32(size.Y)/float32(img.Size.Y))
+		tr := op.Affine(f32.AffineId().Scale(f32.Point{}, scale)).Push(gtx.Ops)
+		img.Op.Add(gtx.Ops)
+		paint.PaintOp{}.Add(gtx.Ops)
+		tr.Pop()
+		area.Pop()
+		return layout.Dimensions{Size: size}
+	}
+	if sp.Link && opts.linkClickable(sp.URL) {
+		return a.layoutMDLinkArea(gtx, "mdlink:"+key, sp.URL, opts, draw)
+	}
+	return draw(gtx)
+}
+
+// mdImageDisplaySize scales a natural pixel size down to fit within maxW by
+// maxH while preserving the aspect ratio; it never scales up.
+func mdImageDisplaySize(natural image.Point, maxW, maxH int) image.Point {
+	if natural.X <= 0 || natural.Y <= 0 || maxW <= 0 || maxH <= 0 {
+		return image.Point{}
+	}
+	scale := min(1, float64(maxW)/float64(natural.X), float64(maxH)/float64(natural.Y))
+	w := max(1, int(float64(natural.X)*scale+0.5))
+	h := max(1, int(float64(natural.Y)*scale+0.5))
+	return image.Pt(min(w, maxW), min(h, maxH))
+}
+
+// layoutMDLinkArea lays out w as a click target that passes url to
+// opts.OpenLink, showing the pointer cursor over it.
+func (a *App) layoutMDLinkArea(gtx layout.Context, clickKey, url string, opts mdThemeOpts, w layout.Widget) layout.Dimensions {
+	clk := a.copyClick(clickKey)
+	if clk.Clicked(gtx) && opts.OpenLink != nil {
+		opts.OpenLink(url)
+	}
+	return clk.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		pointer.CursorPointer.Add(gtx.Ops)
+		return w(gtx)
+	})
+}
+
+// prepareRichSpans expands tabs in inline code, gives image chips without
+// alt text a label, and appends the destination of each link that is not
+// clickable, in muted text, when it differs from the link's label.
+func prepareRichSpans(spans []mdSpan, opts mdThemeOpts) []mdSpan {
+	out := make([]mdSpan, 0, len(spans)+1)
+	var label strings.Builder
+	for i, sp := range spans {
+		if sp.Code {
+			sp.Text = expandTabs(sp.Text, mdTabWidth)
+		}
+		if sp.Image && strings.TrimSpace(sp.Text) == "" {
+			sp.Text = "image"
+		}
+		out = append(out, sp)
+		if !sp.Link || sp.Image {
+			continue
+		}
+		label.WriteString(sp.Text)
+		if i+1 < len(spans) && spans[i+1].Link && !spans[i+1].Image && spans[i+1].URL == sp.URL {
+			continue
+		}
+		lbl := strings.TrimSpace(label.String())
+		label.Reset()
+		if sp.URL == "" || opts.linkClickable(sp.URL) {
+			continue
+		}
+		if sp.URL != lbl && sp.URL != "mailto:"+lbl {
+			out = append(out, mdSpan{Text: " (" + sp.URL + ")", Muted: true})
+		}
+	}
+	return out
+}
+
+// --- Multi-span rich text layout using gioui.org/text ---
 
 type shapedPiece struct {
-	span         mdSpan
+	span         mdSpan // style of the piece; Text holds only the shaped portion
 	call         op.CallOp
 	width        int
 	trimmedWidth int
@@ -457,6 +811,13 @@ type shapedPiece struct {
 	ascent       int
 	descent      int
 	padX         int
+	complete     bool // the piece holds all of the text it was shaped from
+}
+
+// isPillSpan reports whether a span renders on a pill background (inline
+// code and image chips).
+func isPillSpan(sp mdSpan) bool {
+	return sp.Code || sp.Image
 }
 
 func isSinglePlainSpan(spans []mdSpan) bool {
@@ -464,13 +825,14 @@ func isSinglePlainSpan(spans []mdSpan) bool {
 		return false
 	}
 	sp := spans[0]
-	return !sp.Code && !sp.Strike && !sp.Link
+	return !sp.Code && !sp.Strike && !sp.Link && !sp.Image && !sp.Muted
 }
 
-func (a *App) layoutRichSpans(gtx layout.Context, spans []mdSpan, baseSize unit.Sp, baseCol color.NRGBA, opts mdThemeOpts, align text.Alignment) layout.Dimensions {
+func (a *App) layoutRichSpans(gtx layout.Context, key string, spans []mdSpan, baseSize unit.Sp, baseCol color.NRGBA, opts mdThemeOpts, align text.Alignment) layout.Dimensions {
 	if len(spans) == 0 {
 		return layout.Dimensions{}
 	}
+	spans = prepareRichSpans(spans, opts)
 	// Fast path for single-style plain paragraphs/headings (preserves full UAX#14 paragraph shaping).
 	if isSinglePlainSpan(spans) {
 		sp := spans[0]
@@ -494,26 +856,23 @@ func (a *App) layoutRichSpans(gtx layout.Context, spans []mdSpan, baseSize unit.
 	if maxW <= 0 {
 		return layout.Dimensions{}
 	}
+	lines := a.wrapRichSpans(gtx, spans, baseSize, baseCol, opts, maxW)
 
-	logicalLines := splitSpansOnNewline(spans)
 	defaultLineH := int(float32(gtx.Sp(baseSize)) * 1.35)
 	if defaultLineH < 12 {
 		defaultLineH = 12
-	}
-	codePadX := gtx.Dp(unit.Dp(4))
-	if codePadX < 2 {
-		codePadX = 2
 	}
 	codePadY := gtx.Dp(unit.Dp(1.5))
 
 	var totalSize image.Point
 	var firstBaseline int
 	hasFirstBaseline := false
+	linkIdx := 0
 
-	flushVisualLine := func(pieces []shapedPiece) {
+	for _, pieces := range lines {
 		if len(pieces) == 0 {
 			totalSize.Y += defaultLineH
-			return
+			continue
 		}
 		maxAsc, maxDesc := 0, 0
 		lineW := 0
@@ -550,7 +909,7 @@ func (a *App) layoutRichSpans(gtx layout.Context, spans []mdSpan, baseSize unit.
 			pieceTotalW := p.width + 2*p.padX
 			yTop := totalSize.Y + (maxAsc - p.ascent)
 
-			if p.span.Code && pieceTotalW > 0 {
+			if isPillSpan(p.span) && pieceTotalW > 0 {
 				pillRect := image.Rect(
 					curX,
 					yTop-codePadY,
@@ -558,15 +917,19 @@ func (a *App) layoutRichSpans(gtx layout.Context, spans []mdSpan, baseSize unit.
 					yTop+p.ascent+p.descent+codePadY,
 				)
 				rr := clip.UniformRRect(pillRect, gtx.Dp(unit.Dp(4)))
-				paint.FillShape(gtx.Ops, opts.CodeBg, rr.Op(gtx.Ops))
-				paint.FillShape(gtx.Ops, uiPalette.Border, clip.Stroke{Path: rr.Path(gtx.Ops), Width: 1}.Op())
+				if p.span.Image {
+					paint.FillShape(gtx.Ops, uiPalette.AccentSoft, rr.Op(gtx.Ops))
+				} else {
+					paint.FillShape(gtx.Ops, opts.CodeBg, rr.Op(gtx.Ops))
+					paint.FillShape(gtx.Ops, uiPalette.Border, clip.Stroke{Path: rr.Path(gtx.Ops), Width: 1}.Op())
+				}
 			}
 
 			glyphOff := op.Offset(image.Pt(curX+p.padX, yTop)).Push(gtx.Ops)
 			p.call.Add(gtx.Ops)
 			glyphOff.Pop()
 
-			if p.span.Link && p.width > 0 {
+			if p.span.Link && !p.span.Image && p.width > 0 {
 				ulY := totalSize.Y + maxAsc + max(1, gtx.Dp(unit.Dp(1.5)))
 				ulH := max(1, gtx.Dp(unit.Dp(1.2)))
 				paint.FillShape(gtx.Ops, uiPalette.Accent, clip.Rect(image.Rect(curX+p.padX, ulY, curX+p.padX+p.width, ulY+ulH)).Op())
@@ -575,10 +938,18 @@ func (a *App) layoutRichSpans(gtx layout.Context, spans []mdSpan, baseSize unit.
 				stY := totalSize.Y + maxAsc - p.ascent/3
 				stH := max(1, gtx.Dp(unit.Dp(1.2)))
 				col := baseCol
-				if p.span.Link {
+				switch {
+				case p.span.Link || p.span.Image:
 					col = uiPalette.Accent
+				case p.span.Muted:
+					col = opts.MutedCol
 				}
 				paint.FillShape(gtx.Ops, col, clip.Rect(image.Rect(curX+p.padX, stY, curX+p.padX+p.width, stY+stH)).Op())
+			}
+			if p.span.Link && pieceTotalW > 0 && opts.linkClickable(p.span.URL) {
+				area := image.Rect(curX, totalSize.Y, curX+pieceTotalW, totalSize.Y+lineH)
+				a.layoutMDLinkHitArea(gtx, fmt.Sprintf("mdlink:%s:%d", key, linkIdx), p.span.URL, area, opts)
+				linkIdx++
 			}
 
 			curX += pieceTotalW
@@ -590,23 +961,60 @@ func (a *App) layoutRichSpans(gtx layout.Context, spans []mdSpan, baseSize unit.
 		totalSize.Y += lineH
 	}
 
-	for _, lSpans := range logicalLines {
+	dims := layout.Dimensions{Size: gtx.Constraints.Constrain(totalSize)}
+	if hasFirstBaseline {
+		dims.Baseline = dims.Size.Y - firstBaseline
+	}
+	return dims
+}
+
+// layoutMDLinkHitArea places a link click target over area.
+func (a *App) layoutMDLinkHitArea(gtx layout.Context, clickKey, url string, area image.Rectangle, opts mdThemeOpts) {
+	off := op.Offset(area.Min).Push(gtx.Ops)
+	hit := gtx
+	hit.Constraints = layout.Exact(area.Size())
+	a.layoutMDLinkArea(hit, clickKey, url, opts, func(gtx layout.Context) layout.Dimensions {
+		return layout.Dimensions{Size: gtx.Constraints.Min}
+	})
+	off.Pop()
+}
+
+// wrapRichSpans breaks spans into visual lines at most maxW pixels wide
+// (a single word or grapheme wider than maxW overflows). Each '\n' starts a
+// new line; an empty logical line yields a nil entry. Leading spaces and
+// tabs are dropped at the start of wrapped lines, except inside pills.
+func (a *App) wrapRichSpans(gtx layout.Context, spans []mdSpan, baseSize unit.Sp, baseCol color.NRGBA, opts mdThemeOpts, maxW int) [][]shapedPiece {
+	codePadX := gtx.Dp(unit.Dp(4))
+	if codePadX < 2 {
+		codePadX = 2
+	}
+	var lines [][]shapedPiece
+	for _, lSpans := range splitSpansOnNewline(spans) {
 		if len(lSpans) == 0 {
-			totalSize.Y += defaultLineH
+			lines = append(lines, nil)
 			continue
 		}
-		queue := make([]mdSpan, len(lSpans))
-		copy(queue, lSpans)
-
-		var linePieces []shapedPiece
+		var line []shapedPiece
 		lineX := 0
-		wrappedLine := false
+		wrapped := false
+		breakLine := func() {
+			lines = append(lines, line)
+			line = nil
+			lineX = 0
+			wrapped = true
+		}
 
-		for len(queue) > 0 {
-			cur := queue[0]
-			queue = queue[1:]
+		next := 0
+		var cur mdSpan
+		pending := false
+		for pending || next < len(lSpans) {
+			if !pending {
+				cur = lSpans[next]
+				next++
+			}
+			pending = false
 
-			if lineX == 0 && wrappedLine && !cur.Code {
+			if lineX == 0 && wrapped && !isPillSpan(cur) {
 				cur.Text = strings.TrimLeft(cur.Text, " \t")
 			}
 			if cur.Text == "" {
@@ -614,35 +1022,31 @@ func (a *App) layoutRichSpans(gtx layout.Context, spans []mdSpan, baseSize unit.
 			}
 
 			padX := 0
-			if cur.Code {
+			if isPillSpan(cur) {
 				padX = codePadX
 			}
 			availW := maxW - lineX - 2*padX
 			if availW <= 0 && lineX > 0 {
-				flushVisualLine(linePieces)
-				linePieces = linePieces[:0]
-				lineX = 0
-				wrappedLine = true
-				queue = append([]mdSpan{cur}, queue...)
+				breakLine()
+				pending = true
 				continue
 			}
 			if availW < 1 {
 				availW = 1
 			}
-
-			piece, runesFit := a.shapeSingleLineSpan(gtx, cur, baseSize, baseCol, availW, padX, lineX == 0)
-			totalRunes := utf8.RuneCountInString(cur.Text)
-			fitW := piece.width
-			if runesFit < totalRunes && !cur.Code {
-				fitW = piece.trimmedWidth
+			col := baseCol
+			if cur.Muted {
+				col = opts.MutedCol
 			}
 
+			piece, runesFit := a.shapeSingleLineSpan(gtx, cur, baseSize, col, availW, padX, lineX == 0)
+			fitW := piece.width
+			if !piece.complete && !isPillSpan(cur) {
+				fitW = piece.trimmedWidth
+			}
 			if lineX > 0 && (runesFit == 0 || fitW+2*padX > maxW-lineX) {
-				flushVisualLine(linePieces)
-				linePieces = linePieces[:0]
-				lineX = 0
-				wrappedLine = true
-				queue = append([]mdSpan{cur}, queue...)
+				breakLine()
+				pending = true
 				continue
 			}
 
@@ -651,43 +1055,85 @@ func (a *App) layoutRichSpans(gtx layout.Context, spans []mdSpan, baseSize unit.
 				_, sz := utf8.DecodeRuneInString(cur.Text)
 				head := cur
 				head.Text = cur.Text[:sz]
-				piece, _ = a.shapeSingleLineSpan(gtx, head, baseSize, baseCol, max(availW, 64), padX, true)
+				piece, _ = a.shapeSingleLineSpan(gtx, head, baseSize, col, max(availW, 64), padX, true)
+				piece.complete = sz == len(cur.Text)
 				runesFit = 1
 			}
-			if runesFit < totalRunes && !cur.Code {
+			if !piece.complete && !isPillSpan(cur) {
 				piece.width = piece.trimmedWidth
 			}
 
-			linePieces = append(linePieces, piece)
+			byteOff := len(cur.Text)
+			if !piece.complete {
+				byteOff = runeIndexToByteOffset(cur.Text, runesFit)
+			}
+			piece.span.Text = cur.Text[:byteOff]
+			line = append(line, piece)
 			lineX += piece.width + 2*padX
 
-			if runesFit < totalRunes {
-				flushVisualLine(linePieces)
-				linePieces = linePieces[:0]
-				lineX = 0
-				wrappedLine = true
-
-				byteOff := runeIndexToByteOffset(cur.Text, runesFit)
-				rem := cur
-				rem.Text = cur.Text[byteOff:]
-				if rem.Text != "" {
-					queue = append([]mdSpan{rem}, queue...)
+			if !piece.complete {
+				breakLine()
+				if rest := cur.Text[byteOff:]; rest != "" {
+					cur.Text = rest
+					pending = true
 				}
 			}
 		}
-
-		if len(linePieces) > 0 {
-			flushVisualLine(linePieces)
+		if len(line) > 0 {
+			lines = append(lines, line)
 		}
 	}
-
-	dims := layout.Dimensions{Size: gtx.Constraints.Constrain(totalSize)}
-	if hasFirstBaseline {
-		dims.Baseline = dims.Size.Y - firstBaseline
-	}
-	return dims
+	return lines
 }
 
+// mdSpanFont returns the font, size, and color used to shape sp, where
+// baseCol is the color of plain text.
+func mdSpanFont(sp mdSpan, baseSize unit.Sp, baseCol color.NRGBA) (font.Font, unit.Sp, color.NRGBA) {
+	f := font.Font{Typeface: fonts.SansTypeface, Weight: font.Normal}
+	sz := baseSize
+	col := baseCol
+	if sp.Code {
+		f.Typeface = fonts.MonoTypeface
+		sz = baseSize * 0.89
+	}
+	if sp.Image {
+		sz = baseSize * 0.89
+	}
+	if sp.Bold {
+		f.Weight = font.Bold
+	}
+	if sp.Italic && !sp.Code {
+		f.Style = font.Italic
+	}
+	if sp.Link || sp.Image {
+		col = uiPalette.Accent
+	}
+	return f, sz, col
+}
+
+const (
+	// wrapGuardRunes is how many shaped runes must follow the second line
+	// before the first line of a prefix is trusted to match the full text.
+	wrapGuardRunes = 64
+	// wrapMinAdvanceEm is the smallest average rune advance, in ems, assumed
+	// when sizing the first prefix; narrower text just takes another round.
+	wrapMinAdvanceEm = 0.25
+)
+
+// shapeSingleLineSpan shapes the first visual line of sp.Text within availW
+// pixels and returns it with the number of runes it covers. At the start of
+// a line it breaks inside a word only when no UAX #14 break opportunity fits
+// (WrapHeuristically); elsewhere it breaks only at break opportunities
+// (WrapWords), so a word that does not fit overflows and the caller moves it
+// to the next line.
+//
+// Only a prefix of sp.Text is shaped, so wrapping a paragraph costs time
+// linear in its length. Line breaking and shaping depend on a bounded amount
+// of following text, so the first line of a prefix matches the first line of
+// the full text once the prefix holds two complete lines plus wrapGuardRunes
+// more runes, or ends in a hard line break; otherwise the prefix doubles
+// until one of those holds or it covers the whole text. MaxLines 3 keeps
+// truncation away from the first two lines.
 func (a *App) shapeSingleLineSpan(
 	gtx layout.Context,
 	sp mdSpan,
@@ -697,53 +1143,88 @@ func (a *App) shapeSingleLineSpan(
 	padX int,
 	atLineStart bool,
 ) (shapedPiece, int) {
-	f := font.Font{Typeface: fonts.SansTypeface, Weight: font.Normal}
-	sz := baseSize
-	col := baseCol
-	if sp.Code {
-		f.Typeface = fonts.MonoTypeface
-		sz = baseSize * 0.89
-	}
-	if sp.Bold {
-		f.Weight = font.Bold
-	}
-	if sp.Italic && !sp.Code {
-		f.Style = font.Italic
-	}
-	if sp.Link {
-		col = uiPalette.Accent
-	}
-
+	f, sz, col := mdSpanFont(sp, baseSize, baseCol)
 	wrapPol := text.WrapWords
 	if atLineStart {
 		wrapPol = text.WrapHeuristically
 	}
-
-	// MaxLines: 2 keeps line 1 non-truncating inside go-text/typesetting so
-	// WrapHeuristically wraps strictly at UAX#14 word boundaries (only falling
-	// back to grapheme splits when a single overlong token exceeds availW),
-	// while bounding lookahead wrapping work to at most one extra line.
-	sh := a.th.Shaper
-	sh.LayoutString(text.Parameters{
+	pxPerEm := gtx.Sp(sz)
+	params := text.Parameters{
 		Font:             f,
-		PxPerEm:          fixed.I(gtx.Sp(sz)),
-		MaxLines:         2,
+		PxPerEm:          fixed.I(pxPerEm),
+		MaxLines:         3,
 		MaxWidth:         availW,
 		Truncator:        "\u200b",
 		WrapPolicy:       wrapPol,
 		Locale:           gtx.Locale,
 		DisableSpaceTrim: true,
-	}, sp.Text)
+	}
+	minAdvance := max(1, int(float32(pxPerEm)*wrapMinAdvanceEm))
+	limit := 3*(availW/minAdvance+1) + 2*wrapGuardRunes
 
+	sh := a.th.Shaper
+	var (
+		glyphs     []text.Glyph
+		runes      int
+		prefixEnd  int
+		prefixRune int
+	)
+	for {
+		prefixEnd, prefixRune = 0, 0
+		for prefixEnd < len(sp.Text) && prefixRune < limit {
+			_, n := utf8.DecodeRuneInString(sp.Text[prefixEnd:])
+			prefixEnd += n
+			prefixRune++
+		}
+		whole := prefixEnd == len(sp.Text)
+		sh.LayoutString(params, sp.Text[:prefixEnd])
+
+		glyphs = glyphs[:0]
+		runes = 0
+		hardBreak := false
+		line := 0
+		line2Runes := 0
+		thirdLine := false
+		for g, ok := sh.NextGlyph(); ok; g, ok = sh.NextGlyph() {
+			if line == 0 {
+				if g.Flags&text.FlagTruncator != 0 {
+					break
+				}
+				runes += int(g.Runes)
+				if g.Flags&text.FlagParagraphBreak != 0 {
+					hardBreak = true
+					break
+				}
+				glyphs = append(glyphs, g)
+			} else if line == 1 {
+				line2Runes += int(g.Runes)
+			} else {
+				thirdLine = true
+				break
+			}
+			if g.Flags&text.FlagLineBreak != 0 {
+				line++
+			}
+		}
+		if whole || hardBreak || (thirdLine && runes+line2Runes+wrapGuardRunes <= prefixRune) {
+			piece := a.drawShapedLine(gtx, glyphs, col, padX)
+			piece.span = sp
+			piece.complete = whole && runes >= prefixRune
+			return piece, runes
+		}
+		limit *= 2
+	}
+}
+
+// drawShapedLine records the glyphs of one shaped line and measures them.
+func (a *App) drawShapedLine(gtx layout.Context, glyphs []text.Glyph, col color.NRGBA, padX int) shapedPiece {
+	sh := a.th.Shaper
 	colMacro := op.Record(gtx.Ops)
 	paint.ColorOp{Color: col}.Add(gtx.Ops)
 	colMat := colMacro.Stop()
 
 	drawMacro := op.Record(gtx.Ops)
 	var (
-		glyphBuf    [32]text.Glyph
-		line        = glyphBuf[:0]
-		first       = true
 		firstX      fixed.Int26_6
 		baseline    int
 		minX        int
@@ -751,42 +1232,32 @@ func (a *App) shapeSingleLineSpan(
 		trimmedMaxX int
 		minY        int
 		maxY        int
-		runes       int
-		lineOff     f32.Point
+		runStart    int
+		runOff      f32.Point
 	)
-
-	flushRun := func() {
-		if len(line) == 0 {
+	const maxRunGlyphs = 32
+	flushRun := func(end int) {
+		if end <= runStart {
 			return
 		}
-		t := op.Affine(f32.AffineId().Offset(lineOff)).Push(gtx.Ops)
-		path := sh.Shape(line)
-		outline := clip.Outline{Path: path}.Op().Push(gtx.Ops)
+		t := op.Affine(f32.AffineId().Offset(runOff)).Push(gtx.Ops)
+		run := glyphs[runStart:end]
+		outline := clip.Outline{Path: sh.Shape(run)}.Op().Push(gtx.Ops)
 		colMat.Add(gtx.Ops)
 		paint.PaintOp{}.Add(gtx.Ops)
 		outline.Pop()
-		if bm := sh.Bitmaps(line); bm != (op.CallOp{}) {
+		if bm := sh.Bitmaps(run); bm != (op.CallOp{}) {
 			bm.Add(gtx.Ops)
 		}
 		t.Pop()
-		line = line[:0]
+		runStart = end
 	}
 
-	for g, ok := sh.NextGlyph(); ok; g, ok = sh.NextGlyph() {
-		if g.Flags&text.FlagTruncator != 0 {
-			break
-		}
-		if g.Flags&text.FlagParagraphBreak != 0 {
-			runes += int(g.Runes)
-			break
-		}
-		runes += int(g.Runes)
+	for i, g := range glyphs {
 		var gx1 int
-		if first {
-			first = false
+		if i == 0 {
 			firstX = g.X
 			baseline = int(g.Y)
-			minX = 0
 			gx1 = g.Advance.Ceil()
 			maxX = gx1
 			minY = int(g.Y) - g.Ascent.Ceil()
@@ -794,71 +1265,35 @@ func (a *App) shapeSingleLineSpan(
 		} else {
 			gx0 := (g.X - firstX).Floor()
 			gx1 = (g.X - firstX + g.Advance).Ceil()
-			gy0 := int(g.Y) - g.Ascent.Ceil()
-			gy1 := int(g.Y) + g.Descent.Ceil()
-			if gx0 < minX {
-				minX = gx0
-			}
-			if gx1 > maxX {
-				maxX = gx1
-			}
-			if gy0 < minY {
-				minY = gy0
-			}
-			if gy1 > maxY {
-				maxY = gy1
-			}
+			minX = min(minX, gx0)
+			maxX = max(maxX, gx1)
+			minY = min(minY, int(g.Y)-g.Ascent.Ceil())
+			maxY = max(maxY, int(g.Y)+g.Descent.Ceil())
 		}
 		if g.Bounds.Min != g.Bounds.Max && gx1 > trimmedMaxX {
 			trimmedMaxX = gx1
 		}
-		if len(line) == 0 {
-			lineOff = f32.Pt(float32(g.X-firstX)/64.0, float32(g.Y))
+		if i == runStart {
+			runOff = f32.Pt(float32(g.X-firstX)/64.0, float32(g.Y))
 		}
-		line = append(line, g)
-		if g.Flags&text.FlagLineBreak != 0 || len(line) == cap(line) {
-			flushRun()
-			if g.Flags&text.FlagLineBreak != 0 {
-				break
-			}
+		if i+1-runStart == maxRunGlyphs {
+			flushRun(i + 1)
 		}
 	}
-	flushRun()
+	flushRun(len(glyphs))
 	call := drawMacro.Stop()
 
-	w := maxX - minX
-	if w < 0 {
-		w = 0
-	}
-	tw := trimmedMaxX - minX
-	if tw < 0 {
-		tw = 0
-	}
-	if tw > w {
-		tw = w
-	}
-	h := maxY - minY
-	if h < 0 {
-		h = 0
-	}
-	asc := baseline - minY
-	if asc < 0 {
-		asc = 0
-	}
-	desc := maxY - baseline
-	if desc < 0 {
-		desc = 0
-	}
+	w := max(0, maxX-minX)
+	tw := min(max(0, trimmedMaxX-minX), w)
 	return shapedPiece{
-		span:         sp,
 		call:         call,
 		width:        w,
 		trimmedWidth: tw,
-		height:       h,
-		ascent:       asc,
-		descent:      desc,
+		height:       max(0, maxY-minY),
+		ascent:       max(0, baseline-minY),
+		descent:      max(0, maxY-baseline),
 		padX:         padX,
-	}, runes
+	}
 }
 
 func splitSpansOnNewline(spans []mdSpan) [][]mdSpan {
@@ -871,7 +1306,7 @@ func splitSpansOnNewline(spans []mdSpan) [][]mdSpan {
 				lines = append(lines, cur)
 				cur = nil
 			}
-			if part != "" {
+			if part != "" || (sp.Image && len(parts) == 1) {
 				piece := sp
 				piece.Text = part
 				cur = append(cur, piece)
@@ -891,12 +1326,32 @@ func runeIndexToByteOffset(s string, runeCount int) int {
 	return off
 }
 
-// --- Pure-Go CommonMark + GFM Markdown Parser ---
+// --- Block parser for ace's Markdown subset ---
 
 func parseMarkdown(src string) mdDoc {
 	norm := strings.ReplaceAll(src, "\r\n", "\n")
 	norm = strings.ReplaceAll(norm, "\r", "\n")
-	lines := strings.Split(norm, "\n")
+	return mdDoc{Blocks: parseMDLines(strings.Split(norm, "\n"), 0)}
+}
+
+// parseMDLines parses lines nested inside quoteDepth blockquotes. At
+// maxQuoteDepth, further quote markers are stripped so deeper quotes render
+// flattened into the deepest allowed level.
+func parseMDLines(lines []string, quoteDepth int) []mdBlock {
+	if quoteDepth >= maxQuoteDepth {
+		flat := make([]string, len(lines))
+		for i, line := range lines {
+			for {
+				rest, ok := stripQuotePrefix(line)
+				if !ok {
+					break
+				}
+				line = rest
+			}
+			flat[i] = line
+		}
+		lines = flat
+	}
 
 	var blocks []mdBlock
 	n := len(lines)
@@ -961,23 +1416,20 @@ func parseMarkdown(src string) mdDoc {
 					break
 				}
 			}
-			sub := parseMarkdown(strings.Join(quoteLines, "\n"))
 			blocks = append(blocks, mdBlock{
 				Kind:  mdBlockQuote,
-				Quote: sub.Blocks,
+				Quote: parseMDLines(quoteLines, quoteDepth+1),
 			})
 			continue
 		}
 
-		// 5. GFM Pipe Table (header row + delimiter row).
+		// 5. GFM Pipe Table (header row + delimiter row). As in GFM, a body
+		// row's cells beyond the header's count are dropped and missing
+		// cells render empty.
 		if i+1 < n {
 			if headCells, aligns, ok := parseTableHeader(lines[i], lines[i+1]); ok {
-				headSpans := make([][]mdSpan, len(headCells))
-				for ci, c := range headCells {
-					headSpans[ci] = parseInlineSpans(c)
-				}
+				start := i
 				i += 2
-				var bodyRows [][][]mdSpan
 				for i < n {
 					rowTrim := strings.TrimSpace(lines[i])
 					if rowTrim == "" || !strings.Contains(rowTrim, "|") {
@@ -986,13 +1438,31 @@ func parseMarkdown(src string) mdDoc {
 					if _, _, _, isFence := parseFenceOpen(lines[i]); isFence {
 						break
 					}
-					rawCells := splitTableRow(lines[i])
+					i++
+				}
+				bodyLines := lines[start+2 : i]
+				if len(headCells) > maxTableCols || len(headCells)*(len(bodyLines)+1) > maxTableCells {
+					blocks = append(blocks, mdBlock{
+						Kind:     mdBlockCode,
+						CodeText: strings.Join(lines[start:i], "\n"),
+					})
+					continue
+				}
+				headSpans := make([][]mdSpan, len(headCells))
+				for ci, c := range headCells {
+					headSpans[ci] = parseInlineSpans(c)
+				}
+				bodyRows := make([][][]mdSpan, 0, len(bodyLines))
+				for _, rowLine := range bodyLines {
+					rawCells := splitTableRow(rowLine)
+					if len(rawCells) > len(headCells) {
+						rawCells = rawCells[:len(headCells)]
+					}
 					rowSpans := make([][]mdSpan, len(rawCells))
 					for ci, c := range rawCells {
 						rowSpans[ci] = parseInlineSpans(c)
 					}
 					bodyRows = append(bodyRows, rowSpans)
-					i++
 				}
 				blocks = append(blocks, mdBlock{
 					Kind:       mdBlockTable,
@@ -1007,7 +1477,9 @@ func parseMarkdown(src string) mdDoc {
 		// 6. Ordered, Unordered, and GFM Task Lists (with nesting & continuation lines).
 		if item, contentIndent, ok := parseListMarker(line); ok {
 			items := []mdListItem{item}
-			rawTexts := []string{item.Spans[0].Text}
+			// rawTexts holds each item's lines, joined once at the end so long
+			// continuations stay linear.
+			rawTexts := [][]string{{item.Spans[0].Text}}
 			i++
 			for i < n {
 				cur := lines[i]
@@ -1036,21 +1508,23 @@ func parseMarkdown(src string) mdDoc {
 				}
 				if nextItem, nextIndent, isList := parseListMarker(cur); isList {
 					items = append(items, nextItem)
-					rawTexts = append(rawTexts, nextItem.Spans[0].Text)
+					rawTexts = append(rawTexts, []string{nextItem.Spans[0].Text})
 					contentIndent = nextIndent
 					i++
 					continue
 				}
 				if leadingIndentCols(cur) >= max(2, contentIndent) {
-					rawTexts[len(rawTexts)-1] += "\n" + curTrim
+					last := len(rawTexts) - 1
+					rawTexts[last] = append(rawTexts[last], curTrim)
 					i++
 					continue
 				}
 				break
 			}
 			for idx := range items {
-				items[idx].Spans = parseInlineSpans(rawTexts[idx])
+				items[idx].Spans = parseInlineSpans(strings.Join(rawTexts[idx], "\n"))
 			}
+			numberListItems(items)
 			blocks = append(blocks, mdBlock{
 				Kind:      mdBlockList,
 				ListItems: items,
@@ -1088,8 +1562,8 @@ func parseMarkdown(src string) mdDoc {
 				}
 			}
 			clean := strings.TrimRight(cur, " \t")
-			if strings.HasSuffix(clean, `\`) && !strings.HasSuffix(clean, `\\`) {
-				clean = strings.TrimSuffix(clean, `\`)
+			if hasOddTrailingBackslashes(clean) {
+				clean = clean[:len(clean)-1]
 			}
 			paraLines = append(paraLines, clean)
 			i++
@@ -1100,7 +1574,31 @@ func parseMarkdown(src string) mdDoc {
 		})
 	}
 
-	return mdDoc{Blocks: blocks}
+	return blocks
+}
+
+// numberListItems assigns GFM display numbers to the ordered items of one
+// list block: the first item of each run of ordered siblings keeps its own
+// number as the start, and each later sibling counts up from it. An
+// unordered sibling or a shallower item ends the run.
+func numberListItems(items []mdListItem) {
+	var next [maxListDepth + 1]int
+	var inRun [maxListDepth + 1]bool
+	for i := range items {
+		d := min(max(items[i].Depth, 0), maxListDepth)
+		for deeper := d + 1; deeper <= maxListDepth; deeper++ {
+			inRun[deeper] = false
+		}
+		if !items[i].Ordered {
+			inRun[d] = false
+			continue
+		}
+		if inRun[d] {
+			items[i].Number = next[d]
+		}
+		inRun[d] = true
+		next[d] = items[i].Number + 1
+	}
 }
 
 func leadingIndentCols(s string) int {
@@ -1254,10 +1752,7 @@ func parseListMarker(line string) (item mdListItem, contentIndent int, ok bool) 
 	if len(s) < 2 {
 		return mdListItem{}, 0, false
 	}
-	depth := indent / 2
-	if depth > 4 {
-		depth = 4
-	}
+	depth := min(indent/2, maxListDepth)
 
 	// Unordered: -, *, + followed by space/tab.
 	if (s[0] == '-' || s[0] == '*' || s[0] == '+') && (s[1] == ' ' || s[1] == '\t') {
@@ -1340,19 +1835,50 @@ func parseTableHeader(headerLine, delimLine string) ([]string, []text.Alignment,
 	return headCells, aligns, true
 }
 
+// splitTableRow splits a pipe table row into trimmed cell texts. A pipe
+// splits cells unless it is escaped as \| (which becomes |, also inside code
+// spans) or lies inside a code span. A backtick run opens a code span only
+// when a run of the same length closes it later in the row, so a stray
+// backtick never hides the remaining pipes.
+func hasOddTrailingBackslashes(s string) bool {
+	n := 0
+	for i := len(s) - 1; i >= 0 && s[i] == '\\'; i-- {
+		n++
+	}
+	return n%2 == 1
+}
+
 func splitTableRow(line string) []string {
 	s := strings.TrimSpace(line)
 	if strings.HasPrefix(s, "|") {
 		s = s[1:]
 	}
-	if strings.HasSuffix(s, "|") && !strings.HasSuffix(s, `\|`) {
+	if strings.HasSuffix(s, "|") && !hasOddTrailingBackslashes(s[:len(s)-1]) {
 		s = s[:len(s)-1]
 	}
+	ticks := newTickIndex(s)
 	var cells []string
 	var buf strings.Builder
-	inTicks := 0
+	codeClose, codeLen := -1, 0
 	for i := 0; i < len(s); {
-		if s[i] == '\\' && i+1 < len(s) && inTicks == 0 {
+		c := s[i]
+		if codeClose >= 0 {
+			switch {
+			case i == codeClose:
+				buf.WriteString(s[i : i+codeLen])
+				i += codeLen
+				codeClose = -1
+			case c == '\\' && i+1 < len(s) && s[i+1] == '|':
+				buf.WriteByte('|')
+				i += 2
+			default:
+				buf.WriteByte(c)
+				i++
+			}
+			continue
+		}
+		switch {
+		case c == '\\' && i+1 < len(s):
 			if s[i+1] == '|' {
 				buf.WriteByte('|')
 			} else {
@@ -1360,67 +1886,548 @@ func splitTableRow(line string) []string {
 				buf.WriteByte(s[i+1])
 			}
 			i += 2
-			continue
-		}
-		if s[i] == '`' {
-			k := 0
+		case c == '`':
+			k := 1
 			for i+k < len(s) && s[i+k] == '`' {
 				k++
 			}
-			if inTicks == 0 {
-				inTicks = k
-			} else if inTicks == k {
-				inTicks = 0
+			if end := ticks.find(i+k, len(s), k); end >= 0 {
+				codeClose, codeLen = end, k
 			}
 			buf.WriteString(s[i : i+k])
 			i += k
-			continue
-		}
-		if s[i] == '|' && inTicks == 0 {
+		case c == '|':
 			cells = append(cells, strings.TrimSpace(buf.String()))
 			buf.Reset()
 			i++
-			continue
+		default:
+			buf.WriteByte(c)
+			i++
 		}
-		buf.WriteByte(s[i])
-		i++
 	}
 	cells = append(cells, strings.TrimSpace(buf.String()))
 	return cells
 }
 
-// --- Inline Markdown Span Parser ---
+// tickIndex locates maximal backtick runs in a string by length.
+type tickIndex struct {
+	byLen map[int][]int32
+}
 
+func newTickIndex(s string) tickIndex {
+	var idx tickIndex
+	for i := 0; i < len(s); {
+		j := strings.IndexByte(s[i:], '`')
+		if j < 0 {
+			break
+		}
+		start := i + j
+		end := start + 1
+		for end < len(s) && s[end] == '`' {
+			end++
+		}
+		if idx.byLen == nil {
+			idx.byLen = make(map[int][]int32)
+		}
+		idx.byLen[end-start] = append(idx.byLen[end-start], int32(start))
+		i = end
+	}
+	return idx
+}
+
+// find returns the start of the first maximal run of exactly want backticks
+// that starts at or after from and ends by hi, or -1. from must not point
+// into the middle of a backtick run.
+func (t tickIndex) find(from, hi, want int) int {
+	starts := t.byLen[want]
+	k := sort.Search(len(starts), func(j int) bool { return int(starts[j]) >= from })
+	if k < len(starts) && int(starts[k])+want <= hi {
+		return int(starts[k])
+	}
+	return -1
+}
+
+// --- Inline Markdown span parser ---
+
+// parseInlineSpans parses emphasis (* and _, with _ never opening or closing
+// inside a word), strong, strikethrough (~~), code spans, backslash escapes,
+// inline links and images with optional titles, and autolinks.
+//
+// Every delimiter search is memoized, so parsing takes time linear in the
+// input for each nesting level, and nesting stops at maxInlineNesting.
+// The memos are sound because whether a delimiter run closes a span depends
+// only on the run and its neighbors, never on the opener: a search from any
+// position always reaches the same closer as a search from the next
+// delimiter, code span, or escape it passes.
 func parseInlineSpans(s string) []mdSpan {
-	raw := parseInlineStyled(s, mdSpan{})
+	if s == "" {
+		return nil
+	}
+	p := newInlineParser(s)
+	raw := p.parse(0, len(s), 0, mdSpan{}, nil)
 	if len(raw) == 0 {
 		return nil
 	}
-	// Coalesce adjacent spans with identical formatting attributes.
+	// Coalesce adjacent spans with identical formatting attributes in O(N)
+	// time and memory using a strings.Builder for each matching run.
 	out := make([]mdSpan, 0, len(raw))
+	var run strings.Builder
+	var cur mdSpan
+	hasCur := false
+	flush := func() {
+		if !hasCur {
+			return
+		}
+		cur.Text = run.String()
+		run.Reset()
+		out = append(out, cur)
+		hasCur = false
+	}
 	for _, sp := range raw {
-		if sp.Text == "" {
+		if sp.Text == "" && !sp.Image {
 			continue
 		}
-		if n := len(out); n > 0 && sameSpanStyle(out[n-1], sp) {
-			out[n-1].Text += sp.Text
-		} else {
-			out = append(out, sp)
+		if hasCur && sameSpanStyle(cur, sp) {
+			run.WriteString(sp.Text)
+			continue
 		}
+		flush()
+		if sp.Image {
+			out = append(out, sp)
+			continue
+		}
+		cur = sp
+		cur.Text = ""
+		run.WriteString(sp.Text)
+		hasCur = true
 	}
+	flush()
 	return out
 }
 
 func sameSpanStyle(a, b mdSpan) bool {
-	return a.Bold == b.Bold &&
+	return !a.Image && !b.Image &&
+		a.Bold == b.Bold &&
 		a.Italic == b.Italic &&
 		a.Code == b.Code &&
 		a.Strike == b.Strike &&
-		a.Link == b.Link
+		a.Link == b.Link &&
+		a.URL == b.URL &&
+		a.Title == b.Title &&
+		a.Muted == b.Muted
 }
 
-func parseInlineStyled(s string, base mdSpan) []mdSpan {
-	var out []mdSpan
+// plainSpanText concatenates the text of spans.
+func plainSpanText(spans []mdSpan) string {
+	var sb strings.Builder
+	for _, sp := range spans {
+		sb.WriteString(sp.Text)
+	}
+	return sb.String()
+}
+
+// inlineParser holds indexes over one parseInlineSpans input that are shared
+// by all nesting levels.
+type inlineParser struct {
+	src    string
+	runEnd []int32 // runEnd[i] is the end of the run of bytes equal to src[i] that contains i
+	// identEnd[i] is the end of the run of letters, digits, and underscores
+	// that contains the rune at i, or i when that rune is none of those.
+	identEnd []int32
+	// nextUnderscore[i] is the index of the first '_' at or after i, or
+	// len(src) when there is none.
+	nextUnderscore []int32
+	ticks          tickIndex
+	path           []int32 // scratch for closer searches
+	stack          []int32 // scratch for bracket and parenthesis matching
+}
+
+func newInlineParser(s string) *inlineParser {
+	p := &inlineParser{
+		src:            s,
+		runEnd:         make([]int32, len(s)),
+		identEnd:       make([]int32, len(s)),
+		nextUnderscore: make([]int32, len(s)),
+		ticks:          newTickIndex(s),
+	}
+	p.runEnd[len(s)-1] = int32(len(s))
+	for i := len(s) - 2; i >= 0; i-- {
+		if s[i] == s[i+1] {
+			p.runEnd[i] = p.runEnd[i+1]
+		} else {
+			p.runEnd[i] = int32(i + 1)
+		}
+	}
+	next := int32(len(s))
+	for i := len(s) - 1; i >= 0; i-- {
+		if s[i] == '_' {
+			next = int32(i)
+		}
+		p.nextUnderscore[i] = next
+	}
+	runStart := -1
+	endRun := func(end int) {
+		for k := runStart; k < end; k++ {
+			p.identEnd[k] = int32(end)
+		}
+		runStart = -1
+	}
+	for off := 0; off < len(s); {
+		r, sz := utf8.DecodeRuneInString(s[off:])
+		if r == '_' || unicode.IsLetter(r) || unicode.IsDigit(r) {
+			if runStart < 0 {
+				runStart = off
+			}
+		} else {
+			if runStart >= 0 {
+				endRun(off)
+			}
+			for k := off; k < off+sz; k++ {
+				p.identEnd[k] = int32(off)
+			}
+		}
+		off += sz
+	}
+	if runStart >= 0 {
+		endRun(len(s))
+	}
+	return p
+}
+
+// snakeIdentifierAt reports whether src[j:hi] starts with a snake_case
+// identifier such as preferred_kex: a letter or digit followed by letters,
+// digits, and underscores that include at least one underscore and do not
+// end with one. It runs in constant time, so checking every underscore in a
+// line stays linear.
+func (p *inlineParser) snakeIdentifierAt(j, hi int) bool {
+	if j >= hi {
+		return false
+	}
+	r, _ := utf8.DecodeRuneInString(p.src[j:hi])
+	if !unicode.IsLetter(r) && !unicode.IsDigit(r) {
+		return false
+	}
+	end := min(int(p.identEnd[j]), hi)
+	return int(p.nextUnderscore[j]) < end && p.src[end-1] != '_'
+}
+
+// inlineFrame is one nesting level: the whole input or the body of an
+// emphasis, strikethrough, link label, or image description. Frames start
+// and end next to a delimiter byte, so they never split a backtick run.
+// Memo entries are 0 when unknown, 1 for no match, and position+2 for a
+// match.
+type inlineFrame struct {
+	p        *inlineParser
+	lo, hi   int
+	closers  [7][]int32
+	brackets []int32
+	parens   []int32
+}
+
+// runLen returns the number of bytes equal to src[i] from i to the end of
+// their run or the frame.
+func (f *inlineFrame) runLen(i int) int {
+	return min(int(f.p.runEnd[i]), f.hi) - i
+}
+
+// findTicks returns the start of the first run of exactly want backticks at
+// or after from within the frame, or -1.
+func (f *inlineFrame) findTicks(from, want int) int {
+	return f.p.ticks.find(from, f.hi, want)
+}
+
+// skipCodeSpan returns where scanning resumes after the backtick run at i:
+// past the code span it opens, or past the run itself when unmatched.
+func (f *inlineFrame) skipCodeSpan(i int) int {
+	k := f.runLen(i)
+	if end := f.findTicks(i+k, k); end >= 0 {
+		return end + k
+	}
+	return i + k
+}
+
+func (f *inlineFrame) memo(table *[]int32) []int32 {
+	if *table == nil {
+		*table = make([]int32, f.hi-f.lo)
+	}
+	return *table
+}
+
+// findCloser returns the start of the closing delimiter for a dLen-long ch
+// opener whose body starts at from, or -1. The closer is the last dLen bytes
+// of the first run of ch at least dLen long (odd when dLen is 1, so a single
+// delimiter never splits a double one) that follows a non-space and, for _,
+// is not followed by a letter or digit. Escapes and code spans are skipped.
+func (f *inlineFrame) findCloser(from int, ch byte, dLen int) int {
+	slot := 6
+	switch ch {
+	case '*':
+		slot = dLen - 1
+	case '_':
+		slot = 2 + dLen
+	}
+	memo := f.memo(&f.closers[slot])
+	s, lo, hi := f.p.src, f.lo, f.hi
+	path := f.p.path[:0]
+	result := -1
+	for i := from; i+dLen <= hi; {
+		if v := memo[i-lo]; v != 0 {
+			result = int(v) - 2
+			break
+		}
+		path = append(path, int32(i))
+		c := s[i]
+		if c == '\\' && i+1 < hi {
+			i += 2
+			continue
+		}
+		if c == '`' {
+			i = f.skipCodeSpan(i)
+			continue
+		}
+		if c != ch {
+			i++
+			continue
+		}
+		run := f.runLen(i)
+		if run < dLen || (dLen == 1 && run%2 == 0) {
+			i += run
+			continue
+		}
+		if prev, _ := utf8.DecodeLastRuneInString(s[lo:i]); unicode.IsSpace(prev) {
+			i += run
+			continue
+		}
+		if ch == '_' && i+run < hi {
+			if next, _ := utf8.DecodeRuneInString(s[i+run : hi]); unicode.IsLetter(next) || unicode.IsDigit(next) {
+				i += run
+				continue
+			}
+		}
+		result = i + run - dLen
+		break
+	}
+	for _, pos := range path {
+		memo[int(pos)-lo] = int32(result + 2)
+	}
+	f.p.path = path[:0]
+	return result
+}
+
+// matchBracket returns the position of the ']' that balances the '[' at
+// open on the same line, skipping escapes and code spans, or -1.
+func (f *inlineFrame) matchBracket(open int) int {
+	return f.matchPair(open, '[', ']', true, &f.brackets)
+}
+
+// matchParen returns the position of the ')' that balances the '(' at open
+// on the same line, skipping escapes, or -1.
+func (f *inlineFrame) matchParen(open int) int {
+	return f.matchPair(open, '(', ')', false, &f.parens)
+}
+
+func (f *inlineFrame) matchPair(open int, openCh, closeCh byte, codeSpans bool, table *[]int32) int {
+	memo := f.memo(table)
+	s, lo, hi := f.p.src, f.lo, f.hi
+	if v := memo[open-lo]; v != 0 {
+		return int(v) - 2
+	}
+	stack := f.p.stack[:0]
+	result := -1
+	i := open
+scan:
+	for i < hi {
+		switch c := s[i]; {
+		case c == '\\' && i+1 < hi:
+			i += 2
+			continue
+		case c == '`' && codeSpans:
+			i = f.skipCodeSpan(i)
+			continue
+		case c == '\n':
+			break scan
+		case c == openCh:
+			if v := memo[i-lo]; v != 0 {
+				if v == 1 {
+					break scan
+				}
+				i = int(v) - 1 // just past the memoized closer
+				continue
+			}
+			stack = append(stack, int32(i))
+		case c == closeCh:
+			top := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			memo[int(top)-lo] = int32(i + 2)
+			if len(stack) == 0 {
+				result = i
+				break scan
+			}
+		}
+		i++
+	}
+	for _, pos := range stack {
+		memo[int(pos)-lo] = 1
+	}
+	f.p.stack = stack[:0]
+	return result
+}
+
+type mdLinkMatch struct {
+	labelLo, labelHi int
+	dest, title      string
+	end              int
+}
+
+// matchLink matches [label](destination "optional title") with the '[' at
+// open, all on one line. Only image descriptions may be empty.
+func (f *inlineFrame) matchLink(open int, isImage bool) (mdLinkMatch, bool) {
+	s := f.p.src
+	closeBr := f.matchBracket(open)
+	if closeBr < 0 || (closeBr == open+1 && !isImage) || closeBr+1 >= f.hi || s[closeBr+1] != '(' {
+		return mdLinkMatch{}, false
+	}
+	closePar := f.matchParen(closeBr + 1)
+	if closePar < 0 {
+		return mdLinkMatch{}, false
+	}
+	dest, title := parseLinkTarget(s[closeBr+2 : closePar])
+	return mdLinkMatch{labelLo: open + 1, labelHi: closeBr, dest: dest, title: title, end: closePar + 1}, true
+}
+
+// parseLinkTarget splits the text between a link's parentheses into its
+// destination (optionally in <angle brackets>) and an optional title in
+// "double quotes", 'single quotes', or (parentheses). Text that does not
+// fit that shape is all destination. Backslash escapes are resolved.
+func parseLinkTarget(raw string) (dest, title string) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", ""
+	}
+	if s[0] == '<' {
+		if end := strings.IndexByte(s, '>'); end > 0 {
+			rest := strings.TrimSpace(s[end+1:])
+			if rest == "" {
+				return unescapeMarkdown(s[1:end]), ""
+			}
+			if t, ok := parseLinkTitle(rest); ok {
+				return unescapeMarkdown(s[1:end]), t
+			}
+		}
+	}
+	if sep := strings.IndexAny(s, " \t"); sep > 0 {
+		if t, ok := parseLinkTitle(strings.TrimSpace(s[sep:])); ok {
+			return unescapeMarkdown(s[:sep]), t
+		}
+	}
+	return unescapeMarkdown(s), ""
+}
+
+func parseLinkTitle(s string) (string, bool) {
+	if len(s) < 2 {
+		return "", false
+	}
+	switch first, last := s[0], s[len(s)-1]; {
+	case first == '"' && last == '"', first == '\'' && last == '\'', first == '(' && last == ')':
+	default:
+		return "", false
+	}
+	// The closing quote must not be escaped.
+	backslashes := 0
+	for i := len(s) - 2; i >= 1 && s[i] == '\\'; i-- {
+		backslashes++
+	}
+	if backslashes%2 == 1 {
+		return "", false
+	}
+	return unescapeMarkdown(s[1 : len(s)-1]), true
+}
+
+// unescapeMarkdown resolves backslash escapes of ASCII punctuation.
+func unescapeMarkdown(s string) string {
+	if !strings.Contains(s, `\`) {
+		return s
+	}
+	var sb strings.Builder
+	sb.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) && isASCIIPunct(s[i+1]) {
+			i++
+		}
+		sb.WriteByte(s[i])
+	}
+	return sb.String()
+}
+
+// matchAutolink matches <scheme:...> or <email> starting at the '<' at
+// open and returns the end of the match, the link URL, and its label.
+func (f *inlineFrame) matchAutolink(open int) (end int, url, label string, ok bool) {
+	s := f.p.src
+	j := open + 1
+	for j < f.hi && s[j] != '>' {
+		if c := s[j]; c == '<' || c <= ' ' || c == 0x7f {
+			return 0, "", "", false
+		}
+		j++
+	}
+	if j >= f.hi || j == open+1 {
+		return 0, "", "", false
+	}
+	body := s[open+1 : j]
+	switch {
+	case isAutolinkURI(body):
+		return j + 1, body, body, true
+	case isAutolinkEmail(body):
+		return j + 1, "mailto:" + body, body, true
+	}
+	return 0, "", "", false
+}
+
+// isAutolinkURI reports whether s is an absolute URI: a scheme of 2 to 32
+// ASCII letters, digits, '+', '.', or '-' starting with a letter, then ':'.
+func isAutolinkURI(s string) bool {
+	colon := strings.IndexByte(s, ':')
+	if colon < 2 || colon > 32 {
+		return false
+	}
+	return mdURLScheme(s) != ""
+}
+
+// isAutolinkEmail reports whether s is an email address as CommonMark
+// autolinks define it.
+func isAutolinkEmail(s string) bool {
+	at := strings.IndexByte(s, '@')
+	if at <= 0 || at == len(s)-1 {
+		return false
+	}
+	for i := 0; i < at; i++ {
+		c := s[i]
+		if !isASCIIAlnum(c) && !strings.ContainsRune(".!#$%&'*+/=?^_`{|}~-", rune(c)) {
+			return false
+		}
+	}
+	for _, label := range strings.Split(s[at+1:], ".") {
+		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			if !isASCIIAlnum(label[i]) && label[i] != '-' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isASCIIAlnum(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
+}
+
+// parse appends the spans of src[lo:hi], styled on top of base, to out.
+func (p *inlineParser) parse(lo, hi, depth int, base mdSpan, out []mdSpan) []mdSpan {
+	f := &inlineFrame{p: p, lo: lo, hi: hi}
+	s := p.src
+	nest := depth < maxInlineNesting
 	var plain strings.Builder
 
 	flushPlain := func() {
@@ -1432,11 +2439,11 @@ func parseInlineStyled(s string, base mdSpan) []mdSpan {
 		}
 	}
 
-	for i := 0; i < len(s); {
+	for i := lo; i < hi; {
 		ch := s[i]
 
 		// 1. Backslash escape of ASCII punctuation.
-		if ch == '\\' && i+1 < len(s) && isASCIIPunct(s[i+1]) {
+		if ch == '\\' && i+1 < hi && isASCIIPunct(s[i+1]) {
 			plain.WriteByte(s[i+1])
 			i += 2
 			continue
@@ -1444,11 +2451,8 @@ func parseInlineStyled(s string, base mdSpan) []mdSpan {
 
 		// 2. Inline code span (`...` or ``...``).
 		if ch == '`' {
-			k := 0
-			for i+k < len(s) && s[i+k] == '`' {
-				k++
-			}
-			if closeIdx := findExactBacktickRun(s, i+k, k); closeIdx >= 0 {
+			k := f.runLen(i)
+			if closeIdx := f.findTicks(i+k, k); closeIdx >= 0 {
 				flushPlain()
 				content := s[i+k : closeIdx]
 				if len(content) >= 2 && content[0] == ' ' && content[len(content)-1] == ' ' && strings.Trim(content, " ") != "" {
@@ -1466,38 +2470,68 @@ func parseInlineStyled(s string, base mdSpan) []mdSpan {
 			continue
 		}
 
-		// 3. Inline link [label](url).
-		if ch == '[' {
-			if label, nextPos, ok := matchInlineLink(s, i); ok {
+		// 3. Inline image ![alt](src "title").
+		if nest && ch == '!' && i+1 < hi && s[i+1] == '[' {
+			if m, ok := f.matchLink(i+1, true); ok {
 				flushPlain()
-				linkBase := base
-				linkBase.Link = true
-				out = append(out, parseInlineStyled(label, linkBase)...)
-				i = nextPos
+				img := base
+				img.Image = true
+				img.Src = m.dest
+				img.Title = m.title
+				img.Text = plainSpanText(p.parse(m.labelLo, m.labelHi, depth+1, mdSpan{}, nil))
+				out = append(out, img)
+				i = m.end
 				continue
 			}
 		}
 
-		// 4. Strikethrough ~~...~~.
-		if ch == '~' && i+1 < len(s) && s[i+1] == '~' {
-			if closeIdx := findClosingDelimiter(s, i+2, "~~", false); closeIdx > i+2 {
-				if !isSpaceAtStart(s[i+2:closeIdx]) && !isSpaceAtEnd(s[i+2:closeIdx]) {
-					flushPlain()
-					stBase := base
-					stBase.Strike = true
-					out = append(out, parseInlineStyled(s[i+2:closeIdx], stBase)...)
-					i = closeIdx + 2
-					continue
-				}
+		// 4. Inline link [label](url "title").
+		if nest && ch == '[' {
+			if m, ok := f.matchLink(i, false); ok {
+				flushPlain()
+				linkBase := base
+				linkBase.Link = true
+				linkBase.URL = m.dest
+				linkBase.Title = m.title
+				out = p.parse(m.labelLo, m.labelHi, depth+1, linkBase, out)
+				i = m.end
+				continue
 			}
 		}
 
-		// 5. Emphasis & Strong (***...***, **...**, __...__, *...*, _..._).
-		if ch == '*' || ch == '_' {
+		// 5. Autolink <scheme:...> or <email>.
+		if ch == '<' {
+			if end, url, label, ok := f.matchAutolink(i); ok {
+				flushPlain()
+				link := base
+				link.Link = true
+				link.URL = url
+				link.Title = ""
+				link.Text = label
+				out = append(out, link)
+				i = end
+				continue
+			}
+		}
+
+		// 6. Strikethrough ~~...~~.
+		if nest && ch == '~' && i+1 < hi && s[i+1] == '~' && !isSpaceAtStart(s[i+2:hi]) {
+			if closeIdx := f.findCloser(i+2, '~', 2); closeIdx > i+2 && !isSpaceAtEnd(s[i+2:closeIdx]) {
+				flushPlain()
+				stBase := base
+				stBase.Strike = true
+				out = p.parse(i+2, closeIdx, depth+1, stBase, out)
+				i = closeIdx + 2
+				continue
+			}
+		}
+
+		// 7. Emphasis & Strong (***...***, **...**, __...__, *...*, _..._).
+		if nest && (ch == '*' || ch == '_') {
 			isUnderscore := ch == '_'
 			// Intraword underscore protection: foo_bar_baz must stay literal.
-			if isUnderscore && i > 0 {
-				prevRune, _ := utf8.DecodeLastRuneInString(s[:i])
+			if isUnderscore && i > lo {
+				prevRune, _ := utf8.DecodeLastRuneInString(s[lo:i])
 				if unicode.IsLetter(prevRune) || unicode.IsDigit(prevRune) {
 					plain.WriteByte(ch)
 					i++
@@ -1505,28 +2539,25 @@ func parseInlineStyled(s string, base mdSpan) []mdSpan {
 				}
 			}
 
-			run := 0
-			for i+run < len(s) && s[i+run] == ch {
-				run++
-			}
+			run := f.runLen(i)
 			// Do not open emphasis on a bare leading-underscore snake_case identifier
 			// such as _preferred_kex in prose so it cannot swallow a later _italic_ span.
-			if isUnderscore && run == 1 && isLeadingSnakeIdentifier(s[i+1:]) {
+			if isUnderscore && run == 1 && f.p.snakeIdentifierAt(i+1, hi) {
 				plain.WriteByte(ch)
 				i++
 				continue
 			}
+			matched := false
 			for _, tryLen := range emphasisTryLengths(run) {
-				delim := s[i : i+tryLen]
 				bodyStart := i + tryLen
-				if bodyStart >= len(s) {
+				if bodyStart >= hi {
 					continue
 				}
-				firstBodyRune, _ := utf8.DecodeRuneInString(s[bodyStart:])
+				firstBodyRune, _ := utf8.DecodeRuneInString(s[bodyStart:hi])
 				if unicode.IsSpace(firstBodyRune) {
 					continue
 				}
-				closeIdx := findClosingDelimiter(s, bodyStart, delim, isUnderscore)
+				closeIdx := f.findCloser(bodyStart, ch, tryLen)
 				if closeIdx > bodyStart {
 					flushPlain()
 					emBase := base
@@ -1536,16 +2567,19 @@ func parseInlineStyled(s string, base mdSpan) []mdSpan {
 					if tryLen == 1 || tryLen == 3 {
 						emBase.Italic = true
 					}
-					out = append(out, parseInlineStyled(s[bodyStart:closeIdx], emBase)...)
+					out = p.parse(bodyStart, closeIdx, depth+1, emBase, out)
 					i = closeIdx + tryLen
-					goto nextChar
+					matched = true
+					break
 				}
+			}
+			if matched {
+				continue
 			}
 		}
 
 		plain.WriteByte(ch)
 		i++
-	nextChar:
 	}
 
 	flushPlain()
@@ -1563,143 +2597,6 @@ func emphasisTryLengths(run int) []int {
 	}
 }
 
-func findExactBacktickRun(s string, from int, want int) int {
-	for i := from; i < len(s); {
-		if s[i] != '`' {
-			i++
-			continue
-		}
-		k := 0
-		for i+k < len(s) && s[i+k] == '`' {
-			k++
-		}
-		if k == want {
-			return i
-		}
-		i += k
-	}
-	return -1
-}
-
-func findClosingDelimiter(s string, from int, delim string, intrawordCheck bool) int {
-	dLen := len(delim)
-	ch := delim[0]
-	for i := from; i+dLen <= len(s); {
-		if s[i] == '\\' && i+1 < len(s) {
-			i += 2
-			continue
-		}
-		// Skip inline code spans so delimiters inside `code` never close outer emphasis!
-		if s[i] == '`' {
-			k := 0
-			for i+k < len(s) && s[i+k] == '`' {
-				k++
-			}
-			if closeTicks := findExactBacktickRun(s, i+k, k); closeTicks >= 0 {
-				i = closeTicks + k
-				continue
-			}
-			i += k
-			continue
-		}
-		if s[i] != ch {
-			i++
-			continue
-		}
-		run := 0
-		for i+run < len(s) && s[i+run] == ch {
-			run++
-		}
-		if run < dLen {
-			i += run
-			continue
-		}
-		// A single * or _ must not steal one half of an inner ** or __ pair;
-		// odd runs >= 3 (e.g. closing *italic **and bold***) can close both.
-		if dLen == 1 && run%2 == 0 {
-			i += run
-			continue
-		}
-		// Consume the trailing dLen characters of a longer run so any leading
-		// characters remain inside the body to close nested emphasis
-		// (e.g. **bold *and italic*** -> body "bold *and italic*").
-		candPos := i + (run - dLen)
-		prevRune, _ := utf8.DecodeLastRuneInString(s[:i])
-		if unicode.IsSpace(prevRune) {
-			i += run
-			continue
-		}
-		if intrawordCheck && i+run < len(s) {
-			nextRune, _ := utf8.DecodeRuneInString(s[i+run:])
-			if unicode.IsLetter(nextRune) || unicode.IsDigit(nextRune) {
-				i += run
-				continue
-			}
-		}
-		return candPos
-	}
-	return -1
-}
-
-func matchInlineLink(s string, openBracket int) (label string, nextPos int, ok bool) {
-	depth := 0
-	closeBracket := -1
-	for i := openBracket; i < len(s); {
-		if s[i] == '\\' && i+1 < len(s) {
-			i += 2
-			continue
-		}
-		if s[i] == '`' {
-			k := 0
-			for i+k < len(s) && s[i+k] == '`' {
-				k++
-			}
-			if ct := findExactBacktickRun(s, i+k, k); ct >= 0 {
-				i = ct + k
-				continue
-			}
-			i += k
-			continue
-		}
-		if s[i] == '[' {
-			depth++
-		} else if s[i] == ']' {
-			depth--
-			if depth == 0 {
-				closeBracket = i
-				break
-			}
-		}
-		if s[i] == '\n' {
-			return "", 0, false
-		}
-		i++
-	}
-	if closeBracket <= openBracket+1 || closeBracket+1 >= len(s) || s[closeBracket+1] != '(' {
-		return "", 0, false
-	}
-	pDepth := 0
-	for j := closeBracket + 1; j < len(s); j++ {
-		if s[j] == '\\' && j+1 < len(s) {
-			j++
-			continue
-		}
-		if s[j] == '\n' {
-			return "", 0, false
-		}
-		if s[j] == '(' {
-			pDepth++
-		} else if s[j] == ')' {
-			pDepth--
-			if pDepth == 0 {
-				lbl := s[openBracket+1 : closeBracket]
-				return lbl, j + 1, true
-			}
-		}
-	}
-	return "", 0, false
-}
-
 func isSpaceAtStart(s string) bool {
 	if s == "" {
 		return true
@@ -1714,32 +2611,6 @@ func isSpaceAtEnd(s string) bool {
 	}
 	r, _ := utf8.DecodeLastRuneInString(s)
 	return unicode.IsSpace(r)
-}
-
-func isLeadingSnakeIdentifier(afterUnderscore string) bool {
-	if afterUnderscore == "" {
-		return false
-	}
-	sawAlnum := false
-	sawInnerUnderscore := false
-	var lastRune rune
-	for off := 0; off < len(afterUnderscore); {
-		r, sz := utf8.DecodeRuneInString(afterUnderscore[off:])
-		if unicode.IsLetter(r) || unicode.IsDigit(r) {
-			sawAlnum = true
-			lastRune = r
-			off += sz
-			continue
-		}
-		if r == '_' && sawAlnum {
-			sawInnerUnderscore = true
-			lastRune = r
-			off += sz
-			continue
-		}
-		break
-	}
-	return sawAlnum && sawInnerUnderscore && lastRune != '_'
 }
 
 func isASCIIPunct(b byte) bool {

@@ -60,7 +60,12 @@ type Item struct {
 	RawItem          json.RawMessage `json:"raw_item,omitempty"`
 
 	// Tool call / result fields (KindToolCall, KindToolResult)
-	CallID      string        `json:"call_id,omitempty"`
+	CallID string `json:"call_id,omitempty"`
+	// CallSeq (KindToolResult only) is the seq of the KindToolCall record this
+	// result answers. Providers may reuse call IDs across turns (e.g. "call_0"),
+	// so the harness pairs calls and results by CallSeq, never by CallID alone.
+	// Store.Append assigns it when it is zero. It is never sent to the provider.
+	CallSeq     int64         `json:"call_seq,omitempty"`
 	ToolName    string        `json:"tool_name,omitempty"`
 	Arguments   string        `json:"arguments,omitempty"`
 	OutputText  string        `json:"output_text,omitempty"`
@@ -70,6 +75,11 @@ type Item struct {
 	SpillPath   string        `json:"spill_path,omitempty"`
 	TotalBytes  int           `json:"total_bytes,omitempty"`
 	TotalLines  int           `json:"total_lines,omitempty"`
+	// HumanText (KindToolResult only) is a readable rendering of input the
+	// human typed or selected directly (decision_prompt answers, clarifying
+	// questions, approval-denial feedback). TopLevelTranscript surfaces it as
+	// human intent for the reviewer. It is never sent to the provider.
+	HumanText string `json:"human_text,omitempty"`
 }
 
 // TextContent returns concatenated text parts of a message item.
@@ -158,8 +168,11 @@ const (
 
 // AuditRecord captures structured non-wire events.
 type AuditRecord struct {
-	Kind    AuditKind       `json:"kind"`
-	CallID  string          `json:"call_id,omitempty"`
+	Kind   AuditKind `json:"kind"`
+	CallID string    `json:"call_id,omitempty"`
+	// CallSeq is the seq of the tool-call record this audit refers to. Store.Append
+	// assigns it from the oldest still-unanswered call with the same CallID.
+	CallSeq int64           `json:"call_seq,omitempty"`
 	Summary string          `json:"summary,omitempty"`
 	Detail  json.RawMessage `json:"detail,omitempty"`
 }
