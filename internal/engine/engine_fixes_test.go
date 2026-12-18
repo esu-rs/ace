@@ -8,7 +8,6 @@ import (
 	"image/png"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -178,13 +177,6 @@ func runTurnAndWait(t *testing.T, eng *Engine, input string) {
 	if !eng.WaitIdle(30 * time.Second) {
 		t.Fatal("timed out waiting for the turn to finish")
 	}
-}
-
-func shellCmd(windows, unix string) string {
-	if runtime.GOOS == "windows" {
-		return windows
-	}
-	return unix
 }
 
 // A rejected or invalid call stops the rest of its batch; a command that ran

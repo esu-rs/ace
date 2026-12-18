@@ -22,7 +22,5 @@ linters:
         - -QF*
   exclusions:
     presets:
-      - comments
       - std-error-handling
       - common-false-positives
-      - legacy

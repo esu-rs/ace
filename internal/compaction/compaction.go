@@ -416,7 +416,6 @@ func materializePlan(store *session.Store, plan Plan, protectTail bool) (materia
 }
 
 func computeCutoff(active []session.SequencedItem, prevCP *session.CompactionCheckpoint, plan Plan, droppingPrev, protectTail bool) (cutoffIdx int, upToSeq int64, err error) {
-	cutoffIdx = len(active) - 1
 	if plan.KeepRecentTurns > 0 {
 		// Identify distinct turn IDs in ascending order and leave the last N turns uncompacted.
 		turnSet := make([]int, 0)

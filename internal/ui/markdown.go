@@ -319,7 +319,7 @@ func (a *App) layoutMarkdown(gtx layout.Context, cacheKey, src string, opts mdTh
 func (a *App) layoutMDBlock(gtx layout.Context, blockKey string, b mdBlock, opts mdThemeOpts) layout.Dimensions {
 	switch b.Kind {
 	case mdBlockHeading:
-		sz := opts.BaseSize
+		var sz unit.Sp
 		col := opts.TextColor
 		switch b.Level {
 		case 1:
@@ -1760,10 +1760,7 @@ func stripQuotePrefix(line string) (string, bool) {
 	if !strings.HasPrefix(s, ">") {
 		return "", false
 	}
-	rest := s[1:]
-	if strings.HasPrefix(rest, " ") {
-		rest = rest[1:]
-	}
+	rest := strings.TrimPrefix(s[1:], " ")
 	return rest, true
 }
 
@@ -1870,10 +1867,7 @@ func hasOddTrailingBackslashes(s string) bool {
 }
 
 func splitTableRow(line string) []string {
-	s := strings.TrimSpace(line)
-	if strings.HasPrefix(s, "|") {
-		s = s[1:]
-	}
+	s := strings.TrimPrefix(strings.TrimSpace(line), "|")
 	if strings.HasSuffix(s, "|") && !hasOddTrailingBackslashes(s[:len(s)-1]) {
 		s = s[:len(s)-1]
 	}

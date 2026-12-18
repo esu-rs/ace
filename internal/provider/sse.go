@@ -117,10 +117,7 @@ func readSSEWithAbort(
 		if eventName == "" && !hasData {
 			return nil
 		}
-		data := dataBuf.String()
-		if strings.HasSuffix(data, "\n") {
-			data = data[:len(data)-1]
-		}
+		data := strings.TrimSuffix(dataBuf.String(), "\n")
 		msg := sseMessage{
 			Event: eventName,
 			Data:  data,

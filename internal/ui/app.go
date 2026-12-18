@@ -976,9 +976,7 @@ func (a *App) layoutMiddlePane(
 					})
 				})
 			} else {
-				for _, w := range a.orderedStepBlocks(step) {
-					blocks = append(blocks, w)
-				}
+				blocks = append(blocks, a.orderedStepBlocks(step)...)
 
 				// Finished summary + optional comprehension quiz.
 				if step.StepID == hitl.FinishedStepID {
