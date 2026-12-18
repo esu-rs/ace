@@ -1,0 +1,26 @@
+version: "2"
+
+run:
+  modules-download-mode: vendor
+
+linters:
+  default: standard
+  settings:
+    errcheck:
+      exclude-functions:
+        - golang.org/x/sys/windows.CloseHandle
+    staticcheck:
+      checks:
+        - all
+        - -ST1000
+        - -ST1003
+        - -ST1005
+        - -ST1016
+        - -ST1020
+        - -ST1021
+        - -ST1022
+        - -QF*
+  exclusions:
+    presets:
+      - std-error-handling
+      - common-false-positives

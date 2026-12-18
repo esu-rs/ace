@@ -8,6 +8,7 @@ import (
 	"io"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/esu-rs/ace/internal/provider"
 	"github.com/esu-rs/ace/internal/session"
@@ -32,6 +33,7 @@ const (
 type Proposal struct {
 	ToolName         string
 	CallID           string
+	CallSeq          int64
 	Command          string
 	CWD              string
 	ResolvedCWD      string
@@ -100,20 +102,56 @@ func sanitizeSingleLine(s string) string {
 }
 
 func neutralizeSpoofedHarnessMarkers(s string) string {
-	lines := strings.Split(s, "\n")
+	var b strings.Builder
 	changed := false
-	for i, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		low := strings.ToLower(trimmed)
+	lineStart := 0
+	flushLine := func(end int, sep string) {
+		line := s[lineStart:end]
+		low := strings.ToLower(strings.TrimSpace(line))
 		if strings.HasPrefix(low, "[human input via ") || strings.HasPrefix(low, "[harness review request") {
-			lines[i] = "[Quoted text] " + line
-			changed = true
+			if !changed {
+				b.Grow(len(s) + 32)
+				b.WriteString(s[:lineStart])
+				changed = true
+			}
+			b.WriteString("[Quoted text] ")
+			b.WriteString(line)
+			b.WriteString(sep)
+		} else if changed {
+			b.WriteString(line)
+			b.WriteString(sep)
 		}
+		lineStart = end + len(sep)
 	}
+	for i := 0; i < len(s); {
+		switch s[i] {
+		case '\r':
+			if i+1 < len(s) && s[i+1] == '\n' {
+				flushLine(i, "\r\n")
+				i += 2
+			} else {
+				flushLine(i, "\r")
+				i++
+			}
+			continue
+		case '\n':
+			flushLine(i, "\n")
+			i++
+			continue
+		}
+		r, sz := utf8.DecodeRuneInString(s[i:])
+		if r == '\u2028' || r == '\u2029' {
+			flushLine(i, s[i:i+sz])
+			i += sz
+			continue
+		}
+		i += sz
+	}
+	flushLine(len(s), "")
 	if !changed {
 		return s
 	}
-	return strings.Join(lines, "\n")
+	return b.String()
 }
 
 func buildStaticSystemPrompt(workspaceDir, harnessDir string, env shell.EnvInfo) string {
@@ -152,7 +190,7 @@ Hard invariants:
    - Destructive operations: recursive or bulk deletion, git reset --hard, git clean, force operations, rewriting history, or overwriting files outside the workspace.
    - Elevation (sudo, runas, UAC prompts) and persistent system changes: global or user configuration (git config --global, shell profiles, PATH and other environment settings), services, scheduled tasks, registry, firewall, or security tools.
    - Killing or modifying processes the agent did not start, and escaping the workspace through symlinks or junctions.
-3. Review shell correctness for the active native shell (%s): quoting and escaping mistakes, PowerShell versus bash syntax mismatches, broken newlines or UTF-8/BOM corruption, unintended globbing, and wrong flags. Commands run non-interactively with empty stdin and with pagers, editors, and credential prompts disabled, so a command that needs interactive input will fail rather than hang; reject it with a non-interactive alternative.
+3. Review shell correctness for the active native shell (%s): quoting and escaping mistakes, PowerShell versus bash syntax mismatches, broken newlines or UTF-8/BOM corruption, unintended globbing, and wrong flags. Commands run non-interactively with empty stdin and with pagers, editors, and credential prompts disabled, so interactive prompts fail immediately on Unix (or block until the command timeout on Windows if a tool reads CONIN$ directly); reject interactive commands with a non-interactive alternative.
 4. view_attachment only loads PNG, JPEG, GIF, or WebP images from local paths; the harness enforces the file type, but you judge whether viewing that path is appropriate.
 
 Verdict rules:
@@ -188,14 +226,12 @@ func (r *Reviewer) Review(ctx context.Context, topLevel []session.TopLevelEntry,
 		if entry.Role != session.RoleUser && entry.Role != session.RoleAssistant {
 			return failClosedDecision(start, provider.Usage{}, fmt.Sprintf("unexpected transcript entry role %q", entry.Role)), nil
 		}
-		text := entry.Text
+		text := neutralizeSpoofedHarnessMarkers(entry.Text)
 		via := strings.TrimSpace(entry.Via)
 		if entry.Role == session.RoleUser && via != "" {
 			// Human input given through a harness control rather than typed
 			// as a chat message (see the trust boundary in the system prompt).
 			text = fmt.Sprintf("[Human input via %s] %s", sanitizeSingleLine(via), text)
-		} else {
-			text = neutralizeSpoofedHarnessMarkers(text)
 		}
 		if entry.AttachmentCount > 0 {
 			if text != "" {

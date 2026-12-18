@@ -1151,36 +1151,52 @@ func (c *OpenRouterClient) ProbeInputTokens(ctx context.Context, req Request) (U
 		return u, nil
 	}
 
-	var apiErr *APIError
-	if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusBadRequest && !isContextLengthError(apiErr) {
+	isRetryableProbe400 := func(e error) bool {
+		var ae *APIError
+		return errors.As(e, &ae) && ae.StatusCode == http.StatusBadRequest && !isContextLengthError(ae)
+	}
+
+	if isRetryableProbe400(err) {
+		useFallbackMM := false
 		// If the payload includes multimodal tool outputs, retry with the user-message attachment fallback.
 		if hasMM {
 			if u2, _, err2 := tryProbe(16, "none", true); err2 == nil {
 				return u2, nil
 			} else {
-				var tlsErr *TLSDowngradeError
-				if errors.As(err2, &tlsErr) || ctx.Err() != nil || IsContextLengthError(err2) {
+				if !isRetryableProbe400(err2) {
 					return Usage{}, err2
 				}
+				useFallbackMM = true
 			}
 		}
-		// Thinking-always models may reject effort="none" or small max_output_tokens with HTTP 400.
-		fallbackEffort := req.Effort
-		if fallbackEffort == "" || fallbackEffort == "none" {
+		// Thinking-always models may reject effort="none" or small max_output_tokens
+		// with HTTP 400. Cap probe effort to "minimal" (then "low" if rejected)
+		// rather than forwarding high/xhigh/max, which can violate max_output_tokens=1024
+		// or stall a non-streaming probe against ResponseHeaderTimeout.
+		fallbackEffort := "minimal"
+		if req.Effort == "low" {
 			fallbackEffort = "low"
 		}
-		if u3, _, err3 := tryProbe(1024, fallbackEffort, false); err3 == nil {
+		u3, _, err3 := tryProbe(1024, fallbackEffort, useFallbackMM)
+		if err3 == nil {
 			return u3, nil
-		} else if hasMM {
-			var apiErr3 *APIError
-			if errors.As(err3, &apiErr3) && apiErr3.StatusCode == http.StatusBadRequest && !isContextLengthError(apiErr3) {
-				u4, _, err4 := tryProbe(1024, fallbackEffort, true)
-				return u4, err4
-			}
-			return Usage{}, err3
-		} else {
-			return Usage{}, err3
 		}
+		if fallbackEffort == "minimal" && isRetryableProbe400(err3) {
+			u3, _, err3 = tryProbe(1024, "low", useFallbackMM)
+			if err3 == nil {
+				return u3, nil
+			}
+		}
+		if useFallbackMM && isRetryableProbe400(err3) {
+			u4, _, err4 := tryProbe(1024, "low", false)
+			if err4 == nil {
+				return u4, nil
+			}
+			if !isRetryableProbe400(err4) {
+				return Usage{}, err4
+			}
+		}
+		return Usage{}, err3
 	}
 	return Usage{}, err
 }
@@ -1260,10 +1276,6 @@ func extractRawItemID(raw json.RawMessage) string {
 		return ""
 	}
 	return strings.TrimSpace(meta.ID)
-}
-
-func parseOutputItem(raw json.RawMessage) (session.Item, bool) {
-	return parseOutputItemWithFallback(raw, "")
 }
 
 func parseOutputItemWithFallback(raw json.RawMessage, fallbackCallID string) (session.Item, bool) {
@@ -1448,10 +1460,6 @@ func extractIncompleteReason(respRaw, detailRaw json.RawMessage) string {
 		}
 	}
 	return "incomplete"
-}
-
-func parseHTTPError(resp *http.Response) *APIError {
-	return parseHTTPErrorFrom(resp.StatusCode, resp.Header, resp.Body)
 }
 
 // parseHTTPErrorFrom reads at most 256 KiB of an error response body from r.

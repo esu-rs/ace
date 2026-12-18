@@ -46,7 +46,7 @@ func EnsureHarnessDir(dir string) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("create harness directory %q: %w", dir, err)
 	}
-	if err := restrictPrivatePath(dir, true); err != nil {
+	if err := restrictPrivateDir(dir); err != nil {
 		return fmt.Errorf("restrict harness directory %q: %w", dir, err)
 	}
 	return nil
@@ -101,64 +101,6 @@ func Load(harnessDir string) (Config, error) {
 	}
 
 	return cfg, nil
-}
-
-// Save writes cfg to <harnessDir>/config.json with owner-only permissions.
-func Save(harnessDir string, cfg Config) error {
-	if err := EnsureHarnessDir(harnessDir); err != nil {
-		return err
-	}
-	cfg.APIKey = strings.TrimSpace(cfg.APIKey)
-	if cfg.APIKey == "" {
-		return errors.New("api_key must be non-empty")
-	}
-	if strings.TrimSpace(cfg.BaseURL) == "" {
-		cfg.BaseURL = DefaultBaseURL
-	} else {
-		norm, err := ValidateOpenRouterBaseURL(cfg.BaseURL)
-		if err != nil {
-			return err
-		}
-		cfg.BaseURL = norm
-	}
-
-	data, err := json.MarshalIndent(cfg, "", "\t")
-	if err != nil {
-		return fmt.Errorf("marshal config: %w", err)
-	}
-	data = append(data, '\n')
-
-	cfgPath := filepath.Join(harnessDir, ConfigFileName)
-	tmpFile, err := os.CreateTemp(harnessDir, ConfigFileName+".*.tmp")
-	if err != nil {
-		return fmt.Errorf("create temp config: %w", err)
-	}
-	tmpPath := tmpFile.Name()
-	cleanupTmp := func() {
-		_ = tmpFile.Close()
-		_ = os.Remove(tmpPath)
-	}
-	if err := restrictPrivatePath(tmpPath, false); err != nil {
-		cleanupTmp()
-		return fmt.Errorf("restrict temp config: %w", err)
-	}
-	if _, err := tmpFile.Write(data); err != nil {
-		cleanupTmp()
-		return fmt.Errorf("write temp config: %w", err)
-	}
-	if err := tmpFile.Sync(); err != nil {
-		cleanupTmp()
-		return fmt.Errorf("sync temp config: %w", err)
-	}
-	if err := tmpFile.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("close temp config: %w", err)
-	}
-	if err := os.Rename(tmpPath, cfgPath); err != nil {
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("commit config %q: %w", cfgPath, err)
-	}
-	return nil
 }
 
 // ValidateOpenRouterBaseURL verifies that raw targets OpenRouter over HTTPS
@@ -240,11 +182,11 @@ func normalizeWindowsPath(p string) string {
 	return filepath.Clean(vol + rebuilt)
 }
 
-// resolveRealPath evaluates symlinks on the deepest existing ancestor of p
+// ResolveRealPath evaluates symlinks on the deepest existing ancestor of p
 // and rejoins any non-existent trailing path components. This handles Windows
 // 8.3 short paths, extended-length prefixes, and symlinks cleanly even for
 // paths that do not exist yet.
-func resolveRealPath(p string) string {
+func ResolveRealPath(p string) string {
 	p = normalizeWindowsPath(p)
 	abs, err := filepath.Abs(p)
 	if err != nil {
@@ -279,25 +221,46 @@ func resolveRealPath(p string) string {
 // symlinks; on Windows, junctions and mounted folders (via the handle's final
 // path), \\?\ prefixes, and trailing-dot/space names; case differences on
 // Windows and macOS; a bind mount of harnessDir itself; and hard links to any
-// file under harnessDir. A regular file with a single link whose resolved path
-// is outside harnessDir is accepted without walking the harness tree.
+// file under harnessDir. Single-link regular files and non-reparse directories
+// whose resolved path is outside harnessDir are accepted without walking the
+// harness tree.
 func IsInsideHarnessDir(harnessDir, targetPath string) bool {
-	if strings.TrimSpace(harnessDir) == "" || strings.TrimSpace(targetPath) == "" {
+	inside, harnessExists := pathInsideHarnessNoWalk(harnessDir, targetPath)
+	if inside || !harnessExists {
+		return inside
+	}
+
+	// Hardlink / file-identity check across the entire harness directory tree
+	// (protects config.json, temp files, session events.jsonl, and spilled
+	// logs). Single-link regular files and non-reparse directories whose
+	// resolved path was verified outside above cannot alias harness entries,
+	// so the walk is skipped.
+	if canSkipIdentityWalk(targetPath) {
 		return false
+	}
+	if tInfo, err := os.Stat(targetPath); err == nil && ReferencesHarnessFile(harnessDir, tInfo) {
+		return true
+	}
+	return false
+}
+
+func pathInsideHarnessNoWalk(harnessDir, targetPath string) (inside, harnessExists bool) {
+	if strings.TrimSpace(harnessDir) == "" || strings.TrimSpace(targetPath) == "" {
+		return false, false
 	}
 
 	hInfo, hErr := os.Stat(harnessDir)
 	if hErr == nil {
 		if pathOrAncestorMatchesDir(targetPath, hInfo) {
-			return true
+			return true, true
 		}
 	}
 
-	hClean := resolveRealPath(harnessDir)
-	tClean := resolveRealPath(targetPath)
+	hClean := ResolveRealPath(harnessDir)
+	tClean := ResolveRealPath(targetPath)
 
 	if hErr == nil && pathOrAncestorMatchesDir(tClean, hInfo) {
-		return true
+		return true, true
 	}
 
 	hCmp, tCmp := hClean, tClean
@@ -306,33 +269,55 @@ func IsInsideHarnessDir(harnessDir, targetPath string) bool {
 		tCmp = strings.ToLower(tCmp)
 	}
 	if tCmp == hCmp {
-		return true
+		return true, hErr == nil
 	}
 	sep := string(filepath.Separator)
 	if !strings.HasSuffix(hCmp, sep) {
 		hCmp += sep
 	}
 	if strings.HasPrefix(tCmp, hCmp) {
-		return true
+		return true, hErr == nil
 	}
 	if hErr != nil {
-		return false
+		return false, false
 	}
 	if finalPathInside(harnessDir, targetPath) {
-		return true
+		return true, true
 	}
+	return false, true
+}
 
-	// Hardlink / file-identity check across the entire harness directory tree
-	// (protects config.json, temp files, session events.jsonl, and spilled
-	// logs). A file with one link whose resolved path was found outside above
-	// cannot be one of them, so the walk is skipped.
-	if canSkipIdentityWalk(targetPath) {
+// onIdentityWalk is an optional test hook invoked whenever ReferencesHarnessFile
+// walks harnessDir, allowing tests to verify that fast paths avoid the walk.
+var onIdentityWalk func()
+
+// ReferencesHarnessOpenFile reports whether an already-opened file f (with its
+// f.Stat() info) refers to harnessDir or any entry inside it. On platforms that
+// can inspect the open descriptor directly, single-link local files outside
+// harnessDir skip the directory walk without introducing a TOCTOU window; all
+// other cases (including hard links and unreadable descriptors) fall back to
+// ReferencesHarnessFile.
+func ReferencesHarnessOpenFile(harnessDir string, f *os.File, info os.FileInfo) bool {
+	if strings.TrimSpace(harnessDir) == "" {
 		return false
 	}
-	if tInfo, err := os.Stat(targetPath); err == nil && ReferencesHarnessFile(harnessDir, tInfo) {
-		return true
+	if info == nil && f != nil {
+		var err error
+		info, err = f.Stat()
+		if err != nil {
+			return true
+		}
 	}
-	return false
+	if info == nil {
+		return false
+	}
+	if _, err := os.Stat(harnessDir); err != nil {
+		return false
+	}
+	if decided, inside := openFileFastPath(harnessDir, f, info); decided {
+		return inside
+	}
+	return ReferencesHarnessFile(harnessDir, info)
 }
 
 // ReferencesHarnessFile reports whether targetInfo shares OS file identity
@@ -352,6 +337,9 @@ func ReferencesHarnessFile(harnessDir string, targetInfo os.FileInfo) bool {
 	}
 	if os.SameFile(hInfo, targetInfo) {
 		return true
+	}
+	if onIdentityWalk != nil {
+		onIdentityWalk()
 	}
 	matched := false
 	root := filepath.Clean(harnessDir)

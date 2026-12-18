@@ -204,6 +204,10 @@ func callPortalRequest(ctx context.Context, conn *dbus.Conn, method string, opti
 						closePortalRequest(conn, handle)
 						return portalResponse{}, ctx.Err()
 					}
+					if callCtx.Err() != nil {
+						closePortalRequest(conn, handle)
+						return portalResponse{}, fmt.Errorf("query desktop portal owner: %w", callCtx.Err())
+					}
 					return portalResponse{}, errPortalExited
 				}
 			}

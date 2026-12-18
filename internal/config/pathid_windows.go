@@ -3,6 +3,7 @@
 package config
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -104,9 +105,11 @@ func finalPathInside(harnessDir, targetPath string) bool {
 	}
 }
 
-// canSkipIdentityWalk reports whether targetPath is a regular file on a local
-// volume with a single hard link. The caller must already have verified that
-// its final path lies outside the harness, so it cannot be a harness file.
+// canSkipIdentityWalk reports whether targetPath cannot alias an entry inside
+// harnessDir once its resolved final path has already been verified outside
+// harnessDir: either a regular local file with a single hard link, or a
+// non-reparse local directory (NTFS does not allow directory hard links, and
+// junctions/mount points are already resolved by finalPathInside).
 func canSkipIdentityWalk(targetPath string) bool {
 	h, err := openForIdentity(targetPath)
 	if err != nil {
@@ -117,9 +120,54 @@ func canSkipIdentityWalk(targetPath string) bool {
 	if err := windows.GetFileInformationByHandle(h, &fi); err != nil {
 		return false
 	}
-	if fi.FileAttributes&(windows.FILE_ATTRIBUTE_DIRECTORY|windows.FILE_ATTRIBUTE_REPARSE_POINT) != 0 || fi.NumberOfLinks != 1 {
+	if fi.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		return false
+	}
+	if fi.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 && fi.NumberOfLinks != 1 {
 		return false
 	}
 	_, local := finalPathGUID(h)
 	return local
+}
+
+// openFileFastPath inspects an already-opened *os.File handle directly so
+// normal single-link local files outside harnessDir skip walking the harness
+// tree without introducing a TOCTOU window.
+func openFileFastPath(harnessDir string, f *os.File, _ os.FileInfo) (decided, inside bool) {
+	if f == nil {
+		return false, false
+	}
+	hFinal, ok := finalPathOf(harnessDir)
+	if !ok {
+		return false, false
+	}
+	rc, err := f.SyscallConn()
+	if err != nil {
+		return false, false
+	}
+	var (
+		fi     windows.ByHandleFileInformation
+		fiErr  error
+		tFinal string
+		tOK    bool
+	)
+	if err := rc.Control(func(fd uintptr) {
+		h := windows.Handle(fd)
+		fiErr = windows.GetFileInformationByHandle(h, &fi)
+		if fiErr == nil {
+			tFinal, tOK = finalPathGUID(h)
+		}
+	}); err != nil || fiErr != nil || !tOK {
+		return false, false
+	}
+	if tFinal == hFinal || strings.HasPrefix(tFinal, strings.TrimSuffix(hFinal, `\`)+`\`) {
+		return true, true
+	}
+	if fi.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		return false, false
+	}
+	if fi.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 || fi.NumberOfLinks == 1 {
+		return true, false
+	}
+	return false, false
 }

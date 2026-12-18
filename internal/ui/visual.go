@@ -6,6 +6,7 @@ import (
 	"image/color"
 	"math"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 
@@ -203,7 +204,7 @@ func (r *panelRuntime) click(key string) *widget.Clickable {
 
 func (r *panelRuntime) editor(key, bind, initial string) *widget.Editor {
 	r.editorBinds[key] = bind
-	if !containsString(r.passEditors, key) {
+	if !slices.Contains(r.passEditors, key) {
 		r.passEditors = append(r.passEditors, key)
 	}
 	if ed, ok := r.editors[key]; ok {
@@ -214,15 +215,6 @@ func (r *panelRuntime) editor(key, bind, initial string) *widget.Editor {
 	r.editors[key] = ed
 	r.editorSynced[key] = initial
 	return ed
-}
-
-func containsString(list []string, s string) bool {
-	for _, v := range list {
-		if v == s {
-			return true
-		}
-	}
-	return false
 }
 
 func (r *panelRuntime) graphCam(key string) *graphCamera {
@@ -702,7 +694,7 @@ func (a *App) layoutSliderNode(gtx layout.Context, rt *panelRuntime, env map[str
 		sl.Value = norm
 	}
 
-	valLabel := formatFloatTrim(cur)
+	valLabel := hitl.FormatNumber(cur)
 	if node.Unit != "" {
 		valLabel += " " + node.Unit
 	}
@@ -992,6 +984,9 @@ type graphCamera struct {
 	resetClick   widget.Clickable
 	zoomInClick  widget.Clickable
 	zoomOutClick widget.Clickable
+
+	cachedSpec   *hitl.GraphSpec
+	cachedLayout hitl.GraphLayout
 }
 
 // zoomArmed reports whether the camera claims scroll events for zooming.
@@ -1202,7 +1197,11 @@ func graphNodeAt(lay hitl.GraphLayout, cam *graphCamera, dpr float32, p f32.Poin
 
 // layoutGraphViewport draws the graph canvas and handles its pointer input.
 func (a *App) layoutGraphViewport(gtx layout.Context, rt *panelRuntime, env map[string]any, cam *graphCamera, spec *hitl.GraphSpec) layout.Dimensions {
-	lay := hitl.ComputeGraphLayout(spec)
+	if cam.cachedSpec != spec {
+		cam.cachedLayout = hitl.ComputeGraphLayout(spec)
+		cam.cachedSpec = spec
+	}
+	lay := cam.cachedLayout
 	dpr := gtx.Metric.PxPerDp
 	if dpr <= 0 {
 		dpr = 1
@@ -1500,14 +1499,23 @@ func barGroupLayout(slotPx float32, nSeries int) (float32, []float32) {
 	return barW, offsets
 }
 
-// ensureDistinctBounds guarantees hi > lo in float64 even at large magnitudes
-// (|lo| >= 2^53) where lo+1 rounds back to lo.
+// ensureDistinctBounds guarantees finite hi > lo in float64 even at large
+// magnitudes (|lo| >= 2^53) where lo+1 rounds back to lo, while preserving
+// valid wide spans whose difference overflows float64.
 func ensureDistinctBounds(lo, hi float64) (float64, float64) {
-	if hi > lo && !math.IsInf(hi-lo, 0) {
+	if hi > lo {
 		return lo, hi
 	}
 	pad := math.Max(1.0, math.Abs(lo)*1e-12)
 	hi = lo + pad
+	if math.IsInf(hi, 0) {
+		hi = lo
+		lo = lo - pad
+		if lo >= hi {
+			lo = math.Nextafter(hi, math.Inf(-1))
+		}
+		return lo, hi
+	}
 	if hi <= lo {
 		hi = math.Nextafter(lo, math.Inf(1))
 	}
@@ -1688,10 +1696,10 @@ func (a *App) layoutPlotNode(gtx layout.Context, env map[string]any, spec *hitl.
 			}
 
 			// Axis range labels.
-			drawSmallTextAt(gtx, a.th, formatFloatTrim(maxY), 4, int(padT)-4, uiPalette.TextMuted)
-			drawSmallTextAt(gtx, a.th, formatFloatTrim(minY), 4, int(padT+plotH)-8, uiPalette.TextMuted)
-			drawSmallTextAt(gtx, a.th, formatFloatTrim(dataMinX), int(padL), int(padT+plotH)+6, uiPalette.TextMuted)
-			drawSmallTextAt(gtx, a.th, formatFloatTrim(dataMaxX), int(padL+plotW)-32, int(padT+plotH)+6, uiPalette.TextMuted)
+			drawSmallTextAt(gtx, a.th, hitl.FormatNumber(maxY), 4, int(padT)-4, uiPalette.TextMuted)
+			drawSmallTextAt(gtx, a.th, hitl.FormatNumber(minY), 4, int(padT+plotH)-8, uiPalette.TextMuted)
+			drawSmallTextAt(gtx, a.th, hitl.FormatNumber(dataMinX), int(padL), int(padT+plotH)+6, uiPalette.TextMuted)
+			drawSmallTextAt(gtx, a.th, hitl.FormatNumber(dataMaxX), int(padL+plotW)-32, int(padT+plotH)+6, uiPalette.TextMuted)
 			if spec.XLabel != "" {
 				drawSmallTextAt(gtx, a.th, hitl.InterpolateTemplate(spec.XLabel, env), int(padL+plotW/2)-24, int(padT+plotH)+6, uiPalette.TextMuted)
 			}
@@ -1759,7 +1767,7 @@ func (a *App) layoutCanvasNode(gtx layout.Context, env map[string]any, spec *hit
 	rr := clip.UniformRRect(rect, gtx.Dp(unit.Dp(6)))
 	paint.FillShape(gtx.Ops, uiPalette.Bg, rr.Op(gtx.Ops))
 
-	st := clip.Rect(rect).Push(gtx.Ops)
+	st := rr.Push(gtx.Ops)
 	tr := op.Affine(f32.AffineId().Scale(f32.Pt(0, 0), f32.Pt(scale, scale))).Push(gtx.Ops)
 	canvasGtx := gtx
 	canvasGtx.Metric = unit.Metric{PxPerDp: 1, PxPerSp: 1}
@@ -1941,12 +1949,6 @@ func anyToFloat(v any) (float64, bool) {
 	default:
 		return 0, false
 	}
-}
-
-// formatFloatTrim renders a number for slider values and plot axis labels
-// using the same rules as {{expr}} interpolation (hitl.FormatNumber).
-func formatFloatTrim(v float64) string {
-	return hitl.FormatNumber(v)
 }
 
 func normalizeCheckboxState(raw any) map[string]bool {

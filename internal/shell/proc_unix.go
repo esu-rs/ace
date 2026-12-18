@@ -52,7 +52,9 @@ func (p *shellProcess) Pid() int {
 
 // Wait blocks until the shell exits. A non-nil error means the wait itself
 // failed (or I/O did not finish within WaitDelay), not that the shell exited
-// non-zero; in that case the returned code is -1.
+// non-zero. When WaitDelay expires after the shell itself has already exited,
+// ProcessState's real exit code is preserved alongside exec.ErrWaitDelay;
+// otherwise the returned code is -1.
 func (p *shellProcess) Wait() (int, error) {
 	err := p.cmd.Wait()
 	if err == nil {
@@ -61,6 +63,9 @@ func (p *shellProcess) Wait() (int, error) {
 	var exitErr *exec.ExitError
 	if errors.As(err, &exitErr) {
 		return exitErr.ExitCode(), nil
+	}
+	if errors.Is(err, exec.ErrWaitDelay) && p.cmd.ProcessState != nil {
+		return p.cmd.ProcessState.ExitCode(), err
 	}
 	return -1, err
 }

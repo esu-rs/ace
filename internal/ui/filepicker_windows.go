@@ -69,47 +69,61 @@ func (p *filePickerOS) listenEvents(evt event.Event) {
 
 // chooseFile shows the Win32 Open dialog and returns the chosen path. The
 // dialog is modal to the ace window, so ctx cannot dismiss it; the user does.
+// GetOpenFileNameW initializes COM/OLE on its calling thread, so it runs on a
+// dedicated locked goroutine that exits without unlocking, letting the runtime
+// terminate the COM-touched OS thread instead of returning it to the pool.
 func (p *filePickerOS) chooseFile(_ context.Context, extensions ...string) (string, error) {
-	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
-
-	pathUTF16 := make([]uint16, maxWin32PathUTF16)
-	filterUTF16 := buildWin32FileFilter(extensions)
-	titleUTF16, _ := windows.UTF16FromString("Attach File")
-
-	ofn := openFileNameW{
-		StructSize: uint32(unsafe.Sizeof(openFileNameW{})),
-		Owner:      p.hwnd.Load(),
-		File:       &pathUTF16[0],
-		MaxFile:    uint32(len(pathUTF16)),
-		Flags:      ofnExplorer | ofnFileMustExist | ofnPathMustExist | ofnNoChangeDir,
+	type pickResult struct {
+		path string
+		err  error
 	}
-	if len(filterUTF16) > 0 {
-		ofn.Filter = &filterUTF16[0]
-		ofn.FilterIndex = 1
-	}
-	if len(titleUTF16) > 0 {
-		ofn.Title = &titleUTF16[0]
-	}
+	done := make(chan pickResult, 1)
+	go func() {
+		runtime.LockOSThread()
 
-	r, _, _ := procGetOpenFileNameW.Call(uintptr(unsafe.Pointer(&ofn)))
-	runtime.KeepAlive(pathUTF16)
-	runtime.KeepAlive(filterUTF16)
-	runtime.KeepAlive(titleUTF16)
+		pathUTF16 := make([]uint16, maxWin32PathUTF16)
+		filterUTF16 := buildWin32FileFilter(extensions)
+		titleUTF16, _ := windows.UTF16FromString("Attach File")
 
-	if r == 0 {
-		extErr, _, _ := procCommDlgExtendedErr.Call()
-		if extErr == 0 {
-			return "", errFilePickerCanceled
+		ofn := openFileNameW{
+			StructSize: uint32(unsafe.Sizeof(openFileNameW{})),
+			Owner:      p.hwnd.Load(),
+			File:       &pathUTF16[0],
+			MaxFile:    uint32(len(pathUTF16)),
+			Flags:      ofnExplorer | ofnFileMustExist | ofnPathMustExist | ofnNoChangeDir,
 		}
-		return "", fmt.Errorf("Win32 file dialog failed (0x%x)", uint32(extErr))
-	}
+		if len(filterUTF16) > 0 {
+			ofn.Filter = &filterUTF16[0]
+			ofn.FilterIndex = 1
+		}
+		if len(titleUTF16) > 0 {
+			ofn.Title = &titleUTF16[0]
+		}
 
-	chosen := windows.UTF16ToString(pathUTF16)
-	if strings.TrimSpace(chosen) == "" {
-		return "", errFilePickerCanceled
-	}
-	return chosen, nil
+		r, _, _ := procGetOpenFileNameW.Call(uintptr(unsafe.Pointer(&ofn)))
+		runtime.KeepAlive(pathUTF16)
+		runtime.KeepAlive(filterUTF16)
+		runtime.KeepAlive(titleUTF16)
+
+		if r == 0 {
+			extErr, _, _ := procCommDlgExtendedErr.Call()
+			if extErr == 0 {
+				done <- pickResult{err: errFilePickerCanceled}
+				return
+			}
+			done <- pickResult{err: fmt.Errorf("Win32 file dialog failed (0x%x)", uint32(extErr))}
+			return
+		}
+
+		chosen := windows.UTF16ToString(pathUTF16)
+		if strings.TrimSpace(chosen) == "" {
+			done <- pickResult{err: errFilePickerCanceled}
+			return
+		}
+		done <- pickResult{path: chosen}
+	}()
+	res := <-done
+	return res.path, res.err
 }
 
 func buildWin32FileFilter(extensions []string) []uint16 {

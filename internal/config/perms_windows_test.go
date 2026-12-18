@@ -239,7 +239,7 @@ func TestCheckPrivateRefusesInheritOnlyUntrustedGrantAndAllowsCreatorOwner(t *te
 	}
 }
 
-func TestEnsureHarnessDirAndSaveLockDownBroadParentACL(t *testing.T) {
+func TestEnsureHarnessDirLocksDownBroadParentACL(t *testing.T) {
 	parent := filepath.Join(t.TempDir(), "shared_parent")
 	if err := os.Mkdir(parent, 0o700); err != nil {
 		t.Fatal(err)
@@ -254,11 +254,12 @@ func TestEnsureHarnessDirAndSaveLockDownBroadParentACL(t *testing.T) {
 	if err := CheckPrivate(harness); err != nil {
 		t.Fatalf("EnsureHarnessDir did not restrict inherited parent ACL: %v", err)
 	}
-	if err := Save(harness, Config{APIKey: "sk-or-private", BaseURL: DefaultBaseURL}); err != nil {
-		t.Fatalf("Save: %v", err)
+	cfgPath := filepath.Join(harness, ConfigFileName)
+	if err := os.WriteFile(cfgPath, []byte(`{"api_key":"sk-or-private"}`), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
 	}
 	if err := CheckPrivate(harness); err != nil {
-		t.Fatalf("Save did not preserve private ACL: %v", err)
+		t.Fatalf("new file inside locked-down harness dir did not inherit private ACL: %v", err)
 	}
 }
 
@@ -272,7 +273,7 @@ func TestQuoteArgWindowsSafety(t *testing.T) {
 	if got := quoteArg(`C:\Users\%TEMP%\.ace_harness`); got != `'C:\Users\%TEMP%\.ace_harness'` {
 		t.Fatalf("percent expansion must use single quotes, got %s", got)
 	}
-	if got := quoteArg(`C:\Users\Evan Su\`); got != `"C:\Users\Evan Su\\"` {
+	if got := quoteArg(`C:\Users\Alice Smith\`); got != `"C:\Users\Alice Smith\\"` {
 		t.Fatalf("trailing backslash inside double quotes must double, got %s", got)
 	}
 }

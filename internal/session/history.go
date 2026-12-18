@@ -842,6 +842,62 @@ func (sg spillSegment) shortenTo(keep int) spillSegment {
 	return sg
 }
 
+// skipLinesBefore advances r past the first startLine-1 lines without
+// allocating per line. It returns the number of lines skipped and whether EOF
+// was reached before startLine.
+func skipLinesBefore(r *bufio.Reader, startLine int) (int, bool, error) {
+	skipped := 0
+	for skipped+1 < startLine {
+		continued := false
+		for {
+			slice, err := r.ReadSlice('\n')
+			if err == nil {
+				skipped++
+				break
+			}
+			if errors.Is(err, bufio.ErrBufferFull) {
+				continued = true
+				continue
+			}
+			if errors.Is(err, io.EOF) {
+				if len(slice) > 0 || continued {
+					skipped++
+				}
+				return skipped, true, nil
+			}
+			return skipped, false, fmt.Errorf("read spilled output: %w", err)
+		}
+	}
+	return skipped, false, nil
+}
+
+// countRemainingLines counts lines remaining in r using a single fixed buffer
+// (matching forEachLine's exact line count semantics without per-line allocations).
+func countRemainingLines(r *bufio.Reader) (int, error) {
+	buf := make([]byte, 32*1024)
+	lines := 0
+	sawAny := false
+	var lastByte byte
+	for {
+		n, err := r.Read(buf)
+		if n > 0 {
+			chunk := buf[:n]
+			lines += bytes.Count(chunk, []byte{'\n'})
+			sawAny = true
+			lastByte = chunk[n-1]
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				if sawAny && lastByte != '\n' {
+					lines++
+				}
+				return lines, nil
+			}
+			return lines, fmt.Errorf("read spilled output: %w", err)
+		}
+	}
+}
+
 func querySpillLines(reader *bufio.Reader, q HistoryQuery, maxBytes, totalBytes int) (HistoryResult, error) {
 	startLine := q.StartLine
 	if startLine <= 0 {
@@ -852,42 +908,62 @@ func querySpillLines(reader *bufio.Reader, q HistoryQuery, maxBytes, totalBytes 
 		maxLines = 200
 	}
 
+	lineNo, hitEOF, err := skipLinesBefore(reader, startLine)
+	if err != nil {
+		return HistoryResult{}, err
+	}
+
 	var (
 		segs []spillSegment
 		used int
 		full bool
 	)
-	totalLines, err := forEachLine(reader, func(lineNo int, line []byte) {
-		if lineNo < startLine || full {
-			return
-		}
-		if len(segs) >= maxLines {
-			full = true
-			return
-		}
-		sb := 0
-		if lineNo == startLine && q.StartByte > 0 {
-			sb = min(q.StartByte, len(line))
-			for skipped := 0; skipped < utf8.UTFMax-1 && sb < len(line) && !utf8.RuneStart(line[sb]); skipped++ {
-				sb++
+	for !hitEOF && !full {
+		raw, readErr := reader.ReadBytes('\n')
+		if len(raw) > 0 {
+			lineNo++
+			line := bytes.TrimRight(raw, "\r\n")
+			if len(segs) >= maxLines {
+				full = true
+			} else {
+				sb := 0
+				if lineNo == startLine && q.StartByte > 0 {
+					sb = min(q.StartByte, len(line))
+					for skipped := 0; skipped < utf8.UTFMax-1 && sb < len(line) && !utf8.RuneStart(line[sb]); skipped++ {
+						sb++
+					}
+				}
+				seg := spillSegment{line: lineNo, startByte: sb, text: string(line[sb:])}
+				cost := seg.renderedLen()
+				if used+cost > maxBytes {
+					if len(segs) == 0 {
+						// A single line longer than the whole budget: return its first
+						// chunk and report where it continues.
+						segs = append(segs, seg.shortenTo(maxBytes-128))
+					}
+					full = true
+				} else {
+					used += cost
+					segs = append(segs, seg)
+				}
 			}
 		}
-		seg := spillSegment{line: lineNo, startByte: sb, text: string(line[sb:])}
-		cost := seg.renderedLen()
-		if used+cost > maxBytes {
-			if len(segs) == 0 {
-				// A single line longer than the whole budget: return its first
-				// chunk and report where it continues.
-				segs = append(segs, seg.shortenTo(maxBytes-128))
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				hitEOF = true
+				break
 			}
-			full = true
-			return
+			return HistoryResult{}, fmt.Errorf("read spilled output: %w", readErr)
 		}
-		used += cost
-		segs = append(segs, seg)
-	})
-	if err != nil {
-		return HistoryResult{}, err
+	}
+
+	totalLines := lineNo
+	if !hitEOF {
+		rem, remErr := countRemainingLines(reader)
+		if remErr != nil {
+			return HistoryResult{}, remErr
+		}
+		totalLines += rem
 	}
 
 	build := func(segs []spillSegment) HistoryResult {
@@ -920,30 +996,22 @@ func querySpillLines(reader *bufio.Reader, q HistoryQuery, maxBytes, totalBytes 
 	}
 
 	res := build(segs)
-	for guard := 0; guard < 64; guard++ {
-		size := historyRenderSize(res)
-		if size <= maxBytes {
-			break
-		}
-		if len(segs) > 1 {
-			keep := 1
-			lo, hi := 1, len(segs)-1
-			for lo <= hi {
-				mid := (lo + hi) / 2
-				if historyRenderSize(build(segs[:mid])) <= maxBytes {
-					keep = mid
-					lo = mid + 1
-				} else {
-					hi = mid - 1
-				}
+	if historyRenderSize(res) > maxBytes && len(segs) > 1 {
+		keep := 1
+		lo, hi := 1, len(segs)-1
+		for lo <= hi {
+			mid := (lo + hi) / 2
+			if historyRenderSize(build(segs[:mid])) <= maxBytes {
+				keep = mid
+				lo = mid + 1
+			} else {
+				hi = mid - 1
 			}
-			segs = segs[:keep]
-			res = build(segs)
-			continue
 		}
-		if len(segs) != 1 || len(segs[0].text) <= 1 {
-			break
-		}
+		segs = segs[:keep]
+		res = build(segs)
+	}
+	if historyRenderSize(res) > maxBytes && len(segs) == 1 && len(segs[0].text) > 1 {
 		sg := segs[0]
 		best := sg.shortenTo(1)
 		lo, hi := 1, len(sg.text)-1
@@ -957,9 +1025,7 @@ func querySpillLines(reader *bufio.Reader, q HistoryQuery, maxBytes, totalBytes 
 				hi = mid - 1
 			}
 		}
-		segs = []spillSegment{best}
-		res = build(segs)
-		break
+		res = build([]spillSegment{best})
 	}
 	return res, nil
 }

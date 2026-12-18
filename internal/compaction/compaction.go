@@ -26,6 +26,7 @@ type Plan struct {
 	DefaultAction          string                 `json:"default_action,omitempty"`           // "tier1_prune_tools" | "drop" | "keep" | ""
 	KeepRecentTurns        int                    `json:"keep_recent_turns,omitempty"`        // leave the latest N turns untouched as native items
 	DropPreviousCheckpoint bool                   `json:"drop_previous_checkpoint,omitempty"` // drop prior checkpoint items instead of carrying them forward
+	IncludeTail            bool                   `json:"include_tail,omitempty"`             // also compact the newest model response and its tool results when keep_recent_turns==0
 	Reason                 string                 `json:"reason,omitempty"`
 	Ops                    []session.CompactionOp `json:"ops,omitempty"`
 }
@@ -54,7 +55,7 @@ type Outcome struct {
 var compactionPlanSchema = json.RawMessage(`{
 	"type": "object",
 	"additionalProperties": false,
-	"required": ["preset", "default_action", "keep_recent_turns", "drop_previous_checkpoint", "reason", "ops"],
+	"required": ["preset", "default_action", "keep_recent_turns", "drop_previous_checkpoint", "include_tail", "reason", "ops"],
 	"properties": {
 		"preset": {
 			"type": "string",
@@ -71,6 +72,10 @@ var compactionPlanSchema = json.RawMessage(`{
 		"drop_previous_checkpoint": {
 			"type": "boolean",
 			"description": "Set true to discard/replace previously compacted checkpoint items instead of carrying them forward."
+		},
+		"include_tail": {
+			"type": "boolean",
+			"description": "Set true only when the protected newest response and its tool results alone exceed the token target and must also be compacted."
 		},
 		"reason": {
 			"type": "string"
@@ -103,7 +108,7 @@ var compactionPlanSchema = json.RawMessage(`{
 // yet) stay uncompacted; when that would leave nothing to compact, the cutoff
 // falls back to the end of the active context.
 func MaterializePlan(store *session.Store, plan Plan) (materialized []session.Item, upToSeq int64, err error) {
-	return materializePlan(store, plan, true)
+	return materializePlan(store, plan, !plan.IncludeTail)
 }
 
 // lastResponseStart returns the index of the first item of the newest model
@@ -156,72 +161,14 @@ func materializePlan(store *session.Store, plan Plan, protectTail bool) (materia
 		}
 	}
 
-	cutoffIdx := len(active) - 1
-	if plan.KeepRecentTurns > 0 {
-		// Identify distinct turn IDs in ascending order and leave the last N turns uncompacted.
-		turnSet := make([]int, 0)
-		seenTurn := make(map[int]bool)
-		for _, si := range active {
-			if !seenTurn[si.TurnID] {
-				seenTurn[si.TurnID] = true
-				turnSet = append(turnSet, si.TurnID)
-			}
-		}
-		if plan.KeepRecentTurns < len(turnSet) {
-			keepFromTurn := turnSet[len(turnSet)-plan.KeepRecentTurns]
-			cutoffIdx = -1
-			for i, si := range active {
-				if si.TurnID < keepFromTurn {
-					cutoffIdx = i
-				} else {
-					break
-				}
-			}
-		} else if !droppingPrev {
-			return nil, 0, fmt.Errorf(
-				"keep_recent_turns=%d leaves 0 of %d active turn(s) eligible for compaction; set keep_recent_turns between 0 and %d",
-				plan.KeepRecentTurns, len(turnSet), len(turnSet)-1,
-			)
-		} else {
-			cutoffIdx = -1
-		}
-		if cutoffIdx >= 0 {
-			// Ensure cutoff never splits an assistant response or separates a function_call from its function_call_output.
-			cutoffIdx = adjustCutoffToCleanBoundary(active, cutoffIdx)
-			if cutoffIdx < 0 && !droppingPrev {
-				return nil, 0, errors.New("unable to find a protocol-clean compaction boundary")
-			}
-		}
-	} else {
-		protected := -1
-		if protectTail {
-			if start := lastResponseStart(active); start > 0 {
-				protected = adjustCutoffToCleanBoundary(active, start-1)
-			}
-		}
-		switch {
-		case protected >= 0:
-			cutoffIdx = protected
-		case protectTail && droppingPrev && lastResponseStart(active) >= 0:
-			// Only the previous checkpoint is compactable without touching the
-			// newest response; replace just that.
-			cutoffIdx = -1
-		default:
-			cutoffIdx = adjustCutoffToCleanBoundary(active, len(active)-1)
-			if cutoffIdx < 0 && !droppingPrev {
-				return nil, 0, errors.New("unable to find a protocol-clean compaction boundary")
-			}
-		}
+	cutoffIdx, upToSeq, err := computeCutoff(active, prevCP, plan, droppingPrev, protectTail)
+	if err != nil {
+		return nil, 0, err
 	}
 
 	var target []session.SequencedItem
 	if cutoffIdx >= 0 {
 		target = active[:cutoffIdx+1]
-		upToSeq = target[len(target)-1].Seq
-	} else if droppingPrev {
-		upToSeq = prevCP.UpToSeq
-	} else {
-		return nil, 0, errors.New("unable to find a protocol-clean compaction boundary")
 	}
 
 	// Reject ops that would silently do nothing, and keep ops on the replaced
@@ -466,6 +413,73 @@ func materializePlan(store *session.Store, plan Plan, protectTail bool) (materia
 		})
 	}
 	return out, upToSeq, nil
+}
+
+func computeCutoff(active []session.SequencedItem, prevCP *session.CompactionCheckpoint, plan Plan, droppingPrev, protectTail bool) (cutoffIdx int, upToSeq int64, err error) {
+	if plan.KeepRecentTurns > 0 {
+		// Identify distinct turn IDs in ascending order and leave the last N turns uncompacted.
+		turnSet := make([]int, 0)
+		seenTurn := make(map[int]bool)
+		for _, si := range active {
+			if !seenTurn[si.TurnID] {
+				seenTurn[si.TurnID] = true
+				turnSet = append(turnSet, si.TurnID)
+			}
+		}
+		if plan.KeepRecentTurns < len(turnSet) {
+			keepFromTurn := turnSet[len(turnSet)-plan.KeepRecentTurns]
+			cutoffIdx = -1
+			for i, si := range active {
+				if si.TurnID < keepFromTurn {
+					cutoffIdx = i
+				} else {
+					break
+				}
+			}
+		} else if !droppingPrev {
+			return -1, 0, fmt.Errorf(
+				"keep_recent_turns=%d leaves 0 of %d active turn(s) eligible for compaction; set keep_recent_turns between 0 and %d",
+				plan.KeepRecentTurns, len(turnSet), len(turnSet)-1,
+			)
+		} else {
+			cutoffIdx = -1
+		}
+		if cutoffIdx >= 0 {
+			// Ensure cutoff never splits an assistant response or separates a function_call from its function_call_output.
+			cutoffIdx = adjustCutoffToCleanBoundary(active, cutoffIdx)
+			if cutoffIdx < 0 && !droppingPrev {
+				return -1, 0, errors.New("unable to find a protocol-clean compaction boundary")
+			}
+		}
+	} else {
+		protected := -1
+		if protectTail {
+			if start := lastResponseStart(active); start > 0 {
+				protected = adjustCutoffToCleanBoundary(active, start-1)
+			}
+		}
+		switch {
+		case protected >= 0:
+			cutoffIdx = protected
+		case protectTail && droppingPrev:
+			// Only the previous checkpoint is compactable without touching the
+			// newest response or an unanswered post-checkpoint request; replace just that.
+			cutoffIdx = -1
+		default:
+			cutoffIdx = adjustCutoffToCleanBoundary(active, len(active)-1)
+			if cutoffIdx < 0 && !droppingPrev {
+				return -1, 0, errors.New("unable to find a protocol-clean compaction boundary")
+			}
+		}
+	}
+
+	if cutoffIdx >= 0 {
+		return cutoffIdx, active[cutoffIdx].Seq, nil
+	}
+	if droppingPrev {
+		return -1, prevCP.UpToSeq, nil
+	}
+	return -1, 0, errors.New("unable to find a protocol-clean compaction boundary")
 }
 
 func isAssistantStepItem(it session.Item) bool {
@@ -779,20 +793,20 @@ func RunAutoOrManual(
 		if u == (provider.Usage{}) {
 			return
 		}
-		totalUsage.InputTokens += u.InputTokens
-		totalUsage.CachedTokens += u.CachedTokens
-		totalUsage.CacheWriteTokens += u.CacheWriteTokens
-		totalUsage.OutputTokens += u.OutputTokens
-		totalUsage.ReasoningTokens += u.ReasoningTokens
-		totalUsage.TotalTokens += u.TotalTokens
-		totalUsage.CostUSD += u.CostUSD
+		totalUsage = addProviderUsage(totalUsage, u)
 		if opts.OnUsage != nil {
 			opts.OnUsage(u)
 		}
 	}
 
+	active := store.ActiveSequencedItems()
+	lastSeq := int64(0)
+	if len(active) > 0 {
+		lastSeq = active[len(active)-1].Seq
+	}
 	attempts := 0
 	cause := ""
+	skipTailProtectedFallback := false
 	for attempt := 0; attempt <= MaxTrimRetries; attempt++ {
 		attempts = attempt + 1
 		planText, u, err := callStructuredCompaction(ctx, client, opts.Model, opts.Effort, compThread, opts.Tools, &provider.JSONSchemaFormat{
@@ -807,8 +821,12 @@ func RunAutoOrManual(
 				return Outcome{TotalUsage: totalUsage}, err
 			}
 			if provider.IsContextLengthError(err) {
-				return runModelFreeFallback(ctx, client, store, opts, &totalUsage, addUsage, attempt,
-					"the context is too large for a model call to plan the compaction")
+				if attempt == 0 {
+					return runModelFreeFallback(ctx, client, store, opts, &totalUsage, addUsage, attempt,
+						"the context is too large for a model call to plan the compaction")
+				}
+				cause = "a compaction planning retry exceeded the model's context window"
+				break
 			}
 			cause = fmt.Sprintf("the planning call failed: %v", err)
 			break // Fall through to automatic Tier 2 full summary fallback.
@@ -848,6 +866,24 @@ func RunAutoOrManual(
 			break
 		}
 
+		tailKept := plan.KeepRecentTurns == 0 && !plan.IncludeTail && upToSeq < lastSeq
+		firstUncompacted := upToSeq + 1
+		if tailKept {
+			for _, si := range active {
+				if si.Seq > upToSeq {
+					firstUncompacted = si.Seq
+					break
+				}
+			}
+		}
+		defaultMode := plan.DefaultAction
+		if defaultMode == "" && plan.Preset == "tier2_full" {
+			defaultMode = "drop"
+		}
+		droppingPrev := prevCP != nil && (plan.Preset == "tier2_full" || plan.DropPreviousCheckpoint)
+		droppedAllCompactable := plan.KeepRecentTurns == 0 && len(plan.Ops) == 0 &&
+			defaultMode == "drop" && (prevCP == nil || droppingPrev)
+
 		candidate := buildCandidateContext(store, opts.SystemPrompt, materialized, upToSeq)
 		tokens, probeUsage, err := probeCandidate(ctx, client, opts, candidate)
 		addUsage(probeUsage)
@@ -860,8 +896,16 @@ func RunAutoOrManual(
 				break
 			}
 			cause = "the compacted context was still larger than the model's context window"
+			if tailKept && droppedAllCompactable {
+				skipTailProtectedFallback = true
+				break
+			}
 			if attempt < MaxTrimRetries {
-				retry("The compacted context is still larger than the model's context window (retry %d of %d). Drop or summarize much more and return a revised JSON plan targeting <= %d tokens.", attempt+1, MaxTrimRetries, TargetMaxTokens)
+				tailHint := ""
+				if tailKept {
+					tailHint = fmt.Sprintf(" Note: seq %d..%d (the newest response and its tool results) stayed uncompacted; if that protected tail alone is too large, set include_tail=true.", firstUncompacted, lastSeq)
+				}
+				retry("The compacted context is still larger than the model's context window (retry %d of %d). Drop or summarize much more and return a revised JSON plan targeting <= %d tokens.%s", attempt+1, MaxTrimRetries, TargetMaxTokens, tailHint)
 			}
 			continue
 		}
@@ -888,15 +932,23 @@ func RunAutoOrManual(
 		}
 
 		cause = fmt.Sprintf("no plan fit the %d-token target (the last measured %d tokens)", TargetMaxTokens, tokens)
+		if tailKept && droppedAllCompactable {
+			skipTailProtectedFallback = true
+			break
+		}
 		if attempt < MaxTrimRetries {
+			tailHint := ""
+			if tailKept {
+				tailHint = fmt.Sprintf(" Note: seq %d..%d (the newest response and its tool results) stayed uncompacted; if that protected tail alone exceeds %d tokens, set include_tail=true.", firstUncompacted, lastSeq, TargetMaxTokens)
+			}
 			// Give only exact current and target — no per-span heuristic counts.
-			retry("Compacted context measured %d tokens, exceeding the maximum target of %d tokens (retry %d of %d). Trim further (drop or summarize more spans) and return a revised JSON plan.",
-				tokens, TargetMaxTokens, attempt+1, MaxTrimRetries)
+			retry("Compacted context measured %d tokens, exceeding the maximum target of %d tokens (retry %d of %d). Trim further (drop or summarize more spans) and return a revised JSON plan.%s",
+				tokens, TargetMaxTokens, attempt+1, MaxTrimRetries, tailHint)
 		}
 	}
 
 	// Automatic Tier 2 full summary fallback.
-	return runFullSummaryFallback(ctx, client, store, opts, &totalUsage, addUsage, attempts-1, cause)
+	return runFullSummaryFallback(ctx, client, store, opts, &totalUsage, addUsage, attempts-1, cause, skipTailProtectedFallback)
 }
 
 // runFullSummaryFallback asks the model for one handoff summary that
@@ -915,6 +967,7 @@ func runFullSummaryFallback(
 	addUsage func(provider.Usage),
 	retries int,
 	cause string,
+	skipTailProtected bool,
 ) (Outcome, error) {
 	if cause == "" {
 		cause = "the compaction plan failed"
@@ -926,8 +979,12 @@ func runFullSummaryFallback(
 	lastSeq := active[len(active)-1].Seq
 	prevCP, _ := store.LastCompaction()
 
-	for _, protectTail := range []bool{true, false} {
-		_, upToSeq, err := materializePlan(store, Plan{Preset: "tier2_full", DefaultAction: "drop"}, protectTail)
+	tailModes := []bool{true, false}
+	if skipTailProtected {
+		tailModes = []bool{false}
+	}
+	for _, protectTail := range tailModes {
+		_, upToSeq, err := computeCutoff(active, prevCP, Plan{Preset: "tier2_full", DefaultAction: "drop"}, prevCP != nil, protectTail)
 		if err != nil {
 			if protectTail {
 				continue
@@ -1002,6 +1059,11 @@ func runFullSummaryFallback(
 				return Outcome{TotalUsage: *totalUsage}, probeErr
 			}
 			if provider.IsContextLengthError(probeErr) {
+				if protectTail && upToSeq < lastSeq {
+					// The protected tail alone exceeded the context window; retry
+					// full summary across the entire session including the tail.
+					continue
+				}
 				return runModelFreeFallback(ctx, client, store, opts, totalUsage, addUsage, retries+1,
 					"even the full summary left the context larger than the model's context window")
 			}
@@ -1146,6 +1208,7 @@ func callStructuredCompaction(
 			buf              strings.Builder
 			finalText        string
 			usage            provider.Usage
+			completed        bool
 			incomplete       bool
 			incompleteReason string
 			streamErr        error
@@ -1161,6 +1224,7 @@ func callStructuredCompaction(
 					}
 				}
 			case provider.EventCompleted:
+				completed = true
 				if ev.Usage != nil {
 					usage = *ev.Usage
 				}
@@ -1185,6 +1249,9 @@ func callStructuredCompaction(
 				incompleteReason = "incomplete"
 			}
 			return "", usage, fmt.Errorf("compaction response ended incomplete (%s)", incompleteReason)
+		}
+		if !completed {
+			return "", usage, errors.New("compaction stream ended before response.completed")
 		}
 		text := strings.TrimSpace(finalText)
 		if text == "" {
@@ -1242,7 +1309,7 @@ Return a JSON compaction plan over the active sequence items below.
   * "summarize": replace the span with your concise "summary"
   When spans overlap, the narrowest one wins.
 - What to preserve in your keep/summarize ops: the user's goals, hard constraints, user corrections, decisions made and why, relevant file paths and edits, verification status, open errors or blockers, and unfinished work.
-- What can be compacted: with keep_recent_turns=0 (the default), everything except the newest model response and its tool results; with keep_recent_turns=N, everything before the latest N turns. An op that covers no compactable item is rejected, so do not target the protected tail.
+- What can be compacted: with keep_recent_turns=0 and include_tail=false (the default), everything except the newest model response and its tool results; with keep_recent_turns=N, everything before the latest N turns. Set include_tail=true only if the protected tail alone exceeds the token target. An op that covers no compactable item is rejected.
 - The result is measured with the real model and must fit the target. An invalid or oversized plan is sent back for revision up to 3 times; after that, an automatic full summary is used instead.
 - Every original item, including dropped and summarized spans, stays permanently stored and retrievable via session_history.
 
@@ -1261,6 +1328,15 @@ Active item manifest (factual byte/line counts):
 	return b.String()
 }
 
+func isFenceInfoString(tag string) bool {
+	for _, r := range tag {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-') {
+			return false
+		}
+	}
+	return true
+}
+
 func stripCodeFence(raw string) string {
 	s := strings.TrimSpace(raw)
 	if !strings.HasPrefix(s, "```") {
@@ -1275,9 +1351,14 @@ func stripCodeFence(raw string) string {
 	if strings.HasSuffix(rest, fence) {
 		rest = rest[:len(rest)-ticks]
 		if idx := strings.IndexByte(rest, '\n'); idx >= 0 {
+			if !isFenceInfoString(strings.TrimSpace(rest[:idx])) {
+				return s
+			}
 			rest = rest[idx+1:]
 		} else if braceIdx := strings.IndexByte(rest, '{'); braceIdx >= 0 {
-			rest = rest[braceIdx:]
+			if isFenceInfoString(strings.TrimSpace(rest[:braceIdx])) {
+				rest = rest[braceIdx:]
+			}
 		}
 		return strings.TrimSpace(rest)
 	}

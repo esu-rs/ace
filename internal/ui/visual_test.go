@@ -633,3 +633,14 @@ func TestBarPlotLargeMagnitudeXAndNaNGuards(t *testing.T) {
 		t.Fatal("snapSliderValue must not return NaN on NaN norm")
 	}
 }
+
+func TestEnsureDistinctBoundsPreservesWideFiniteRangesAndAvoidsInf(t *testing.T) {
+	lo, hi := ensureDistinctBounds(-1e308, 1e308)
+	if lo != -1e308 || hi != 1e308 {
+		t.Fatalf("wide finite range corrupted: got (%g, %g), want (-1e308, 1e308)", lo, hi)
+	}
+	lo2, hi2 := ensureDistinctBounds(math.MaxFloat64, math.MaxFloat64)
+	if math.IsInf(lo2, 0) || math.IsInf(hi2, 0) || !(lo2 < hi2) {
+		t.Fatalf("MaxFloat64 equal bounds produced invalid range (%g, %g)", lo2, hi2)
+	}
+}

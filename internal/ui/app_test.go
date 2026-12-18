@@ -1414,3 +1414,301 @@ func waitForLocalImageFailure(t *testing.T, a *App, dest string) string {
 	})
 	return msg
 }
+
+func TestDecisionReusedCallIDReconcilesAfterAskFirstAndPreventsPreClearLeak(t *testing.T) {
+	env := newTestEnv(t, noopClient{})
+	a := env.app
+	var h frameHarness
+
+	// Path A: "Ask First" followed by a re-presented DecisionCard reusing CallID "call_0"
+	// while tel.Busy remains true.
+	dec1 := &hitl.DecisionCard{
+		CallID:  "call_0",
+		CallSeq: 10,
+		Pending: true,
+		Spec: hitl.DecisionSpec{
+			Title: "Choose backend",
+			Questions: []hitl.DecisionQuestion{
+				{ID: "q1", Prompt: "Engine?", Kind: "single_choice", Options: []hitl.Option{{ID: "a", Label: "A"}, {ID: "b", Label: "B"}}, Default: "a"},
+				{ID: "obsolete", Prompt: "Old?", Kind: "text", Default: "stale"},
+			},
+		},
+	}
+	a.mu.Lock()
+	a.telemetry.Busy = true
+	a.pendingDecision = dec1
+	a.mu.Unlock()
+
+	h.frame(a)
+	a.decisionAnswers["q1"] = "b"
+	a.decisionNoteEd.SetText("keep this note")
+
+	// Decision clears while Busy=true (as after "Ask First"), then re-presents with reused CallID "call_0".
+	a.mu.Lock()
+	a.pendingDecision = nil
+	a.mu.Unlock()
+	h.frame(a)
+
+	dec1Re := &hitl.DecisionCard{
+		CallID:  "call_0",
+		CallSeq: 14,
+		Pending: true,
+		QA:      []hitl.QAPair{{Question: "Why?", Answer: "Because."}},
+		Spec: hitl.DecisionSpec{
+			Title: "Choose backend",
+			Questions: []hitl.DecisionQuestion{
+				{ID: "q1", Prompt: "Engine?", Kind: "single_choice", Options: []hitl.Option{{ID: "a", Label: "A"}, {ID: "b", Label: "B"}}, Default: "a"},
+				{ID: "q2", Prompt: "Added?", Kind: "single_choice", Options: []hitl.Option{{ID: "x", Label: "X"}}, Default: "x"},
+			},
+		},
+	}
+	a.mu.Lock()
+	a.pendingDecision = dec1Re
+	a.mu.Unlock()
+	h.frame(a)
+
+	if a.decisionAnswers["q1"] != "b" || a.decisionNoteEd.Text() != "keep this note" {
+		t.Fatalf("expected surviving draft and note preserved, got answers=%v note=%q", a.decisionAnswers, a.decisionNoteEd.Text())
+	}
+	if _, stillHasObsolete := a.decisionAnswers["obsolete"]; stillHasObsolete {
+		t.Fatalf("obsolete question was not pruned on reused CallID: %v", a.decisionAnswers)
+	}
+	if a.decisionAnswers["q2"] != "x" {
+		t.Fatalf("new question default was not initialized on reused CallID: %v", a.decisionAnswers)
+	}
+
+	// Path B: Click Submit, render a frame BEFORE EventDecisionCleared arrives,
+	// clear while Busy=true, then show an unrelated Decision #2 reusing CallID "call_0".
+	a.decisionSubBtn.Click()
+	h.frame(a)
+	h.frame(a) // Pre-clear repaint while pendingDecision is still dec1Re!
+	if a.activeDecCallID != "" || len(a.decisionAnswers) != 0 {
+		t.Fatalf("pre-clear frame re-initialized submitted decision drafts: call=%q answers=%v", a.activeDecCallID, a.decisionAnswers)
+	}
+	a.mu.Lock()
+	a.pendingDecision = nil
+	a.mu.Unlock()
+	h.frame(a)
+
+	dec2 := &hitl.DecisionCard{
+		CallID:  "call_0",
+		CallSeq: 22,
+		Pending: true,
+		Spec: hitl.DecisionSpec{
+			Title: "Unrelated second decision",
+			Questions: []hitl.DecisionQuestion{
+				{ID: "q1", Prompt: "Different q1?", Kind: "single_choice", Options: []hitl.Option{{ID: "a", Label: "A"}, {ID: "b", Label: "B"}}, Default: "a"},
+			},
+		},
+	}
+	a.mu.Lock()
+	a.pendingDecision = dec2
+	a.mu.Unlock()
+	h.frame(a)
+
+	if a.decisionAnswers["q1"] != "a" || a.decisionNoteEd.Text() != "" {
+		t.Fatalf("Decision #2 inherited stale state from Decision #1: answers=%v note=%q", a.decisionAnswers, a.decisionNoteEd.Text())
+	}
+}
+
+func TestReasoningExpansionSurvivesEventItemDoneWhitespaceReformat(t *testing.T) {
+	env := newTestEnv(t, noopClient{})
+	a := env.app
+	step := &hitl.StepSnapshot{TurnID: 1, StepID: "s1", Status: hitl.TaskActive}
+	step.AppendNarration(hitl.NarrationEntry{Kind: "reasoning", Text: "\n**Plan****Check**"})
+	nk := narrationKey{turn: 1, step: "s1", order: step.Narrations[0].Order}
+
+	var h frameHarness
+	render := func(text string) bool {
+		entry := hitl.NarrationEntry{Kind: "reasoning", Text: text, Order: nk.order}
+		h.render(func(gtx layout.Context) layout.Dimensions { return a.layoutNarrationBlock(gtx, nk, entry) }, nil)
+		return containsLabel(h.labels(), "Reasoning trace")
+	}
+
+	if render(step.Narrations[0].Text) {
+		t.Fatal("reasoning trace should start collapsed")
+	}
+	a.reasonToggleClick(nk).Click()
+	if !render(step.Narrations[0].Text) {
+		t.Fatal("reasoning trace should expand after click")
+	}
+	// EventItemDone trims leading whitespace and inserts "\n\n" between summary parts.
+	if !render("**Plan**\n\n**Check**\n\nMore details") {
+		t.Fatal("expanded streaming reasoning trace collapsed after EventItemDone whitespace reformatting")
+	}
+	// A completely different trace inheriting the same Order must still stay collapsed.
+	if render("Gamma: unrelated trace") {
+		t.Fatal("different trace reusing Order must remain collapsed")
+	}
+}
+
+func TestSpillPreviewClearsStalePageState(t *testing.T) {
+	env := newTestEnv(t, noopClient{})
+	a := env.app
+	var spill strings.Builder
+	for i := 1; i <= 400; i++ {
+		fmt.Fprintf(&spill, "%04d %s\n", i, strings.Repeat("z", 495))
+	}
+	if _, err := env.store.WriteSpill("c-prev", []byte(spill.String())); err != nil {
+		t.Fatal(err)
+	}
+	key := toolCardKey{turn: 1, step: "s1", order: 1, callID: "c-prev"}
+	card := hitl.ToolCard{CallID: "c-prev", ToolName: "shell", Summary: "run", Status: "done", HasSpill: true, Output: "SHORT_PREVIEW"}
+	a.toolExpanded[key] = true
+	sv := a.spillView(key)
+
+	a.requestSpillPage(sv, card, spillFirst)
+	waitForUI(t, a, func() bool { return !sv.loading })
+	a.requestSpillPage(sv, card, spillNext)
+	waitForUI(t, a, func() bool { return !sv.loading })
+	if len(sv.pageStarts) != 2 || sv.text == "" {
+		t.Fatalf("expected page 2 loaded, got starts=%v textLen=%d", sv.pageStarts, len(sv.text))
+	}
+
+	var h frameHarness
+	sv.previewBtn.Click()
+	h.render(func(gtx layout.Context) layout.Dimensions { return a.layoutToolCard(gtx, key, card) }, nil)
+	if sv.active || sv.text != "" || len(sv.pageStarts) != 0 || sv.hasMore {
+		t.Fatalf("clicking Preview left stale spill state: active=%v textLen=%d starts=%v hasMore=%v", sv.active, len(sv.text), sv.pageStarts, sv.hasMore)
+	}
+
+	// Re-opening page 1 must show preview (not stale page 2 text) while loading.
+	a.requestSpillPage(sv, card, spillFirst)
+	h.render(func(gtx layout.Context) layout.Dimensions { return a.layoutToolCard(gtx, key, card) }, nil)
+	if got := a.selectable("tool:" + key.String()).Text(); got != "SHORT_PREVIEW" {
+		t.Fatalf("expected preview text to stay visible while page 1 loads, got %q", got)
+	}
+	if containsLabel(h.labels(), "Prev") || containsLabel(h.labels(), "Next") {
+		t.Fatalf("stale Prev/Next buttons appeared while loading page 1: labels=%q", h.labels())
+	}
+	waitForUI(t, a, func() bool { return !sv.loading })
+}
+
+func TestLeftPaneStepClickResetsScrollImmediatelyOnSameFrame(t *testing.T) {
+	env := newTestEnv(t, noopClient{})
+	a := env.app
+	b := hitl.NewBoard()
+	b.StartTurn(1, "req")
+	if _, err := b.ApplyUpdate(hitl.BoardUpdate{
+		Tasks: []hitl.TaskItem{
+			{ID: "s1", Title: "Step 1", Status: hitl.TaskDone},
+			{ID: "s2", Title: "Step 2", Status: hitl.TaskActive},
+		},
+		ActiveStepID: "s2",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	a.mu.Lock()
+	a.board = b
+	a.mu.Unlock()
+
+	var h frameHarness
+	h.frame(a) // initial frame on live step s2
+
+	// Simulate user scrolled down on s2 with momentum and pinned bottom.
+	a.middleList.Position = layout.Position{First: 3, Offset: 120}
+	a.rightList.Position = layout.Position{First: 2, Offset: 80}
+	a.middleWheelRemPx = 45
+	a.middlePinnedBottom = true
+
+	// Click historical step s1 in Left pane and render a SINGLE frame.
+	a.stepClick("1:s1").Click()
+	h.frame(a)
+
+	if a.selectedStepID != "s1" || a.followLive {
+		t.Fatalf("expected step s1 selected (followLive=false), got %q follow=%v", a.selectedStepID, a.followLive)
+	}
+	if a.middleList.Position.First != 0 || a.middleList.Position.Offset != 0 || a.rightList.Position.First != 0 || a.rightList.Position.Offset != 0 {
+		t.Fatalf("scroll state was not reset on the click frame: mid=%+v right=%+v", a.middleList.Position, a.rightList.Position)
+	}
+	if a.middleWheelRemPx != 0 || a.middlePinnedBottom {
+		t.Fatalf("wheel momentum or bottom pin survived step switch: rem=%v pinned=%v", a.middleWheelRemPx, a.middlePinnedBottom)
+	}
+}
+
+func TestDecisionCardEscapesInvisibleAndBidiRunes(t *testing.T) {
+	env := newTestEnv(t, noopClient{})
+	a := env.app
+	a.mu.Lock()
+	a.pendingDecision = &hitl.DecisionCard{
+		CallID:  "c-bidi",
+		CallSeq: 5,
+		Pending: true,
+		QA:      []hitl.QAPair{{Question: "Safe\u200B?", Answer: "Answer \u202Eeslaf"}},
+		Spec: hitl.DecisionSpec{
+			Title:   "Approve \u202Etcejer",
+			Context: "Context \u200Bhidden",
+			Questions: []hitl.DecisionQuestion{
+				{
+					ID: "q1", Prompt: "Pick \u202Eone", Kind: "single_choice",
+					Options: []hitl.Option{{ID: "o1", Label: "Opt \u202E1", Description: "Desc \u200B1"}},
+				},
+				{
+					ID: "q2", Prompt: "Budget", Kind: "slider", Min: 0, Max: 10, Unit: "ms\u200B",
+				},
+			},
+		},
+	}
+	a.mu.Unlock()
+
+	var h frameHarness
+	h.frame(a)
+	labels := h.labels()
+	for _, raw := range []string{"\u202E", "\u200B"} {
+		if l, ok := labelContaining(labels, raw); ok {
+			t.Fatalf("raw invisible/bidi character %q rendered in decision card label %q", raw, l)
+		}
+	}
+	for _, want := range []string{"Approve ‹U+202E›tcejer", "Pick ‹U+202E›one", "Opt ‹U+202E›1", "Desc ‹U+200B›1", "ms‹U+200B›"} {
+		if _, ok := labelContaining(labels, want); !ok {
+			t.Fatalf("expected escaped label containing %q, labels=%q", want, labels)
+		}
+	}
+}
+
+func TestSubmittedDecisionSummaryFormatsReadableAnswersAndHidesVisualState(t *testing.T) {
+	spec := hitl.DecisionSpec{
+		Title: "Storage engine",
+		Questions: []hitl.DecisionQuestion{
+			{
+				ID: "db", Prompt: "Engine", Kind: "single_choice",
+				Options: []hitl.Option{{ID: "pg", Label: "PostgreSQL"}, {ID: "sq", Label: "SQLite"}},
+			},
+			{ID: "budget", Prompt: "Budget", Kind: "slider", Min: 1, Max: 100, Unit: "ms"},
+		},
+	}
+	got := formatSubmittedDecisionAnswers(spec, map[string]any{
+		"db":            "pg",
+		"budget":        float64(25),
+		"_visual_state": map[string]any{"slider": 42},
+	})
+	if strings.Contains(got, "_visual_state") || strings.Contains(got, "map[") {
+		t.Fatalf("submitted summary leaked raw map/_visual_state: %q", got)
+	}
+	if got != "Engine: PostgreSQL; Budget: 25 ms" {
+		t.Fatalf("unexpected formatted summary: %q", got)
+	}
+}
+
+func TestLinkErrClearsOnTurnStartedAndEncodedUNCClassifiedRemote(t *testing.T) {
+	env := newTestEnv(t, noopClient{})
+	a := env.app
+	a.mu.Lock()
+	a.linkErr = "could not open link"
+	a.mu.Unlock()
+
+	a.handleEngineEvent(engine.Event{Kind: engine.EventTurnStarted, TurnID: 1})
+	a.mu.Lock()
+	gotErr := a.linkErr
+	a.mu.Unlock()
+	if gotErr != "" {
+		t.Fatalf("expected linkErr cleared on EventTurnStarted, got %q", gotErr)
+	}
+
+	if !isRemoteImageSource("file:///%5c%5chost/share/a.png") {
+		t.Fatal("percent-encoded UNC file:// URI must be classified as remote")
+	}
+	if formatThresholdK(250_000) != "250k" || formatThresholdK(400_000) != "400k" || formatThresholdK(125_500) != "125.5k" {
+		t.Fatalf("unexpected threshold formatting: %q %q %q", formatThresholdK(250_000), formatThresholdK(400_000), formatThresholdK(125_500))
+	}
+}

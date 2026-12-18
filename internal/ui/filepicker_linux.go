@@ -78,6 +78,7 @@ func buildPortalFilter(extensions []string) (dbus.Variant, bool) {
 		Rules []portalRule
 	}
 	var rules []portalRule
+	seen := make(map[portalRule]bool, len(extensions))
 	for _, raw := range extensions {
 		ext := strings.TrimSpace(raw)
 		if ext == "" {
@@ -86,13 +87,18 @@ func buildPortalFilter(extensions []string) (dbus.Variant, bool) {
 		if !strings.HasPrefix(ext, ".") {
 			ext = "." + ext
 		}
+		var rule portalRule
 		if mt := mime.TypeByExtension(ext); mt != "" {
 			if semi := strings.IndexByte(mt, ';'); semi >= 0 {
 				mt = strings.TrimSpace(mt[:semi])
 			}
-			rules = append(rules, portalRule{Kind: 1, Name: mt})
+			rule = portalRule{Kind: 1, Name: mt}
 		} else {
-			rules = append(rules, portalRule{Kind: 0, Name: "*" + strings.ToLower(ext)})
+			rule = portalRule{Kind: 0, Name: "*" + strings.ToLower(ext)}
+		}
+		if !seen[rule] {
+			seen[rule] = true
+			rules = append(rules, rule)
 		}
 	}
 	if len(rules) == 0 {

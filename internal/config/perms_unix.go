@@ -9,12 +9,8 @@ import (
 	"syscall"
 )
 
-func restrictPrivatePath(path string, isDir bool) error {
-	mode := os.FileMode(0o600)
-	if isDir {
-		mode = 0o700
-	}
-	return os.Chmod(path, mode)
+func restrictPrivateDir(path string) error {
+	return os.Chmod(path, 0o700)
 }
 
 func checkPrivatePath(path string, isDir bool) error {

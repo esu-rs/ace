@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"net/url"
 	"sort"
 	"strings"
 	"unicode"
@@ -175,11 +176,18 @@ func mdURLScheme(dest string) string {
 	return strings.ToLower(dest[:colon])
 }
 
+// hasDualSlashPrefix reports whether s starts with any two-character pair of
+// forward or back slashes (//, \\, /\, or \/).
+func hasDualSlashPrefix(s string) bool {
+	return len(s) >= 2 && (s[0] == '/' || s[0] == '\\') && (s[1] == '/' || s[1] == '\\')
+}
+
 // isRemoteImageSource reports whether an image destination must not be
 // handed to the local image hook: any control character, any scheme other than
 // local file:, remote/UNC file: URLs (file://host/..., file://///...,
-// file:/\...), and network-path references starting with two slashes or
-// backslashes in any mix (//, \\, /\, or \/, all UNC paths on Windows).
+// file:/\..., and percent-encoded equivalents), and network-path references
+// starting with two slashes or backslashes in any mix (//, \\, /\, or \/, all
+// UNC paths on Windows).
 func isRemoteImageSource(dest string) bool {
 	dest = strings.TrimSpace(dest)
 	for i := 0; i < len(dest); i++ {
@@ -187,7 +195,7 @@ func isRemoteImageSource(dest string) bool {
 			return true
 		}
 	}
-	if len(dest) >= 2 && (dest[0] == '/' || dest[0] == '\\') && (dest[1] == '/' || dest[1] == '\\') {
+	if hasDualSlashPrefix(dest) {
 		return true
 	}
 	scheme := mdURLScheme(dest)
@@ -201,8 +209,8 @@ func isRemoteImageSource(dest string) bool {
 	// Reject file: UNC/remote authorities and mixed slash prefixes:
 	// - file://host/... where host is neither empty nor localhost
 	// - file://///... (4+ slashes after file:, leaving //host/... path)
-	// - file:\\..., file:/\..., file:\/..., file:///\\...
-	if len(rest) >= 2 && (rest[0] == '/' || rest[0] == '\\') && (rest[1] == '/' || rest[1] == '\\') {
+	// - file:\\..., file:/\..., file:\/..., file:///\\..., and percent-encoded forms
+	if hasDualSlashPrefix(rest) {
 		if rest[0] != '/' || rest[1] != '/' {
 			return true
 		}
@@ -220,7 +228,20 @@ func isRemoteImageSource(dest string) bool {
 		if len(pathPart) >= 1 && pathPart[0] == '\\' {
 			return true
 		}
-		if len(pathPart) >= 2 && (pathPart[0] == '/' || pathPart[0] == '\\') && (pathPart[1] == '/' || pathPart[1] == '\\') {
+		if hasDualSlashPrefix(pathPart) {
+			return true
+		}
+		if decoded, err := url.PathUnescape(pathPart); err == nil {
+			trimmed := strings.TrimPrefix(decoded, "/")
+			if hasDualSlashPrefix(decoded) || hasDualSlashPrefix(trimmed) {
+				return true
+			}
+		}
+		return false
+	}
+	if decoded, err := url.PathUnescape(rest); err == nil {
+		trimmed := strings.TrimPrefix(decoded, "/")
+		if hasDualSlashPrefix(decoded) || hasDualSlashPrefix(trimmed) {
 			return true
 		}
 	}
@@ -298,7 +319,7 @@ func (a *App) layoutMarkdown(gtx layout.Context, cacheKey, src string, opts mdTh
 func (a *App) layoutMDBlock(gtx layout.Context, blockKey string, b mdBlock, opts mdThemeOpts) layout.Dimensions {
 	switch b.Kind {
 	case mdBlockHeading:
-		sz := opts.BaseSize
+		var sz unit.Sp
 		col := opts.TextColor
 		switch b.Level {
 		case 1:
@@ -1739,10 +1760,7 @@ func stripQuotePrefix(line string) (string, bool) {
 	if !strings.HasPrefix(s, ">") {
 		return "", false
 	}
-	rest := s[1:]
-	if strings.HasPrefix(rest, " ") {
-		rest = rest[1:]
-	}
+	rest := strings.TrimPrefix(s[1:], " ")
 	return rest, true
 }
 
@@ -1849,10 +1867,7 @@ func hasOddTrailingBackslashes(s string) bool {
 }
 
 func splitTableRow(line string) []string {
-	s := strings.TrimSpace(line)
-	if strings.HasPrefix(s, "|") {
-		s = s[1:]
-	}
+	s := strings.TrimPrefix(strings.TrimSpace(line), "|")
 	if strings.HasSuffix(s, "|") && !hasOddTrailingBackslashes(s[:len(s)-1]) {
 		s = s[:len(s)-1]
 	}
