@@ -44,21 +44,17 @@ var creatorOwnerSID = sync.OnceValues(func() (*windows.SID, error) {
 	return windows.CreateWellKnownSid(windows.WinCreatorOwnerSid)
 })
 
-func restrictPrivatePath(path string, isDir bool) error {
+func restrictPrivateDir(path string) error {
 	trusted, err := trustedSIDs()
 	if err != nil {
 		return err
-	}
-	inherit := uint32(windows.NO_INHERITANCE)
-	if isDir {
-		inherit = windows.SUB_CONTAINERS_AND_OBJECTS_INHERIT
 	}
 	entries := make([]windows.EXPLICIT_ACCESS, 0, len(trusted))
 	for _, sid := range trusted {
 		entries = append(entries, windows.EXPLICIT_ACCESS{
 			AccessPermissions: windows.GENERIC_ALL,
 			AccessMode:        windows.GRANT_ACCESS,
-			Inheritance:       inherit,
+			Inheritance:       windows.SUB_CONTAINERS_AND_OBJECTS_INHERIT,
 			Trustee: windows.TRUSTEE{
 				TrusteeForm:  windows.TRUSTEE_IS_SID,
 				TrusteeType:  windows.TRUSTEE_IS_UNKNOWN,

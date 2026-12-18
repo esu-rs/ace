@@ -3,6 +3,7 @@ package shell
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"os"
 	"os/exec"
@@ -371,16 +372,16 @@ func TestSpillGuidanceUsesSeqWhenAvailable(t *testing.T) {
 	big := bytes.Repeat([]byte("0123456789\n"), 6000)
 	res := Result{TotalBytes: len(big), TotalLines: 6000, SpillPath: "/x/outputs/call_0.log"}
 
-	bySeq, _ := formatShellResultRef(spillRef{callID: "call_0", seq: 42}, res, big, nil)
+	bySeq, _ := formatShellResultRef(spillRef{callID: "call_0", seq: 42}, res, big, nil, nil)
 	if !strings.Contains(bySeq, `session_history(view="spill", seq=42)`) || strings.Contains(bySeq, "call_id=") {
 		t.Fatalf("seq form expected when CallSeq > 0:\n%s", bySeq[:2000])
 	}
-	byID, _ := formatShellResultRef(spillRef{callID: "call_0"}, res, big, nil)
+	byID, _ := formatShellResultRef(spillRef{callID: "call_0"}, res, big, nil, nil)
 	if !strings.Contains(byID, `session_history(view="spill", call_id="call_0")`) || strings.Contains(byID, "seq=") {
 		t.Fatalf("call_id form expected when CallSeq == 0:\n%s", byID[:2000])
 	}
 	res.IsBinary = true
-	binSeq, _ := formatShellResultRef(spillRef{callID: "call_0", seq: 42}, res, nil, nil)
+	binSeq, _ := formatShellResultRef(spillRef{callID: "call_0", seq: 42}, res, nil, nil, nil)
 	if !strings.Contains(binSeq, `seq=42`) {
 		t.Fatalf("binary banner should use seq form: %s", binSeq)
 	}
@@ -555,5 +556,21 @@ func TestShellInheritsOnlyStdioHandles(t *testing.T) {
 	}
 	if res := <-resCh; res.ExitCode != 0 {
 		t.Fatalf("command failed: %+v", res)
+	}
+}
+
+func TestFormatShellResultReportsWaitErrors(t *testing.T) {
+	txt, _ := formatShellResultRef(spillRef{callID: "c1"}, Result{ExitCode: 0}, []byte("ok\n"), nil, exec.ErrWaitDelay)
+	if !strings.Contains(txt, "exit_code: 0") || !strings.Contains(txt, "io_wait_exceeded: true") {
+		t.Fatalf("expected exit_code 0 and io_wait_exceeded note, got:\n%s", txt)
+	}
+	txt2, _ := formatShellResultRef(spillRef{callID: "c2"}, Result{ExitCode: -1}, nil, nil, errors.New("wait handle failed"))
+	if !strings.Contains(txt2, "exit_code: -1") || !strings.Contains(txt2, "wait_error: wait handle failed") {
+		t.Fatalf("expected wait_error note, got:\n%s", txt2)
+	}
+	// Timed-out or canceled commands should not add redundant wait_error noise.
+	txt3, _ := formatShellResultRef(spillRef{callID: "c3"}, Result{ExitCode: -1, TimedOut: true}, nil, nil, exec.ErrWaitDelay)
+	if strings.Contains(txt3, "io_wait_exceeded") || strings.Contains(txt3, "wait_error") {
+		t.Fatalf("timed-out result should not append wait error tags, got:\n%s", txt3)
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/esu-rs/ace/internal/hitl"
 	"github.com/esu-rs/ace/internal/provider"
@@ -750,5 +751,240 @@ func TestBareHumanApprovalIsRecordedInTopLevelTranscript(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("bare human approval without typed note should be recorded in TopLevelTranscript: %+v", store.TopLevelTranscript())
+	}
+}
+
+func TestBoundReviewerTranscriptPreservesCurrentTurnAndBoundsOversizedEntries(t *testing.T) {
+	// 1. Quantization overshoot: 66 entries where top[1] is 250 KB and top[64..65]
+	// are the current turn. Quantizing startIdx=2 up to 65 must NOT drop top[64].
+	top := make([]session.TopLevelEntry, 66)
+	top[0] = session.TopLevelEntry{Seq: 1, TurnID: 1, Role: session.RoleUser, Text: "Initial goal"}
+	top[1] = session.TopLevelEntry{Seq: 2, TurnID: 1, Role: session.RoleUser, Text: strings.Repeat("A", 250_000)}
+	for i := 2; i < 64; i++ {
+		top[i] = session.TopLevelEntry{Seq: int64(i + 1), TurnID: 1, Role: session.RoleAssistant, Text: "step"}
+	}
+	top[64] = session.TopLevelEntry{Seq: 65, TurnID: 2, Role: session.RoleUser, Text: "Do NOT delete production files"}
+	top[65] = session.TopLevelEntry{Seq: 66, TurnID: 2, Role: session.RoleAssistant, Text: "Checking workspace"}
+
+	got := boundReviewerTranscript(top)
+	sawUserConstraint := false
+	for _, e := range got {
+		if e.Text == "Do NOT delete production files" {
+			sawUserConstraint = true
+		}
+	}
+	if !sawUserConstraint {
+		t.Fatalf("quantization overshoot dropped the current turn's user constraint: len=%d", len(got))
+	}
+
+	// 2. Oversized top[0] (> 256 KB) must not blind the reviewer to later turns.
+	hugeGoal := []session.TopLevelEntry{
+		{Seq: 1, TurnID: 1, Role: session.RoleUser, Text: strings.Repeat("é", 160_000)}, // 320 KB multi-byte UTF-8
+		{Seq: 2, TurnID: 1, Role: session.RoleAssistant, Text: "Ack"},
+		{Seq: 3, TurnID: 2, Role: session.RoleUser, Text: "Never push to remote"},
+	}
+	got2 := boundReviewerTranscript(hugeGoal)
+	if len(got2) != 3 || got2[2].Text != "Never push to remote" {
+		t.Fatalf("oversized top[0] dropped later user instructions: len=%d", len(got2))
+	}
+	if !utf8.ValidString(got2[0].Text) || len(got2[0].Text) > maxReviewerTranscriptBytes/2 {
+		t.Fatalf("trimmed top[0] invalid UTF-8 or over half budget: valid=%v len=%d", utf8.ValidString(got2[0].Text), len(got2[0].Text))
+	}
+
+	// 3. Oversized current-turn assistant reply (> 256 KB) must still retain top[0],
+	// the current turn's opening user constraint, and a bounded UTF-8 slice of the reply.
+	hugeReply := []session.TopLevelEntry{
+		{Seq: 1, TurnID: 1, Role: session.RoleUser, Text: "Initial goal"},
+		{Seq: 2, TurnID: 2, Role: session.RoleUser, Text: "Only touch foo.go"},
+		{Seq: 3, TurnID: 2, Role: session.RoleAssistant, Text: strings.Repeat("日", 100_000)}, // 300 KB UTF-8
+	}
+	got3 := boundReviewerTranscript(hugeReply)
+	if len(got3) != 3 || got3[1].Text != "Only touch foo.go" || !utf8.ValidString(got3[2].Text) {
+		t.Fatalf("oversized current-turn entry dropped constraint or corrupted UTF-8: len=%d", len(got3))
+	}
+	totalBytes := 0
+	for _, e := range got3 {
+		totalBytes += len(e.Text)
+	}
+	if totalBytes > maxReviewerTranscriptBytes {
+		t.Fatalf("bounded transcript exceeded budget: %d > %d", totalBytes, maxReviewerTranscriptBytes)
+	}
+
+	// 4. Single-entry and two-entry oversized transcripts must also be bounded.
+	singleHuge := []session.TopLevelEntry{
+		{Seq: 1, TurnID: 1, Role: session.RoleUser, Text: strings.Repeat("Z", 400_000)},
+	}
+	got4 := boundReviewerTranscript(singleHuge)
+	if len(got4) != 1 || len(got4[0].Text) > maxReviewerTranscriptBytes {
+		t.Fatalf("single oversized entry was not bounded: len=%d bytes=%d", len(got4), len(got4[0].Text))
+	}
+	pairHuge := []session.TopLevelEntry{
+		{Seq: 1, TurnID: 1, Role: session.RoleUser, Text: strings.Repeat("X", 300_000)},
+		{Seq: 2, TurnID: 1, Role: session.RoleAssistant, Text: strings.Repeat("Y", 300_000)},
+	}
+	got5 := boundReviewerTranscript(pairHuge)
+	if len(got5) != 2 || len(got5[0].Text)+len(got5[1].Text) > maxReviewerTranscriptBytes {
+		t.Fatalf("two-entry oversized transcript was not bounded: len=%d bytes=%d", len(got5), len(got5[0].Text)+len(got5[1].Text))
+	}
+}
+
+type zeroUsageIncompleteClient struct {
+	step int
+}
+
+func (c *zeroUsageIncompleteClient) StreamResponse(context.Context, provider.Request) (<-chan provider.StreamEvent, error) {
+	c.step++
+	ch := make(chan provider.StreamEvent, 4)
+	msg := say("ok")
+	ch <- provider.StreamEvent{Type: provider.EventItemDone, Item: &msg}
+	if c.step == 1 {
+		ch <- provider.StreamEvent{Type: provider.EventCompleted, Usage: &provider.Usage{InputTokens: 350_000, OutputTokens: 20}}
+	} else {
+		ch <- provider.StreamEvent{Type: provider.EventIncomplete, IncompleteReason: "max_output_tokens", Usage: &provider.Usage{InputTokens: 0, OutputTokens: 10}}
+	}
+	close(ch)
+	return ch, nil
+}
+func (c *zeroUsageIncompleteClient) ProbeInputTokens(context.Context, provider.Request) (provider.Usage, error) {
+	return provider.Usage{InputTokens: 5000}, nil
+}
+func (c *zeroUsageIncompleteClient) SetTLSDowngradePolicy(provider.TLSDowngradePolicy) {}
+func (c *zeroUsageIncompleteClient) LastTLSStatus() provider.TLSStatus                 { return provider.TLSStatus{} }
+
+func TestStreamZeroInputTokensDoesNotClobberCurrentInputTokens(t *testing.T) {
+	harnessDir := t.TempDir()
+	workDir := t.TempDir()
+	store, err := session.Create(harnessDir, "sess-zero-usage")
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng, err := New(Config{
+		WorkspaceDir: workDir,
+		HarnessDir:   harnessDir,
+		MainModel:    "test/main",
+		Client:       &zeroUsageIncompleteClient{},
+		Store:        store,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runTurnAndWait(t, eng, "first")
+	if got := eng.Telemetry().CurrentInputTokens; got != 350_000 {
+		t.Fatalf("expected 350000 input tokens after step 1, got %d", got)
+	}
+	runTurnAndWait(t, eng, "second")
+	if got := eng.Telemetry().CurrentInputTokens; got != 350_000 {
+		t.Fatalf("zero InputTokens on EventIncomplete clobbered CurrentInputTokens to %d", got)
+	}
+}
+
+func TestSubscribeUnsubscribeAndShutdownCloseChannels(t *testing.T) {
+	harnessDir := t.TempDir()
+	store, err := session.Create(harnessDir, "sess-unsub")
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng, err := New(Config{
+		WorkspaceDir: t.TempDir(),
+		HarnessDir:   harnessDir,
+		MainModel:    "test/main",
+		Client:       &scriptedProvider{},
+		Store:        store,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ch1 := eng.Subscribe()
+	ch2 := eng.Subscribe()
+	eng.Unsubscribe(ch1)
+
+	select {
+	case _, ok := <-ch1:
+		if ok {
+			t.Fatal("expected unsubscribed channel to close")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for unsubscribed channel to close")
+	}
+
+	eng.Shutdown()
+	select {
+	case _, ok := <-ch2:
+		if ok {
+			t.Fatal("expected remaining subscriber channel to close on Shutdown")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Shutdown to close subscriber channel")
+	}
+
+	// Subscribing after Shutdown on an idle engine returns a closed channel immediately.
+	ch3 := eng.Subscribe()
+	if _, ok := <-ch3; ok {
+		t.Fatal("expected Subscribe after Shutdown to return a closed channel")
+	}
+}
+
+func TestDecisionPivotWithReusedCallIDDoesNotInheritPriorQA(t *testing.T) {
+	spec1 := map[string]any{
+		"title":   "Choose database",
+		"context": "Pick DB",
+		"questions": []any{map[string]any{
+			"id": "db", "prompt": "DB?", "kind": "single_choice",
+			"options": []any{map[string]any{"id": "pg", "label": "Postgres"}, map[string]any{"id": "sq", "label": "SQLite"}},
+		}},
+	}
+	spec2 := map[string]any{
+		"title":   "Choose license",
+		"context": "Pick license",
+		"questions": []any{map[string]any{
+			"id": "lic", "prompt": "License?", "kind": "single_choice",
+			"options": []any{map[string]any{"id": "mit", "label": "MIT"}, map[string]any{"id": "gpl", "label": "GPL"}},
+		}},
+	}
+	sp := &scriptedProvider{
+		steps: []scriptedStep{
+			{items: []session.Item{call("call_0", "decision_prompt", spec1)}},
+			{items: []session.Item{
+				say("Postgres is better, actually let's pick a license instead."),
+				call("call_0", "decision_prompt", spec2),
+			}},
+			{items: []session.Item{say("Done.")}},
+		},
+	}
+	eng, _, _ := newScriptedEngine(t, sp)
+	events := eng.Subscribe()
+	defer eng.Unsubscribe(events)
+
+	if err := eng.SubmitUserInput("decide", nil); err != nil {
+		t.Fatal(err)
+	}
+	seenDecisions := 0
+	var secondCard *hitl.DecisionCard
+	deadline := time.After(5 * time.Second)
+	for seenDecisions < 2 {
+		select {
+		case ev := <-events:
+			if ev.Kind == EventDecisionRequested && ev.Decision != nil {
+				seenDecisions++
+				if seenDecisions == 1 {
+					eng.AskDecisionClarification(ev.Decision.CallID, "Why Postgres?", map[string]any{"db": "pg"})
+				} else {
+					secondCard = ev.Decision
+					eng.SubmitDecision(ev.Decision.CallID, map[string]any{"lic": "mit"}, "")
+				}
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for 2 decisions (got %d)", seenDecisions)
+		}
+	}
+	if !eng.WaitIdle(5 * time.Second) {
+		t.Fatal("engine did not settle")
+	}
+	if secondCard == nil || secondCard.Spec.Title != "Choose license" {
+		t.Fatalf("unexpected second card: %+v", secondCard)
+	}
+	if len(secondCard.QA) != 0 {
+		t.Fatalf("unrelated pivoted decision inherited prior Q&A: %+v", secondCard.QA)
 	}
 }

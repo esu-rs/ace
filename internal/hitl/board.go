@@ -96,6 +96,7 @@ type QAPair struct {
 // DecisionCard tracks a blocking decision_prompt rendered inside a step's Middle pane.
 type DecisionCard struct {
 	CallID    string         `json:"call_id"`
+	CallSeq   int64          `json:"call_seq,omitempty"`
 	Spec      DecisionSpec   `json:"spec"`
 	QA        []QAPair       `json:"qa,omitempty"`
 	Pending   bool           `json:"pending"`
@@ -392,36 +393,65 @@ func (b *Board) ApplyUpdate(upd BoardUpdate) (stepFlipped bool, err error) {
 		return false, fmt.Errorf("no active turn to update")
 	}
 
-	// Work on a local copy of upd.Tasks so canonicalizing a trailing "finished"
-	// task never mutates the caller's slice.
-	var tasks []TaskItem
-	var newFinishedAlias string
-	if len(upd.Tasks) > 0 {
-		tasks = make([]TaskItem, len(upd.Tasks))
-		copy(tasks, upd.Tasks)
+	plan, err := validateBoardUpdate(tb, upd)
+	if err != nil {
+		return false, err
 	}
 
-	// Pre-validate tasks, carried thoughts, quiz, and active_step_id BEFORE
-	// mutating any board state so a rejected update leaves Board untouched.
+	prevActive := b.ActiveStepID
+	if prev := tb.Steps[prevActive]; prev != nil {
+		prev.ThoughtsSnapshot = cloneThoughts(b.LiveThoughts)
+	}
+
+	b.applyCarriedThoughts(upd.RemoveThoughts, upd.UpsertThoughts)
+	if len(plan.tasks) > 0 {
+		b.reconcileTasks(tb, prevActive, plan)
+	}
+	b.applyActiveTransition(tb, prevActive, plan.requestedActive, upd.FinishedSummary, plan.validatedQuiz)
+
+	if cur := tb.Steps[b.ActiveStepID]; cur != nil {
+		cur.ThoughtsSnapshot = cloneThoughts(b.LiveThoughts)
+	}
+	return b.ActiveStepID != prevActive, nil
+}
+
+type validatedBoardUpdate struct {
+	tasks            []TaskItem
+	seenIDs          map[string]bool
+	newFinishedAlias string
+	reusedOldAlias   bool
+	requestedActive  string
+	validatedQuiz    *QuizSpec
+}
+
+// validateBoardUpdate validates and canonicalizes upd without mutating Board
+// or the caller's slices so a rejected update leaves state untouched.
+func validateBoardUpdate(tb *TurnBoard, upd BoardUpdate) (validatedBoardUpdate, error) {
+	var out validatedBoardUpdate
+	if len(upd.Tasks) > 0 {
+		out.tasks = make([]TaskItem, len(upd.Tasks))
+		copy(out.tasks, upd.Tasks)
+	}
+
 	hasExplicitFinishedID := false
-	for i := range tasks {
-		id := strings.TrimSpace(tasks[i].ID)
+	for i := range out.tasks {
+		id := strings.TrimSpace(out.tasks[i].ID)
 		if id == "" {
-			return false, fmt.Errorf("tasks[%d].id must not be empty", i)
+			return out, fmt.Errorf("tasks[%d].id must not be empty", i)
 		}
-		if !strings.EqualFold(id, FinishedStepID) && strings.TrimSpace(tasks[i].Title) == "" {
-			return false, fmt.Errorf("tasks[%d] (%q) title must not be empty", i, id)
+		if !strings.EqualFold(id, FinishedStepID) && strings.TrimSpace(out.tasks[i].Title) == "" {
+			return out, fmt.Errorf("tasks[%d] (%q) title must not be empty", i, id)
 		}
-		switch tasks[i].Status {
+		switch out.tasks[i].Status {
 		case "", TaskPending, TaskActive, TaskDone, TaskSkipped:
 		default:
-			return false, fmt.Errorf("tasks[%d] (%q) has invalid status %q (expected pending, active, done, or skipped)", i, id, tasks[i].Status)
+			return out, fmt.Errorf("tasks[%d] (%q) has invalid status %q (expected pending, active, done, or skipped)", i, id, out.tasks[i].Status)
 		}
 		if strings.EqualFold(id, FinishedStepID) {
 			hasExplicitFinishedID = true
-			tasks[i].ID = FinishedStepID
-			if strings.TrimSpace(tasks[i].Title) == "" || strings.EqualFold(strings.TrimSpace(tasks[i].Title), FinishedStepID) {
-				tasks[i].Title = "Finished"
+			out.tasks[i].ID = FinishedStepID
+			if strings.TrimSpace(out.tasks[i].Title) == "" || strings.EqualFold(strings.TrimSpace(out.tasks[i].Title), FinishedStepID) {
+				out.tasks[i].Title = "Finished"
 			}
 		}
 	}
@@ -429,21 +459,19 @@ func (b *Board) ApplyUpdate(upd BoardUpdate) (stepFlipped bool, err error) {
 	// Reject duplicate IDs before canonicalizing a trailing "finished"/"finish"
 	// row, so a duplicate ID on the trailing row is never masked and cannot
 	// hijack an existing task's ID as FinishedAliasID.
-	seenIDs := make(map[string]bool, len(tasks))
-	for i := range tasks {
-		id := strings.TrimSpace(tasks[i].ID)
-		if seenIDs[id] {
-			return false, fmt.Errorf("tasks[%d] repeats id %q; every task id must be unique", i, id)
+	out.seenIDs = make(map[string]bool, len(out.tasks))
+	for i := range out.tasks {
+		id := strings.TrimSpace(out.tasks[i].ID)
+		if out.seenIDs[id] {
+			return out, fmt.Errorf("tasks[%d] repeats id %q; every task id must be unique", i, id)
 		}
-		seenIDs[id] = true
+		out.seenIDs[id] = true
 	}
 
 	// Canonicalize a trailing task titled/identified as "finished" or "finish"
-	// (e.g., {id: "t6", title: "finished"} or {id: "finish", title: "Finish"})
-	// into FinishedStepID ("finished", title "Finished") so models that assign a
-	// numbered ID or "finish" to the terminal row do not produce duplicate rows.
-	if len(tasks) > 0 && !hasExplicitFinishedID {
-		last := &tasks[len(tasks)-1]
+	// into FinishedStepID unless that ID already belongs to a done/worked step.
+	if len(out.tasks) > 0 && !hasExplicitFinishedID {
+		last := &out.tasks[len(out.tasks)-1]
 		candID := strings.TrimSpace(last.ID)
 		candTitle := strings.TrimSpace(last.Title)
 		if strings.EqualFold(candTitle, FinishedStepID) ||
@@ -451,52 +479,52 @@ func (b *Board) ApplyUpdate(upd BoardUpdate) (stepFlipped bool, err error) {
 			strings.EqualFold(candID, "finish") {
 			lockedNonFinished := false
 			for _, existing := range tb.Tasks {
-				exTitle := strings.TrimSpace(existing.Title)
-				if existing.ID == candID && existing.ID != FinishedStepID && existing.Status == TaskDone &&
-					!strings.EqualFold(exTitle, FinishedStepID) && !strings.EqualFold(exTitle, "finish") {
+				if existing.ID == candID && existing.ID != FinishedStepID &&
+					(existing.Status == TaskDone || stepHasWork(tb.Steps[existing.ID])) {
 					lockedNonFinished = true
 					break
 				}
 			}
 			if !lockedNonFinished {
-				newFinishedAlias = candID
+				out.newFinishedAlias = candID
+				delete(out.seenIDs, candID)
+				out.seenIDs[FinishedStepID] = true
 				last.ID = FinishedStepID
 				last.Title = "Finished"
 			}
 		}
 	}
+
 	for i, th := range upd.UpsertThoughts {
 		id := strings.TrimSpace(th.ID)
 		if id == "" || strings.TrimSpace(th.Text) == "" {
-			return false, fmt.Errorf("upsert_thoughts[%d] requires non-empty id and text", i)
+			return out, fmt.Errorf("upsert_thoughts[%d] requires non-empty id and text", i)
 		}
 		switch th.Kind {
 		case "", ThoughtQuestion, ThoughtAssumption, ThoughtLead, ThoughtIdea, ThoughtRisk:
 		default:
-			return false, fmt.Errorf("upsert_thoughts[%d] (%q) has invalid kind %q (expected question, assumption, lead, idea, or risk)", i, id, th.Kind)
+			return out, fmt.Errorf("upsert_thoughts[%d] (%q) has invalid kind %q (expected question, assumption, lead, idea, or risk)", i, id, th.Kind)
 		}
 		switch th.Status {
 		case "", ThoughtOpen, ThoughtResolved, ThoughtDropped:
 		default:
-			return false, fmt.Errorf("upsert_thoughts[%d] (%q) has invalid status %q (expected open, resolved, or dropped)", i, id, th.Status)
+			return out, fmt.Errorf("upsert_thoughts[%d] (%q) has invalid status %q (expected open, resolved, or dropped)", i, id, th.Status)
 		}
 	}
 
-	var validatedQuiz *QuizSpec
 	if upd.FinishedQuiz != nil {
 		qCopy := cloneQuizSpec(*upd.FinishedQuiz)
 		if err := ValidateQuizSpec(&qCopy); err != nil {
-			return false, fmt.Errorf("invalid finished_quiz: %w", err)
+			return out, fmt.Errorf("invalid finished_quiz: %w", err)
 		}
-		validatedQuiz = &qCopy
+		out.validatedQuiz = &qCopy
 	}
 
-	reusedOldAlias := false
 	if tb.FinishedAliasID != "" {
-		for _, t := range tasks {
+		for _, t := range out.tasks {
 			tid := strings.TrimSpace(t.ID)
 			if tid == tb.FinishedAliasID && !strings.EqualFold(tid, FinishedStepID) {
-				reusedOldAlias = true
+				out.reusedOldAlias = true
 				break
 			}
 		}
@@ -504,18 +532,18 @@ func (b *Board) ApplyUpdate(upd BoardUpdate) (stepFlipped bool, err error) {
 
 	requestedActive := strings.TrimSpace(upd.ActiveStepID)
 	if strings.EqualFold(requestedActive, FinishedStepID) ||
-		(newFinishedAlias != "" && requestedActive == newFinishedAlias) ||
-		(!reusedOldAlias && tb.FinishedAliasID != "" && requestedActive == tb.FinishedAliasID) {
+		(out.newFinishedAlias != "" && requestedActive == out.newFinishedAlias) ||
+		(!out.reusedOldAlias && tb.FinishedAliasID != "" && requestedActive == tb.FinishedAliasID) {
 		requestedActive = FinishedStepID
 	}
 	if requestedActive != "" && requestedActive != FinishedStepID {
-		if len(tasks) == 0 {
+		if len(out.tasks) == 0 {
 			if _, ok := tb.Steps[requestedActive]; !ok {
-				return false, fmt.Errorf("unknown active_step_id %q", upd.ActiveStepID)
+				return out, fmt.Errorf("unknown active_step_id %q", upd.ActiveStepID)
 			}
 		} else {
 			found := false
-			for _, t := range tasks {
+			for _, t := range out.tasks {
 				if strings.TrimSpace(t.ID) == requestedActive {
 					found = true
 					break
@@ -530,29 +558,26 @@ func (b *Board) ApplyUpdate(upd BoardUpdate) (stepFlipped bool, err error) {
 				}
 			}
 			if !found {
-				return false, fmt.Errorf("active_step_id %q does not match any task in tasks", upd.ActiveStepID)
+				return out, fmt.Errorf("active_step_id %q does not match any task in tasks", upd.ActiveStepID)
 			}
-			for _, t := range tasks {
+			for _, t := range out.tasks {
 				if strings.TrimSpace(t.ID) == requestedActive && t.Status == TaskDone {
-					return false, fmt.Errorf("active_step_id %q is marked done in tasks; a step cannot be both done and active", upd.ActiveStepID)
+					return out, fmt.Errorf("active_step_id %q is marked done in tasks; a step cannot be both done and active", upd.ActiveStepID)
 				}
 			}
 		}
 		if st := tb.Steps[requestedActive]; st != nil && st.Status == TaskDone {
-			return false, fmt.Errorf("step %q is already done and its record is locked; add a new task to continue that work", upd.ActiveStepID)
+			return out, fmt.Errorf("step %q is already done and its record is locked; add a new task to continue that work", upd.ActiveStepID)
 		}
 	}
+	out.requestedActive = requestedActive
+	return out, nil
+}
 
-	prevActive := b.ActiveStepID
-	// Snapshot the outgoing step's Right pane before mutating thoughts/tasks.
-	if prev := tb.Steps[prevActive]; prev != nil {
-		prev.ThoughtsSnapshot = cloneThoughts(b.LiveThoughts)
-	}
-
-	// Apply carried-thought mutations first so the newly active step inherits them.
-	if len(upd.RemoveThoughts) > 0 {
-		removeSet := make(map[string]bool, len(upd.RemoveThoughts))
-		for _, id := range upd.RemoveThoughts {
+func (b *Board) applyCarriedThoughts(removeIDs []string, upserts []CarriedThought) {
+	if len(removeIDs) > 0 {
+		removeSet := make(map[string]bool, len(removeIDs))
+		for _, id := range removeIDs {
 			removeSet[strings.TrimSpace(id)] = true
 		}
 		kept := b.LiveThoughts[:0]
@@ -563,7 +588,7 @@ func (b *Board) ApplyUpdate(upd BoardUpdate) (stepFlipped bool, err error) {
 		}
 		b.LiveThoughts = kept
 	}
-	for _, th := range upd.UpsertThoughts {
+	for _, th := range upserts {
 		th.ID = strings.TrimSpace(th.ID)
 		th.Text = strings.TrimSpace(th.Text)
 		if th.ID == "" || th.Text == "" {
@@ -587,173 +612,153 @@ func (b *Board) ApplyUpdate(upd BoardUpdate) (stepFlipped bool, err error) {
 			b.LiveThoughts = append(b.LiveThoughts, th)
 		}
 	}
+}
 
-	// Update task list while keeping completed steps immutable and Finished at the end.
-	if len(tasks) > 0 {
-		if newFinishedAlias != "" {
-			tb.FinishedAliasID = newFinishedAlias
-		} else if reusedOldAlias {
-			tb.FinishedAliasID = ""
-		}
-		doneLocked := make(map[string]TaskItem)
-		for _, existing := range tb.Tasks {
-			if existing.Status == TaskDone && existing.ID != FinishedStepID {
-				doneLocked[existing.ID] = existing
-			}
-		}
-
-		var nextTasks []TaskItem
-		seen := make(map[string]bool)
-		var finishedTask *TaskItem
-
-		// tasks replaces the whole list, but recorded work is never discarded:
-		// omitted steps that are done, or that hold narration, tool, visual, or
-		// decision records, are kept first in their original order (not-done ones
-		// become skipped). The outgoing active step is the exception: its work
-		// migrates to the step taking over below.
-		for _, existing := range tb.Tasks {
-			if existing.ID == FinishedStepID || seenIDs[existing.ID] {
-				continue
-			}
-			keep := existing.Status == TaskDone || (existing.ID != prevActive && stepHasWork(tb.Steps[existing.ID]))
-			if !keep {
-				continue
-			}
-			if existing.Status != TaskDone {
-				existing.Status = TaskSkipped
-			}
-			nextTasks = append(nextTasks, existing)
-			seen[existing.ID] = true
-		}
-
-		for _, t := range tasks {
-			t.ID = strings.TrimSpace(t.ID)
-			if t.ID == "" || seen[t.ID] {
-				continue
-			}
-			if t.Status == "" {
-				t.Status = TaskPending
-			}
-			if strings.EqualFold(t.ID, FinishedStepID) {
-				t.ID = FinishedStepID
-				if strings.TrimSpace(t.Title) == "" || strings.EqualFold(strings.TrimSpace(t.Title), FinishedStepID) {
-					t.Title = "Finished"
-				}
-				cp := t
-				finishedTask = &cp
-				continue
-			}
-			if locked, isLocked := doneLocked[t.ID]; isLocked {
-				t = locked
-			}
-			seen[t.ID] = true
-			nextTasks = append(nextTasks, t)
-		}
-
-		if finishedTask == nil {
-			ft := TaskItem{
-				ID:          FinishedStepID,
-				Title:       "Finished",
-				Description: "Summary and optional comprehension check.",
-				Status:      TaskPending,
-			}
-			if existingFin, ok := tb.Steps[FinishedStepID]; ok {
-				ft.Status = existingFin.Status
-				if existingFin.Description != "" {
-					ft.Description = existingFin.Description
-				}
-			}
-			finishedTask = &ft
-		}
-		nextTasks = append(nextTasks, *finishedTask)
-		tb.Tasks = nextTasks
-
-		// Sync StepSnapshots map.
-		inTasks := make(map[string]bool, len(tb.Tasks))
-		for _, t := range tb.Tasks {
-			inTasks[t.ID] = true
-			snap, ok := tb.Steps[t.ID]
-			if !ok {
-				snap = &StepSnapshot{
-					TurnID: tb.TurnID,
-					StepID: t.ID,
-				}
-				tb.Steps[t.ID] = snap
-			}
-			if snap.Status != TaskDone || t.ID == FinishedStepID {
-				snap.Title = t.Title
-				snap.Description = t.Description
-				snap.Status = t.Status
-			}
-		}
-		// Determine which task is taking over as active before migrating any replaced placeholder step.
-		targetActive := b.ActiveStepID
-		if requestedActive != "" && inTasks[requestedActive] {
-			targetActive = requestedActive
-		} else {
-			foundExplicitActive := false
-			for _, t := range tb.Tasks {
-				if t.Status == TaskActive {
-					targetActive = t.ID
-					foundExplicitActive = true
-					break
-				}
-			}
-			targetInactive := !inTasks[targetActive]
-			if !targetInactive {
-				if st := tb.Steps[targetActive]; st != nil && (st.Status == TaskDone || st.Status == TaskSkipped) {
-					targetInactive = true
-				}
-			}
-			if !foundExplicitActive && targetInactive {
-				for _, t := range tb.Tasks {
-					if t.Status != TaskDone && t.Status != TaskSkipped {
-						targetActive = t.ID
-						break
-					}
-				}
-				if st := tb.Steps[targetActive]; !inTasks[targetActive] || (st != nil && (st.Status == TaskDone || st.Status == TaskSkipped)) {
-					if len(tb.Tasks) > 0 {
-						targetActive = tb.Tasks[len(tb.Tasks)-1].ID
-					}
-				}
-			}
-		}
-		b.ActiveStepID = targetActive
-
-		if !inTasks[prevActive] {
-			// Migrate any narrations, tool cards, visuals, or decisions recorded on an
-			// outgoing placeholder step (such as initial "step-1") before it was replaced
-			// by custom task IDs so zero user-visible work vanishes. If the update marks
-			// a newly introduced step as TaskDone (e.g., t1="done", t2="active"), attach
-			// that pre-update work to the newly completed step rather than t2 so t1 retains
-			// the work that completed it instead of appearing empty.
-			migrateTarget := targetActive
-			for _, t := range tb.Tasks {
-				if t.ID != FinishedStepID && t.Status == TaskDone {
-					if _, wasLocked := doneLocked[t.ID]; !wasLocked {
-						migrateTarget = t.ID
-						break
-					}
-				}
-			}
-			if migrateTarget != prevActive {
-				if oldSnap := tb.Steps[prevActive]; oldSnap != nil {
-					if targetSnap := tb.Steps[migrateTarget]; targetSnap != nil {
-						prependMigratedStep(targetSnap, oldSnap)
-					}
-				}
-			}
-		}
-		// Purge any removed non-done steps from tb.Steps so ghost step IDs never persist.
-		for stepID := range tb.Steps {
-			if !inTasks[stepID] {
-				delete(tb.Steps, stepID)
-			}
+func (b *Board) reconcileTasks(tb *TurnBoard, prevActive string, plan validatedBoardUpdate) {
+	if plan.newFinishedAlias != "" {
+		tb.FinishedAliasID = plan.newFinishedAlias
+	} else if plan.reusedOldAlias {
+		tb.FinishedAliasID = ""
+	}
+	doneLocked := make(map[string]TaskItem)
+	for _, existing := range tb.Tasks {
+		if existing.Status == TaskDone && existing.ID != FinishedStepID {
+			doneLocked[existing.ID] = existing
 		}
 	}
 
-	// Determine active step.
+	var nextTasks []TaskItem
+	seen := make(map[string]bool)
+	var finishedTask *TaskItem
+
+	// Keep omitted done or worked steps (except outgoing prevActive, whose work
+	// migrates below) so recorded work is never discarded.
+	for _, existing := range tb.Tasks {
+		if existing.ID == FinishedStepID || plan.seenIDs[existing.ID] {
+			continue
+		}
+		keep := existing.Status == TaskDone || (existing.ID != prevActive && stepHasWork(tb.Steps[existing.ID]))
+		if !keep {
+			continue
+		}
+		if existing.Status != TaskDone {
+			existing.Status = TaskSkipped
+		}
+		nextTasks = append(nextTasks, existing)
+		seen[existing.ID] = true
+	}
+
+	for _, t := range plan.tasks {
+		t.ID = strings.TrimSpace(t.ID)
+		if t.ID == "" || seen[t.ID] {
+			continue
+		}
+		if t.Status == "" {
+			t.Status = TaskPending
+		}
+		if strings.EqualFold(t.ID, FinishedStepID) {
+			t.ID = FinishedStepID
+			if strings.TrimSpace(t.Title) == "" || strings.EqualFold(strings.TrimSpace(t.Title), FinishedStepID) {
+				t.Title = "Finished"
+			}
+			cp := t
+			finishedTask = &cp
+			continue
+		}
+		if locked, isLocked := doneLocked[t.ID]; isLocked {
+			t = locked
+		}
+		seen[t.ID] = true
+		nextTasks = append(nextTasks, t)
+	}
+
+	if finishedTask == nil {
+		ft := TaskItem{
+			ID:          FinishedStepID,
+			Title:       "Finished",
+			Description: "Summary and optional comprehension check.",
+			Status:      TaskPending,
+		}
+		if existingFin, ok := tb.Steps[FinishedStepID]; ok {
+			ft.Status = existingFin.Status
+			if existingFin.Description != "" {
+				ft.Description = existingFin.Description
+			}
+		}
+		finishedTask = &ft
+	}
+	nextTasks = append(nextTasks, *finishedTask)
+	tb.Tasks = nextTasks
+
+	inTasks := make(map[string]bool, len(tb.Tasks))
+	for _, t := range tb.Tasks {
+		inTasks[t.ID] = true
+		snap, ok := tb.Steps[t.ID]
+		if !ok {
+			snap = &StepSnapshot{TurnID: tb.TurnID, StepID: t.ID}
+			tb.Steps[t.ID] = snap
+		}
+		if snap.Status != TaskDone || t.ID == FinishedStepID {
+			snap.Title = t.Title
+			snap.Description = t.Description
+			snap.Status = t.Status
+		}
+	}
+
+	// Pick the incoming active step before migrating any replaced placeholder step.
+	targetActive := pickTargetActiveStep(tb, inTasks, b.ActiveStepID, plan.requestedActive)
+	b.ActiveStepID = targetActive
+
+	if !inTasks[prevActive] {
+		migrateTarget := targetActive
+		for _, t := range tb.Tasks {
+			if t.ID != FinishedStepID && t.Status == TaskDone {
+				if _, wasLocked := doneLocked[t.ID]; !wasLocked {
+					migrateTarget = t.ID
+					break
+				}
+			}
+		}
+		if migrateTarget != prevActive {
+			if oldSnap := tb.Steps[prevActive]; oldSnap != nil {
+				if targetSnap := tb.Steps[migrateTarget]; targetSnap != nil {
+					prependMigratedStep(targetSnap, oldSnap)
+				}
+			}
+		}
+	}
+	for stepID := range tb.Steps {
+		if !inTasks[stepID] {
+			delete(tb.Steps, stepID)
+		}
+	}
+}
+
+func pickTargetActiveStep(tb *TurnBoard, inTasks map[string]bool, currentActive, requestedActive string) string {
+	if requestedActive != "" && inTasks[requestedActive] {
+		return requestedActive
+	}
+	for _, t := range tb.Tasks {
+		if t.Status == TaskActive {
+			return t.ID
+		}
+	}
+	st := tb.Steps[currentActive]
+	if inTasks[currentActive] && (st == nil || (st.Status != TaskDone && st.Status != TaskSkipped)) {
+		return currentActive
+	}
+	for _, t := range tb.Tasks {
+		if t.Status != TaskDone && t.Status != TaskSkipped {
+			return t.ID
+		}
+	}
+	if len(tb.Tasks) > 0 {
+		return tb.Tasks[len(tb.Tasks)-1].ID
+	}
+	return currentActive
+}
+
+func (b *Board) applyActiveTransition(tb *TurnBoard, prevActive, requestedActive, finishedSummary string, validatedQuiz *QuizSpec) {
 	newActive := requestedActive
 	if newActive == "" {
 		for _, t := range tb.Tasks {
@@ -775,7 +780,6 @@ func (b *Board) ApplyUpdate(upd BoardUpdate) (stepFlipped bool, err error) {
 			for i := range tb.Tasks {
 				id := tb.Tasks[i].ID
 				if id == newActive {
-					// A skipped step may be resumed; a done step stays locked.
 					if tb.Tasks[i].Status != TaskDone {
 						tb.Tasks[i].Status = TaskActive
 					}
@@ -783,9 +787,6 @@ func (b *Board) ApplyUpdate(upd BoardUpdate) (stepFlipped bool, err error) {
 						s.Status = TaskActive
 					}
 				} else if tb.Tasks[i].Status == TaskActive || (id == FinishedStepID && tb.Tasks[i].Status == TaskDone) {
-					// Only auto-complete the outgoing prevActive step; demote any accidentally
-					// duplicated future TaskActive items back to TaskPending rather than locking them Done.
-					// Leaving Finished reopens it (pending) instead of keeping it active or done.
 					nextStatus := TaskPending
 					if id == prevActive && id != FinishedStepID {
 						nextStatus = TaskDone
@@ -802,32 +803,22 @@ func (b *Board) ApplyUpdate(upd BoardUpdate) (stepFlipped bool, err error) {
 		}
 	}
 
-	// Work resumed after Finished was active or done: its summary and quiz described
-	// a state that no longer holds, so drop them unless this update replaces them.
 	if (prevActive == FinishedStepID || reopenedFinished) && b.ActiveStepID != FinishedStepID {
 		if fin := tb.Steps[FinishedStepID]; fin != nil {
 			fin.FinishedSummary = ""
 			fin.FinishedQuiz = nil
 		}
 	}
-
-	if upd.FinishedSummary != "" || validatedQuiz != nil {
+	if finishedSummary != "" || validatedQuiz != nil {
 		if fin := tb.Steps[FinishedStepID]; fin != nil {
-			if upd.FinishedSummary != "" {
-				fin.FinishedSummary = upd.FinishedSummary
+			if finishedSummary != "" {
+				fin.FinishedSummary = finishedSummary
 			}
 			if validatedQuiz != nil {
 				fin.FinishedQuiz = validatedQuiz
 			}
 		}
 	}
-
-	// Always snapshot LiveThoughts onto the current active step.
-	if cur := tb.Steps[b.ActiveStepID]; cur != nil {
-		cur.ThoughtsSnapshot = cloneThoughts(b.LiveThoughts)
-	}
-
-	return b.ActiveStepID != prevActive, nil
 }
 
 // MarkTurnFinished transitions the active turn cleanly to the Finished step.

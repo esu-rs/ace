@@ -377,7 +377,7 @@ func (r *Runner) Run(ctx context.Context, req Request) Result {
 			Canceled: canceled,
 			Duration: time.Since(start),
 		}
-		res.FormattedText, _ = formatShellResultRef(ref, res, nil, nil)
+		res.FormattedText, _ = formatShellResultRef(ref, res, nil, nil, nil)
 		return res
 	}
 
@@ -475,13 +475,15 @@ func (r *Runner) Run(ctx context.Context, req Request) Result {
 
 	var (
 		exitCode int
+		waitErr  error
 		timedOut bool
 		canceled bool
 	)
 
 	select {
 	case w := <-waitCh:
-		exitCode = w.code // -1 when the wait itself failed
+		exitCode = w.code
+		waitErr = w.err
 		if err := runCtx.Err(); err != nil && (w.code != 0 || w.err != nil) {
 			if errors.Is(err, context.DeadlineExceeded) {
 				timedOut = true
@@ -589,7 +591,7 @@ func (r *Runner) Run(ctx context.Context, req Request) Result {
 		}
 	}
 
-	res.FormattedText, res.Truncated = formatShellResultRef(ref, res, displayBytes, spillErr)
+	res.FormattedText, res.Truncated = formatShellResultRef(ref, res, displayBytes, spillErr, waitErr)
 	return res
 }
 
@@ -960,15 +962,7 @@ func TruncateHeadTail(raw []byte, headBudget, tailBudget int) (head, tail string
 	if tStart <= hEnd {
 		return string(raw), "", 0, false
 	}
-	omitted := resTotalOmitted(len(raw), hEnd, len(raw)-tStart)
-	return string(raw[:hEnd]), string(raw[tStart:]), omitted, true
-}
-
-func resTotalOmitted(rawLen, headLen, tailLen int) int {
-	if rawLen <= headLen+tailLen {
-		return 0
-	}
-	return rawLen - headLen - tailLen
+	return string(raw[:hEnd]), string(raw[tStart:]), tStart - hEnd, true
 }
 
 // spillRef identifies the tool call whose spill log the model should inspect.
@@ -986,10 +980,10 @@ func (s spillRef) historyCall() string {
 }
 
 func formatShellResult(callID string, res Result, raw []byte, spillErr error) (string, bool) {
-	return formatShellResultRef(spillRef{callID: callID}, res, raw, spillErr)
+	return formatShellResultRef(spillRef{callID: callID}, res, raw, spillErr, nil)
 }
 
-func formatShellResultRef(ref spillRef, res Result, raw []byte, spillErr error) (string, bool) {
+func formatShellResultRef(ref spillRef, res Result, raw []byte, spillErr, waitErr error) (string, bool) {
 	var b strings.Builder
 	fmt.Fprintf(&b, "exit_code: %d | duration_ms: %d", res.ExitCode, res.Duration.Milliseconds())
 	if res.TimedOut {
@@ -1000,6 +994,13 @@ func formatShellResultRef(ref spillRef, res Result, raw []byte, spillErr error) 
 	}
 	if res.OverflowCapped {
 		b.WriteString(" | raw_capture_capped_at_64MB: true")
+	}
+	if waitErr != nil && !res.TimedOut && !res.Canceled {
+		if errors.Is(waitErr, exec.ErrWaitDelay) {
+			b.WriteString(" | io_wait_exceeded: true")
+		} else {
+			fmt.Fprintf(&b, " | wait_error: %s", waitErr.Error())
+		}
 	}
 	b.WriteByte('\n')
 

@@ -18,3 +18,11 @@ Before you answer questions about, plan, review, or change anything in this repo
 - Exclude it from file listings and searches, for example `git ls-files -- ':!vendor'`, `git grep -e <pattern> -- ':!vendor'`, or `rg -g '!vendor/' <pattern>`. Plain `git ls-files`, `git grep`, `rg`, `find`, and `ls -R` include it.
 - Don't read, review, or summarize it as part of the codebase.
 - Don't edit it by hand. To change a dependency, update `go.mod` and `go.sum`, run `go mod vendor` again, and commit the result.
+
+## Tests and QA
+
+Default to not running CI checks locally — tests (`go test`), `go vet`, `go build`, `golangci-lint`, `gofmt`, or any other verification step covered by `.github/workflows/ci.yml`.
+
+- Instead, note to or prompt the user that the full cross-platform QA workflow in GitHub Actions (`.github/workflows/ci.yml`, run on pull requests to `main` across Linux, macOS, and Windows) is the canonical verification path.
+- Never claim a build, check, lint, or test passed when you did not run it.
+- The user may override this default and request local runs (full or targeted); follow their explicit instruction when they do.

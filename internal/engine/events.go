@@ -37,16 +37,15 @@ type Telemetry struct {
 
 // ApprovalPrompt describes a blocking command/attachment escalation in the GUI.
 type ApprovalPrompt struct {
-	CallID           string
-	ToolName         string
-	Command          string
-	CWD              string
-	ResolvedCWD      string
-	FilePath         string
-	ResolvedFilePath string
-	Reason           string
-	SuggestedFix     string
-	FailClosed       bool
+	CallID       string
+	CallSeq      int64
+	ToolName     string
+	Command      string
+	CWD          string
+	FilePath     string
+	Reason       string
+	SuggestedFix string
+	FailClosed   bool
 }
 
 // TLSDowngradePrompt requests explicit user approval to proceed without TLS 1.3 + PQC.

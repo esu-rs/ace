@@ -325,3 +325,82 @@ func TestSSEEventErrorWithDifferentJSONTypeAndFalsyErrorField(t *testing.T) {
 		t.Fatalf("falsy/empty error fields should be ignored, got %v", out2.failed)
 	}
 }
+
+func TestMatchesTargetServerNameRejectsIPProxyForHostnameTarget(t *testing.T) {
+	cases := []struct {
+		serverName string
+		targetHost string
+		want       bool
+	}{
+		{"", "openrouter.ai", false},
+		{"", "127.0.0.1", true},
+		{"", "::1", true},
+		{"", "", true},
+		{"openrouter.ai", "openrouter.ai", true},
+		{"OPENROUTER.AI", "openrouter.ai", true},
+		{"proxy.corp.local", "openrouter.ai", false},
+	}
+	for _, tc := range cases {
+		if got := matchesTargetServerName(tc.serverName, tc.targetHost); got != tc.want {
+			t.Errorf("matchesTargetServerName(%q, %q) = %v, want %v", tc.serverName, tc.targetHost, got, tc.want)
+		}
+	}
+}
+
+func TestProbeInputTokensCapsThinkingEffortAndPreservesMMFallback(t *testing.T) {
+	var efforts []string
+	var payloads []string
+	srv := newInMemoryTLSServer(t, []tls.CurveID{tls.X25519MLKEM768}, tls.VersionTLS13, tls.VersionTLS13,
+		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, _ := io.ReadAll(r.Body)
+			payloads = append(payloads, string(raw))
+			var body struct {
+				Reasoning struct {
+					Effort string `json:"effort"`
+				} `json:"reasoning"`
+			}
+			_ = json.Unmarshal(raw, &body)
+			efforts = append(efforts, body.Reasoning.Effort)
+			// Reject effort="none" and "minimal"; accept "low" only with user-message MM fallback.
+			if body.Reasoning.Effort == "none" || body.Reasoning.Effort == "minimal" || !strings.Contains(string(raw), "[Attachment(s) returned by tool call c1]") {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = io.WriteString(w, `{"error":{"message":"unsupported probe parameter"}}`)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"usage":{"input_tokens":55000,"output_tokens":8,"total_tokens":55008}}`)
+		}))
+	client, err := NewOpenRouterClient(Options{
+		BaseURL: srv.BaseURL, APIKey: "sk-test", RootCAs: srv.Pool, DialContext: srv.DialContext,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := client.ProbeInputTokens(context.Background(), Request{
+		Model:  "test/thinking-vision",
+		Effort: "max",
+		Input: []session.Item{
+			{Kind: session.KindMessage, Role: session.RoleUser, Parts: []session.ContentPart{{Kind: session.PartText, Text: "see"}}},
+			{Kind: session.KindToolCall, CallID: "c1", ToolName: "view_attachment", Arguments: `{"path":"a.png"}`},
+			{
+				Kind: session.KindToolResult, CallID: "c1", ToolName: "view_attachment", OutputText: "ok",
+				Attachments: []session.ContentPart{{Kind: session.PartImage, MIMEType: "image/png", DataBase64: "AAAA", Filename: "a.png"}},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ProbeInputTokens failed: %v", err)
+	}
+	if u.InputTokens != 55000 {
+		t.Fatalf("expected 55000 input tokens, got %+v", u)
+	}
+	for _, eff := range efforts {
+		if eff == "max" || eff == "high" || eff == "xhigh" {
+			t.Fatalf("probe forwarded heavy reasoning effort %q (efforts=%v)", eff, efforts)
+		}
+	}
+	// Attempt 3 should have preserved fallbackMM=true instead of resetting to native MM tool output.
+	if len(payloads) != 4 || !strings.Contains(payloads[2], "[Attachment(s) returned by tool call c1]") {
+		t.Fatalf("expected attempt 3 to keep fallbackMM=true (attempts=%d, efforts=%v)", len(payloads), efforts)
+	}
+}

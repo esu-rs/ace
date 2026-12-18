@@ -4,6 +4,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
+	"net"
 	"strings"
 	"sync"
 )
@@ -227,8 +228,11 @@ func (g *tlsPolicyGuard) recordCompletedHandshake(cs *tls.ConnectionState, targe
 }
 
 func matchesTargetServerName(serverName, targetHost string) bool {
-	if targetHost == "" || serverName == "" {
+	if targetHost == "" {
 		return true
+	}
+	if serverName == "" {
+		return net.ParseIP(targetHost) != nil
 	}
 	return strings.EqualFold(serverName, targetHost)
 }

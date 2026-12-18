@@ -40,6 +40,7 @@ import (
 	"golang.org/x/image/draw"
 	_ "golang.org/x/image/webp"
 
+	"github.com/esu-rs/ace/internal/compaction"
 	"github.com/esu-rs/ace/internal/config"
 	"github.com/esu-rs/ace/internal/engine"
 	"github.com/esu-rs/ace/internal/hitl"
@@ -301,8 +302,12 @@ type App struct {
 	decisionSliders       map[string]*widget.Float
 	decisionEditors       map[string]*widget.Editor
 	activeApprovalCallID  string
+	activeApprovalPtr     *engine.ApprovalPrompt
+	submittedApprovalPtr  *engine.ApprovalPrompt
 	activeDecCallID       string
 	activeDecTitle        string
+	activeDecPtr          *hitl.DecisionCard
+	submittedDecPtr       *hitl.DecisionCard
 	lastScrolledPromptKey string
 
 	// Optional Finished comprehension quiz state.
@@ -385,8 +390,11 @@ func (a *App) markdownImage(dest string) MarkdownImage {
 
 // requestRedraw asks for a new frame. It is safe to call from any goroutine.
 func (a *App) requestRedraw() {
-	if a.redraw != nil {
-		a.redraw()
+	a.mu.Lock()
+	fn := a.redraw
+	a.mu.Unlock()
+	if fn != nil {
+		fn()
 	}
 }
 
@@ -417,7 +425,9 @@ func (a *App) runUIQueue() {
 // Run opens the foreground Gio window and pumps engine events until closed.
 func (a *App) Run(w *app.Window) error {
 	a.win = w
+	a.mu.Lock()
 	a.redraw = w.Invalidate
+	a.mu.Unlock()
 	a.picker = newFilePicker()
 
 	w.Option(
@@ -426,6 +436,19 @@ func (a *App) Run(w *app.Window) error {
 	)
 
 	events := a.eng.Subscribe()
+	defer a.eng.Unsubscribe(events)
+
+	// Re-snapshot after subscribing so no engine event emitted between NewApp
+	// and Run can be missed.
+	b, tel, appP, decP, tlsP := a.eng.Snapshot()
+	a.mu.Lock()
+	a.board = b
+	a.telemetry = tel
+	a.pendingApproval = appP
+	a.pendingDecision = decP
+	a.pendingTLS = tlsP
+	a.mu.Unlock()
+
 	stopPump := make(chan struct{})
 	defer close(stopPump)
 
@@ -435,7 +458,10 @@ func (a *App) Run(w *app.Window) error {
 		defer ticker.Stop()
 		for {
 			select {
-			case ev := <-events:
+			case ev, ok := <-events:
+				if !ok {
+					return
+				}
 				a.handleEngineEvent(ev)
 				w.Invalidate()
 			case <-ticker.C:
@@ -489,6 +515,7 @@ func (a *App) handleEngineEvent(ev engine.Event) {
 	switch ev.Kind {
 	case engine.EventTurnStarted:
 		a.lastErr = ""
+		a.linkErr = ""
 	case engine.EventError:
 		if ev.Err != nil {
 			a.lastErr = ev.Err.Error()
@@ -533,61 +560,58 @@ func (a *App) layoutRoot(gtx layout.Context) layout.Dimensions {
 	// Process "Jump to live" before laying out Left/Middle/Right panes so all
 	// three panes update consistently on the exact same frame.
 	if a.jumpLiveBtn.Clicked(gtx) && board != nil {
-		a.followLive = true
+		a.selectStep(board.ActiveTurnID, board.ActiveStepID, true)
 		a.middlePinnedBottom = true
 		a.middleWheelRemPx = 0
-		a.selectedTurnID = board.ActiveTurnID
-		a.selectedStepID = board.ActiveStepID
 		gtx.Execute(op.InvalidateCmd{})
 	}
 
 	if board != nil && (a.selectedStepID == "" || a.followLive) {
-		a.selectedTurnID = board.ActiveTurnID
-		a.selectedStepID = board.ActiveStepID
+		a.selectStep(board.ActiveTurnID, board.ActiveStepID, a.followLive)
 	} else if board != nil && len(board.Turns) > 0 && board.Step(a.selectedTurnID, a.selectedStepID) == nil {
 		// If a previously clicked placeholder/pending step was replaced in ApplyUpdate,
 		// snap cleanly back to the active live step rather than showing a blank state.
-		a.followLive = true
+		a.selectStep(board.ActiveTurnID, board.ActiveStepID, true)
 		a.middlePinnedBottom = true
 		a.middleWheelRemPx = 0
-		a.selectedTurnID = board.ActiveTurnID
-		a.selectedStepID = board.ActiveStepID
+	} else {
+		a.selectStep(a.selectedTurnID, a.selectedStepID, a.followLive)
 	}
 
-	if a.selectedTurnID != a.lastRenderedTurnID || a.selectedStepID != a.lastRenderedStepID {
-		if a.lastRenderedStepID != "" {
-			a.middleList.Position = layout.Position{}
-			a.rightList.Position = layout.Position{}
-			a.middleWheelRemPx = 0
-			a.lastMiddleScrollAt = time.Time{}
-			a.middlePinnedBottom = a.followLive
-		}
-		a.lastRenderedTurnID = a.selectedTurnID
-		a.lastRenderedStepID = a.selectedStepID
-	}
-
-	// Reset approval feedback editor whenever an approval prompt clears or changes CallID.
+	// Reset approval feedback editor whenever an approval prompt clears or changes presentation.
 	if appP == nil {
+		a.activeApprovalPtr = nil
+		a.submittedApprovalPtr = nil
 		if a.activeApprovalCallID != "" {
 			a.activeApprovalCallID = ""
 			a.approvalNoteEd.SetText("")
 		}
-	} else if appP.CallID != a.activeApprovalCallID {
+	} else if appP != a.activeApprovalPtr && appP != a.submittedApprovalPtr {
+		a.activeApprovalPtr = appP
+		a.submittedApprovalPtr = nil
 		a.activeApprovalCallID = appP.CallID
 		a.approvalNoteEd.SetText("")
 	}
 
-	// Clear stale decision drafts if a turn finished or was canceled while idle.
-	if decP == nil && !tel.Busy && (a.activeDecCallID != "" || len(a.decisionAnswers) > 0) {
-		a.resetDecisionDrafts()
+	// Clear stale decision drafts if a turn finished or was canceled while idle,
+	// and forget the active presentation pointer once the card clears so a
+	// subsequent presentation (even with a reused provider CallID) reconciles cleanly.
+	if decP == nil {
+		a.activeDecPtr = nil
+		a.submittedDecPtr = nil
+		if !tel.Busy && (a.activeDecCallID != "" || len(a.decisionAnswers) > 0) {
+			a.resetDecisionDrafts()
+		}
 	}
 
 	// Initialize or preserve decision draft cache. When a decision_prompt is
 	// re-presented with the same title after pre-decision Q&A ("Ask First"),
 	// keep the user's draft selections, sliders, editors, and rationale note,
 	// while filtering out obsolete questions/options and restoring embedded _visual_state.
-	if decP != nil && decP.CallID != a.activeDecCallID {
+	if decP != nil && decP != a.activeDecPtr && decP != a.submittedDecPtr {
 		preservingDraft := len(decP.QA) > 0 && ((a.activeDecTitle != "" && decP.Spec.Title == a.activeDecTitle) || len(a.decisionAnswers) > 0)
+		a.activeDecPtr = decP
+		a.submittedDecPtr = nil
 		a.activeDecCallID = decP.CallID
 		a.activeDecTitle = decP.Spec.Title
 		a.decisionAskEd.SetText("")
@@ -695,6 +719,25 @@ func (a *App) layoutRoot(gtx layout.Context) layout.Dimensions {
 	)
 }
 
+// selectStep switches the selected turn/step and resets Middle/Right scroll
+// state immediately so panes laid out later in the same frame render cleanly.
+func (a *App) selectStep(turnID int, stepID string, followLive bool) {
+	a.followLive = followLive
+	a.selectedTurnID = turnID
+	a.selectedStepID = stepID
+	if a.selectedTurnID != a.lastRenderedTurnID || a.selectedStepID != a.lastRenderedStepID {
+		if a.lastRenderedStepID != "" {
+			a.middleList.Position = layout.Position{}
+			a.rightList.Position = layout.Position{}
+			a.middleWheelRemPx = 0
+			a.lastMiddleScrollAt = time.Time{}
+			a.middlePinnedBottom = followLive
+		}
+		a.lastRenderedTurnID = a.selectedTurnID
+		a.lastRenderedStepID = a.selectedStepID
+	}
+}
+
 // --- LEFT PANE: Task Map / Timeline (grouped by request, always ending in Finished) ---
 
 func (a *App) layoutLeftPane(gtx layout.Context, board *hitl.Board) layout.Dimensions {
@@ -768,9 +811,7 @@ func (a *App) layoutTurnGroup(gtx layout.Context, board *hitl.Board, tb *hitl.Tu
 			clk := a.stepClick(key)
 			if clk.Clicked(gtx) {
 				if a.selectedTurnID != tb.TurnID || a.selectedStepID != t.ID {
-					a.selectedTurnID = tb.TurnID
-					a.selectedStepID = t.ID
-					a.followLive = (tb.TurnID == board.ActiveTurnID && t.ID == board.ActiveStepID)
+					a.selectStep(tb.TurnID, t.ID, tb.TurnID == board.ActiveTurnID && t.ID == board.ActiveStepID)
 					gtx.Execute(op.InvalidateCmd{})
 				}
 			}
@@ -968,15 +1009,23 @@ func (a *App) layoutMiddlePane(
 					})
 				}
 				if appP != nil {
-					p := *appP
-					activePromptKey = "app:" + p.CallID
+					p := appP
+					if p.CallSeq > 0 {
+						activePromptKey = fmt.Sprintf("app:%d", p.CallSeq)
+					} else {
+						activePromptKey = fmt.Sprintf("app:%s:%p", p.CallID, p)
+					}
 					blocks = append(blocks, func(gtx layout.Context) layout.Dimensions {
 						return a.layoutApprovalCard(gtx, p)
 					})
 				}
 				if decP != nil {
-					d := *decP
-					activePromptKey = "dec:" + d.CallID
+					d := decP
+					if d.CallSeq > 0 {
+						activePromptKey = fmt.Sprintf("dec:%d", d.CallSeq)
+					} else {
+						activePromptKey = fmt.Sprintf("dec:%s:%p", d.CallID, d)
+					}
 					blocks = append(blocks, func(gtx layout.Context) layout.Dimensions {
 						return a.layoutDecisionCard(gtx, d)
 					})
@@ -1078,20 +1127,25 @@ func (a *App) layoutSmoothMiddleList(gtx layout.Context, blocks []layout.Widget,
 	if now.IsZero() {
 		now = time.Now()
 	}
-	dt := 1.0 / 60.0
-	if !a.lastMiddleScrollAt.IsZero() {
-		if d := now.Sub(a.lastMiddleScrollAt).Seconds(); d > 0 {
-			if d > 0.05 {
-				dt = 0.05
-			} else {
-				dt = d
+	animating := false
+	stepDt := func() float64 {
+		animating = true
+		dt := 1.0 / 60.0
+		if !a.lastMiddleScrollAt.IsZero() {
+			if d := now.Sub(a.lastMiddleScrollAt).Seconds(); d > 0 {
+				if d > 0.05 {
+					dt = 0.05
+				} else {
+					dt = d
+				}
 			}
 		}
+		a.lastMiddleScrollAt = now
+		return dt
 	}
-	a.lastMiddleScrollAt = now
 
 	if math.Abs(a.middleWheelRemPx) >= 0.5 {
-		alpha := 1.0 - math.Exp(-24.0*dt)
+		alpha := 1.0 - math.Exp(-24.0*stepDt())
 		step := a.middleWheelRemPx * alpha
 		if math.Abs(a.middleWheelRemPx) < 2.0 {
 			step = a.middleWheelRemPx
@@ -1128,6 +1182,9 @@ func (a *App) layoutSmoothMiddleList(gtx layout.Context, blocks []layout.Widget,
 		}
 		if math.Abs(a.middleWheelRemPx) >= 0.5 {
 			gtx.Execute(op.InvalidateCmd{})
+		} else {
+			a.middleWheelRemPx = 0
+			animating = false
 		}
 	} else {
 		a.middleWheelRemPx = 0
@@ -1152,7 +1209,7 @@ func (a *App) layoutSmoothMiddleList(gtx layout.Context, blocks []layout.Widget,
 				remPx += remItems * avgH
 			}
 			if remPx > 0 {
-				alpha := 1.0 - math.Exp(-18.0*dt)
+				alpha := 1.0 - math.Exp(-18.0*stepDt())
 				step := int(math.Ceil(float64(remPx) * alpha))
 				minStep := gtx.Dp(unit.Dp(2))
 				if minStep < 2 {
@@ -1168,6 +1225,9 @@ func (a *App) layoutSmoothMiddleList(gtx layout.Context, blocks []layout.Widget,
 				gtx.Execute(op.InvalidateCmd{})
 			}
 		}
+	}
+	if !animating {
+		a.lastMiddleScrollAt = time.Time{}
 	}
 
 	preFirst := a.middleList.Position.First
@@ -1349,18 +1409,17 @@ func (a *App) layoutNarrationBlock(gtx layout.Context, nk narrationKey, n hitl.N
 	key := nk.String()
 	if n.Kind == "reasoning" {
 		clk := a.reasonToggleClick(nk)
-		// Expansion state is remembered together with the trace's leading text.
-		// Streaming only appends to a trace, so the anchor stays a prefix of it;
-		// if the step's items are renumbered (work from a replaced placeholder
-		// step is prepended and existing Orders shift), a different trace that
-		// inherits this key fails the prefix check and stays collapsed instead
-		// of opening unexpectedly.
+		// Expansion state is remembered together with the trace's leading
+		// non-whitespace text so formatting changes on EventItemDone (trimming
+		// leading whitespace or joining summary parts with blank lines) keep an
+		// open trace expanded, while a different trace that inherits this key
+		// after step migration stays collapsed.
 		anchor, wasExpanded := a.reasonExpanded[nk]
-		expanded := wasExpanded && strings.HasPrefix(n.Text, anchor)
+		expanded := wasExpanded && matchesReasoningAnchor(n.Text, anchor)
 		if clk.Clicked(gtx) {
 			expanded = !expanded
 			if expanded {
-				a.reasonExpanded[nk] = truncateUTF8(n.Text, reasoningAnchorBytes)
+				a.reasonExpanded[nk] = reasoningAnchor(n.Text)
 			} else {
 				delete(a.reasonExpanded, nk)
 			}
@@ -1630,10 +1689,7 @@ func (a *App) toolOutputRow(gtx layout.Context, key toolCardKey, tc hitl.ToolCar
 			}
 		}
 		if sv.previewBtn.Clicked(gtx) {
-			sv.active = false
-			sv.loading = false
-			sv.err = ""
-			sv.reqGen++ // Discard any page read still in flight.
+			sv.reset()
 		}
 	}
 
@@ -1762,15 +1818,17 @@ func (a *App) layoutTLSDowngradeCard(gtx layout.Context, p engine.TLSDowngradePr
 	})
 }
 
-func (a *App) layoutApprovalCard(gtx layout.Context, p engine.ApprovalPrompt) layout.Dimensions {
+func (a *App) layoutApprovalCard(gtx layout.Context, p *engine.ApprovalPrompt) layout.Dimensions {
 	if a.approveBtn.Clicked(gtx) {
 		note := a.approvalNoteEd.Text()
 		a.approvalNoteEd.SetText("")
+		a.submittedApprovalPtr = p
 		a.eng.ResolveApproval(p.CallID, true, note)
 	}
 	if a.denyBtn.Clicked(gtx) {
 		note := a.approvalNoteEd.Text()
 		a.approvalNoteEd.SetText("")
+		a.submittedApprovalPtr = p
 		a.eng.ResolveApproval(p.CallID, false, note)
 	}
 
@@ -1797,7 +1855,7 @@ func (a *App) layoutApprovalCard(gtx layout.Context, p engine.ApprovalPrompt) la
 			}),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				return fillRoundedCard(gtx, uiPalette.Card, uiPalette.Border, unit.Dp(6), unit.Dp(8), func(gtx layout.Context) layout.Dimensions {
-					lbl := material.Caption(a.th, approvalTargetText(p))
+					lbl := material.Caption(a.th, approvalTargetText(*p))
 					lbl.Font.Typeface = fonts.MonoTypeface
 					lbl.Color = uiPalette.Text
 					return lbl.Layout(gtx)
@@ -1906,19 +1964,24 @@ func needsVisibleEscape(r rune) bool {
 		unicode.In(r, unicode.Cf, unicode.Zs, unicode.Zl, unicode.Zp, unicode.Variation_Selector)
 }
 
-func (a *App) layoutDecisionCard(gtx layout.Context, d hitl.DecisionCard) layout.Dimensions {
+func (a *App) layoutDecisionCard(gtx layout.Context, d *hitl.DecisionCard) layout.Dimensions {
 	if a.decisionAskBtn.Clicked(gtx) {
 		q := strings.TrimSpace(a.decisionAskEd.Text())
 		if q != "" {
 			a.decisionAskEd.SetText("")
-			a.eng.AskDecisionClarification(d.CallID, q, a.collectDecisionAnswers(d))
+			a.eng.AskDecisionClarification(d.CallID, q, a.collectDecisionAnswers(*d))
 		}
 	}
 	if a.decisionSubBtn.Clicked(gtx) {
-		answers := a.collectDecisionAnswers(d)
+		answers := a.collectDecisionAnswers(*d)
 		note := a.decisionNoteEd.Text()
 		a.resetDecisionDrafts()
+		a.submittedDecPtr = d
 		a.eng.SubmitDecision(d.CallID, answers, note)
+	}
+	decKey := d.CallID
+	if d.CallSeq > 0 {
+		decKey = fmt.Sprintf("seq:%d", d.CallSeq)
 	}
 
 	return fillRoundedCard(gtx, uiPalette.CardAlt, uiPalette.Accent, unit.Dp(8), unit.Dp(14), func(gtx layout.Context) layout.Dimensions {
@@ -1926,7 +1989,7 @@ func (a *App) layoutDecisionCard(gtx layout.Context, d hitl.DecisionCard) layout
 		rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 			return layout.Flex{Axis: layout.Horizontal, Spacing: layout.SpaceBetween, Alignment: layout.Middle}.Layout(gtx,
 				layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-					lbl := material.Body1(a.th, d.Spec.Title)
+					lbl := material.Body1(a.th, escapeInvisibleRunes(d.Spec.Title))
 					lbl.Font.Weight = font.Bold
 					lbl.Color = uiPalette.Accent
 					return lbl.Layout(gtx)
@@ -1940,7 +2003,7 @@ func (a *App) layoutDecisionCard(gtx layout.Context, d hitl.DecisionCard) layout
 		if d.Spec.Context != "" {
 			rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				return layout.Inset{Top: unit.Dp(6), Bottom: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-					return a.layoutMarkdown(gtx, "decctx:"+d.CallID, d.Spec.Context, a.mdTheme(mdThemeOpts{
+					return a.layoutMarkdown(gtx, "decctx:"+decKey, escapeInvisibleRunes(d.Spec.Context), a.mdTheme(mdThemeOpts{
 						BaseSize:  unit.Sp(15.25),
 						TextColor: uiPalette.Text,
 						MutedCol:  uiPalette.TextMuted,
@@ -1953,7 +2016,7 @@ func (a *App) layoutDecisionCard(gtx layout.Context, d hitl.DecisionCard) layout
 		// Embedded interactive visual/tradeoff panel directly inside the decision card!
 		if d.Spec.Visual != nil {
 			vis := *d.Spec.Visual
-			scopeKey := decisionPanelScopeKey(d)
+			scopeKey := decisionPanelScopeKey(*d)
 			rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				return layout.Inset{Bottom: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 					return a.layoutVisualPanel(gtx, scopeKey, vis, true)
@@ -1970,7 +2033,7 @@ func (a *App) layoutDecisionCard(gtx layout.Context, d hitl.DecisionCard) layout
 						return fillRoundedCard(gtx, uiPalette.Card, uiPalette.Border, unit.Dp(6), unit.Dp(8), func(gtx layout.Context) layout.Dimensions {
 							var qaParts []layout.FlexChild
 							qaParts = append(qaParts, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								lbl := material.Caption(a.th, "You asked: "+pair.Question)
+								lbl := material.Caption(a.th, "You asked: "+escapeInvisibleRunes(pair.Question))
 								lbl.Font.Weight = font.SemiBold
 								lbl.Color = uiPalette.Text
 								return lbl.Layout(gtx)
@@ -1978,7 +2041,7 @@ func (a *App) layoutDecisionCard(gtx layout.Context, d hitl.DecisionCard) layout
 							if pair.Answer != "" {
 								qaParts = append(qaParts, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 									return layout.Inset{Top: unit.Dp(4)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-										return a.layoutMarkdown(gtx, fmt.Sprintf("decqa:%s:%d", d.CallID, qIdx), pair.Answer, a.mdTheme(mdThemeOpts{
+										return a.layoutMarkdown(gtx, fmt.Sprintf("decqa:%s:%d", decKey, qIdx), escapeInvisibleRunes(pair.Answer), a.mdTheme(mdThemeOpts{
 											BaseSize:  unit.Sp(14),
 											TextColor: uiPalette.TextMuted,
 											MutedCol:  uiPalette.TextMuted,
@@ -2052,7 +2115,7 @@ func (a *App) layoutDecisionCard(gtx layout.Context, d hitl.DecisionCard) layout
 func (a *App) layoutDecisionQuestion(gtx layout.Context, q hitl.DecisionQuestion) layout.Dimensions {
 	var rows []layout.FlexChild
 	rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-		lbl := material.Body2(a.th, q.Prompt)
+		lbl := material.Body2(a.th, escapeInvisibleRunes(q.Prompt))
 		lbl.Font.Weight = font.SemiBold
 		lbl.Color = uiPalette.Text
 		return layout.Inset{Bottom: unit.Dp(6)}.Layout(gtx, lbl.Layout)
@@ -2090,7 +2153,7 @@ func (a *App) layoutDecisionQuestion(gtx layout.Context, q hitl.DecisionQuestion
 										}),
 										layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
 										layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-											lbl := material.Body2(a.th, o.Label)
+											lbl := material.Body2(a.th, escapeInvisibleRunes(o.Label))
 											lbl.Font.Weight = font.SemiBold
 											lbl.Color = titleCol
 											return lbl.Layout(gtx)
@@ -2101,7 +2164,7 @@ func (a *App) layoutDecisionQuestion(gtx layout.Context, q hitl.DecisionQuestion
 									if o.Description == "" {
 										return layout.Dimensions{}
 									}
-									lbl := material.Caption(a.th, o.Description)
+									lbl := material.Caption(a.th, escapeInvisibleRunes(o.Description))
 									lbl.Color = uiPalette.TextMuted
 									return layout.Inset{Left: unit.Dp(22), Top: unit.Dp(2)}.Layout(gtx, lbl.Layout)
 								}),
@@ -2143,7 +2206,7 @@ func (a *App) layoutDecisionQuestion(gtx layout.Context, q hitl.DecisionQuestion
 										}),
 										layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
 										layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-											lbl := material.Body2(a.th, o.Label)
+											lbl := material.Body2(a.th, escapeInvisibleRunes(o.Label))
 											lbl.Font.Weight = font.SemiBold
 											lbl.Color = titleCol
 											return lbl.Layout(gtx)
@@ -2154,7 +2217,7 @@ func (a *App) layoutDecisionQuestion(gtx layout.Context, q hitl.DecisionQuestion
 									if o.Description == "" {
 										return layout.Dimensions{}
 									}
-									lbl := material.Caption(a.th, o.Description)
+									lbl := material.Caption(a.th, escapeInvisibleRunes(o.Description))
 									lbl.Color = uiPalette.TextMuted
 									return layout.Inset{Left: unit.Dp(22), Top: unit.Dp(2)}.Layout(gtx, lbl.Layout)
 								}),
@@ -2197,9 +2260,9 @@ func (a *App) layoutDecisionQuestion(gtx layout.Context, q hitl.DecisionQuestion
 		if !sl.Dragging() {
 			sl.Value = norm
 		}
-		valText := formatFloatTrim(cur)
+		valText := hitl.FormatNumber(cur)
 		if q.Unit != "" {
-			valText += " " + q.Unit
+			valText += " " + escapeInvisibleRunes(q.Unit)
 		}
 		rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 			lbl := material.Caption(a.th, valText)
@@ -2219,7 +2282,7 @@ func (a *App) layoutDecisionQuestion(gtx layout.Context, q hitl.DecisionQuestion
 		ed := a.decisionEditor(q.ID, initTxt)
 		rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 			dims := fillRoundedCard(gtx, uiPalette.Card, uiPalette.Border, unit.Dp(6), unit.Dp(6), func(gtx layout.Context) layout.Dimensions {
-				e := material.Editor(a.th, ed, q.Placeholder)
+				e := material.Editor(a.th, ed, escapeInvisibleRunes(q.Placeholder))
 				e.Color = uiPalette.Text
 				e.HintColor = uiPalette.TextMuted
 				return e.Layout(gtx)
@@ -2239,6 +2302,7 @@ func (a *App) layoutDecisionQuestion(gtx layout.Context, q hitl.DecisionQuestion
 func (a *App) resetDecisionDrafts() {
 	a.activeDecCallID = ""
 	a.activeDecTitle = ""
+	a.activeDecPtr = nil
 	a.decisionAnswers = make(map[string]any)
 	a.decisionClicks = make(map[decisionOptionKey]*widget.Clickable)
 	a.decisionSliders = make(map[string]*widget.Float)
@@ -2433,14 +2497,84 @@ func (a *App) isBlockingEditorFocused(gtx layout.Context) bool {
 
 func (a *App) layoutSubmittedDecisionSummary(gtx layout.Context, d hitl.DecisionCard) layout.Dimensions {
 	return fillRoundedCard(gtx, uiPalette.GoodBg, uiPalette.Good, unit.Dp(6), unit.Dp(8), func(gtx layout.Context) layout.Dimensions {
-		msg := fmt.Sprintf("Decision committed: %s — %v", d.Spec.Title, d.Answers)
+		msg := "Decision committed: " + d.Spec.Title
+		if summary := formatSubmittedDecisionAnswers(d.Spec, d.Answers); summary != "" {
+			msg += " — " + summary
+		}
 		if d.Note != "" {
 			msg += " (Note: " + d.Note + ")"
 		}
-		lbl := material.Caption(a.th, msg)
+		lbl := material.Caption(a.th, escapeInvisibleRunes(msg))
 		lbl.Color = uiPalette.Good
 		return lbl.Layout(gtx)
 	})
+}
+
+func formatSubmittedDecisionAnswers(spec hitl.DecisionSpec, answers map[string]any) string {
+	var parts []string
+	seen := make(map[string]bool, len(spec.Questions))
+	for _, q := range spec.Questions {
+		v, ok := answers[q.ID]
+		if !ok {
+			continue
+		}
+		seen[q.ID] = true
+		parts = append(parts, fmt.Sprintf("%s: %s", q.Prompt, formatDecisionAnswerValue(q, v)))
+	}
+	var extraKeys []string
+	for k := range answers {
+		if k == "_visual_state" || seen[k] {
+			continue
+		}
+		extraKeys = append(extraKeys, k)
+	}
+	sort.Strings(extraKeys)
+	for _, k := range extraKeys {
+		parts = append(parts, fmt.Sprintf("%s: %v", k, answers[k]))
+	}
+	return strings.Join(parts, "; ")
+}
+
+func formatDecisionAnswerValue(q hitl.DecisionQuestion, v any) string {
+	labelFor := func(id string) string {
+		for _, o := range q.Options {
+			if o.ID == id {
+				return o.Label
+			}
+		}
+		return id
+	}
+	switch x := v.(type) {
+	case string:
+		if len(q.Options) > 0 {
+			return labelFor(x)
+		}
+		return x
+	case []string:
+		out := make([]string, len(x))
+		for i, id := range x {
+			out[i] = labelFor(id)
+		}
+		return strings.Join(out, ", ")
+	case []any:
+		out := make([]string, 0, len(x))
+		for _, el := range x {
+			if s, ok := el.(string); ok {
+				out = append(out, labelFor(s))
+			} else {
+				out = append(out, fmt.Sprint(el))
+			}
+		}
+		return strings.Join(out, ", ")
+	case float64:
+		s := hitl.FormatNumber(x)
+		if q.Unit != "" {
+			s += " " + q.Unit
+		}
+		return s
+	default:
+		return fmt.Sprint(x)
+	}
 }
 
 func (a *App) layoutFinishedSummary(gtx layout.Context, turnID int, summary string) layout.Dimensions {
@@ -2901,11 +3035,14 @@ func (a *App) loadAttachmentFromPath(path string) (session.ContentPart, error) {
 	if err != nil {
 		return session.ContentPart{}, err
 	}
-	check := func(info os.FileInfo) error {
+	checkPath := func(info os.FileInfo) error {
 		if a.eng == nil {
 			return nil
 		}
-		return a.eng.ValidateAttachmentFile(abs, info)
+		if info != nil && (info.IsDir() || !info.Mode().IsRegular()) {
+			return errors.New("selected attachment must be a regular file")
+		}
+		return a.eng.ValidateAttachmentFile(abs, nil)
 	}
 	info, err := os.Stat(abs)
 	if err != nil {
@@ -2913,17 +3050,17 @@ func (a *App) loadAttachmentFromPath(path string) (session.ContentPart, error) {
 	}
 	if info.Mode().IsRegular() && info.Size() > maxComposerAttachByte {
 		// Too large to send as an image, so it can only be a path reference.
-		if err := check(info); err != nil {
+		if err := checkPath(info); err != nil {
 			return session.ContentPart{}, err
 		}
 		return engine.ComposerAttachmentPart(abs, nil), nil
 	}
-	f, _, err := openVerifiedRegularFile(abs, maxComposerAttachByte, check)
+	f, opened, err := openVerifiedRegularFile(abs, maxComposerAttachByte, checkPath)
 	if err != nil {
 		if errors.Is(err, errFileTooLarge) {
 			// File grew past 20 MB between the pre-stat and open: attach as a path reference.
 			if info2, statErr := os.Stat(abs); statErr == nil && info2.Mode().IsRegular() {
-				if err := check(info2); err != nil {
+				if err := checkPath(info2); err != nil {
 					return session.ContentPart{}, err
 				}
 				return engine.ComposerAttachmentPart(abs, nil), nil
@@ -2932,6 +3069,11 @@ func (a *App) loadAttachmentFromPath(path string) (session.ContentPart, error) {
 		return session.ContentPart{}, err
 	}
 	defer f.Close()
+	if a.eng != nil {
+		if err := a.eng.ValidateAttachmentOpenFile(abs, f, opened); err != nil {
+			return session.ContentPart{}, err
+		}
+	}
 	raw, err := io.ReadAll(io.LimitReader(f, maxComposerAttachByte+1))
 	if err != nil {
 		return session.ContentPart{}, fmt.Errorf("read file: %w", err)
@@ -3232,7 +3374,11 @@ func (a *App) layoutBottomBar(gtx layout.Context, tel engine.Telemetry, hasHisto
 	if tel.TokensPerSec >= 0.5 {
 		tpsText = fmt.Sprintf("%d TPS", int(math.Round(tel.TokensPerSec)))
 	}
-	ctxText := fmt.Sprintf("Ctx %s / 400k", formatDecimalK(tel.CurrentInputTokens))
+	ctxLimit := tel.AutoCompactThreshold
+	if ctxLimit <= 0 {
+		ctxLimit = compaction.AutoCompactThreshold
+	}
+	ctxText := fmt.Sprintf("Ctx %s / %s", formatDecimalK(tel.CurrentInputTokens), formatThresholdK(ctxLimit))
 	costText := fmt.Sprintf("$%.4f", tel.TotalCostUSD)
 	modelTime := fmt.Sprintf("Model %s (rev %s)", formatDur(tel.MainModelTime+tel.ReviewerModelTime), formatDur(tel.ReviewerModelTime))
 	wallTime := fmt.Sprintf("Wall %s", formatDur(tel.WallClockTime))
@@ -3529,9 +3675,8 @@ func (a *App) checkLocalImage(dest string, ref *localImageRef) {
 }
 
 // statLocalImage resolves dest and returns the identity of the file version
-// it names after the harness guard and regular-file checks. The harness
-// guard walks the whole harness directory (to find hard links), so it is
-// skipped when the file is still the version knownKey and knownInfo describe:
+// it names after the harness guard and regular-file checks. It skips repeating
+// the guard when the file is still the version knownKey and knownInfo describe:
 // the same file at the same resolved path, unmodified since it was validated.
 func statLocalImage(dest, workspaceDir, harnessDir string, knownKey localImageKey, knownInfo os.FileInfo) (localImageKey, os.FileInfo, error) {
 	p, err := resolveLocalImagePath(dest, workspaceDir)
@@ -3567,12 +3712,12 @@ func statLocalImage(dest, workspaceDir, harnessDir string, knownKey localImageKe
 }
 
 // loadLocalPreview reads and decodes the file version identified by key. It
-// repeats the harness guard against the pre-open stat, so a hard link to a
-// harness file swapped in after statLocalImage is still caught, and verifies
-// that the opened handle is that file.
+// repeats the harness guard before opening and verifies the opened file handle
+// via config.ReferencesHarnessOpenFile so a hardlink or TOCTOU swap after
+// statLocalImage is caught without walking ~/.ace_harness for normal files.
 func loadLocalPreview(key localImageKey, harnessDir string) decodedPreview {
-	f, _, err := openVerifiedRegularFile(key.path, maxLocalImageBytes, func(info os.FileInfo) error {
-		if config.IsInsideHarnessDir(harnessDir, key.path) || config.ReferencesHarnessFile(harnessDir, info) {
+	f, opened, err := openVerifiedRegularFile(key.path, maxLocalImageBytes, func(_ os.FileInfo) error {
+		if config.IsInsideHarnessDir(harnessDir, key.path) {
 			return errHarnessImage
 		}
 		return nil
@@ -3581,6 +3726,9 @@ func loadLocalPreview(key localImageKey, harnessDir string) decodedPreview {
 		return decodedPreview{err: err}
 	}
 	defer f.Close()
+	if config.ReferencesHarnessOpenFile(harnessDir, f, opened) {
+		return decodedPreview{err: errHarnessImage}
+	}
 	raw, err := io.ReadAll(io.LimitReader(f, maxLocalImageBytes+1))
 	if err != nil {
 		return decodedPreview{err: fmt.Errorf("read image: %w", err)}
@@ -3790,6 +3938,23 @@ func (a *App) openLink(rawURL string) {
 
 // --- Spilled-log paging ---
 
+// reset returns the spill view to preview mode, clears any loaded page state,
+// and invalidates any in-flight page read.
+func (sv *spillViewState) reset() {
+	sv.active = false
+	sv.loading = false
+	sv.reqGen++ // Discard any page read still in flight.
+	sv.text = ""
+	sv.startLine = 0
+	sv.endLine = 0
+	sv.totalLines = 0
+	sv.totalBytes = 0
+	sv.hasMore = false
+	sv.err = ""
+	sv.pageStarts = nil
+	sv.next = spillPos{}
+}
+
 // requestSpillPage loads a page of tc's spilled log on a background
 // goroutine. The log is identified by the card's call seq when it has one
 // (call IDs can repeat across turns) and by its call ID otherwise. nav
@@ -3814,7 +3979,15 @@ func (a *App) requestSpillPage(sv *spillViewState, tc hitl.ToolCard, nav spillNa
 	sv.active = true
 	sv.loading = true
 	if nav == spillFirst {
+		sv.text = ""
+		sv.startLine = 0
+		sv.endLine = 0
+		sv.totalLines = 0
+		sv.totalBytes = 0
+		sv.hasMore = false
 		sv.err = ""
+		sv.pageStarts = nil
+		sv.next = spillPos{}
 	}
 	eng := a.eng
 	callSeq, callID := tc.CallSeq, tc.CallID
@@ -3856,85 +4029,29 @@ func (sv *spillViewState) applyPage(gen uint64, nav spillNav, start spillPos, re
 
 // --- Widget state accessors & formatters ---
 
-func (a *App) attachDelClick(id uint64) *widget.Clickable {
-	if c, ok := a.attachDelClicks[id]; ok {
-		return c
+func getOrInit[K comparable, V any](m map[K]*V, key K) *V {
+	if v, ok := m[key]; ok {
+		return v
 	}
-	c := &widget.Clickable{}
-	a.attachDelClicks[id] = c
-	return c
+	v := new(V)
+	m[key] = v
+	return v
 }
 
-func (a *App) stepClick(k string) *widget.Clickable {
-	if c, ok := a.stepClicks[k]; ok {
-		return c
-	}
-	c := &widget.Clickable{}
-	a.stepClicks[k] = c
-	return c
+func (a *App) attachDelClick(id uint64) *widget.Clickable         { return getOrInit(a.attachDelClicks, id) }
+func (a *App) stepClick(k string) *widget.Clickable               { return getOrInit(a.stepClicks, k) }
+func (a *App) turnClick(turnID int) *widget.Clickable             { return getOrInit(a.turnClicks, turnID) }
+func (a *App) toolClick(key toolCardKey) *widget.Clickable        { return getOrInit(a.toolToggleClick, key) }
+func (a *App) spillView(key toolCardKey) *spillViewState          { return getOrInit(a.toolSpillViews, key) }
+func (a *App) reasonToggleClick(k narrationKey) *widget.Clickable { return getOrInit(a.reasonClick, k) }
+func (a *App) copyClick(key string) *widget.Clickable             { return getOrInit(a.copyClicks, key) }
+func (a *App) selectable(key string) *widget.Selectable           { return getOrInit(a.selectables, key) }
+func (a *App) decisionClick(k decisionOptionKey) *widget.Clickable {
+	return getOrInit(a.decisionClicks, k)
 }
-
-func (a *App) turnClick(turnID int) *widget.Clickable {
-	if c, ok := a.turnClicks[turnID]; ok {
-		return c
-	}
-	c := &widget.Clickable{}
-	a.turnClicks[turnID] = c
-	return c
-}
-
-func (a *App) toolClick(key toolCardKey) *widget.Clickable {
-	if c, ok := a.toolToggleClick[key]; ok {
-		return c
-	}
-	c := &widget.Clickable{}
-	a.toolToggleClick[key] = c
-	return c
-}
-
-func (a *App) spillView(key toolCardKey) *spillViewState {
-	if s, ok := a.toolSpillViews[key]; ok {
-		return s
-	}
-	s := &spillViewState{}
-	a.toolSpillViews[key] = s
-	return s
-}
-
-func (a *App) reasonToggleClick(key narrationKey) *widget.Clickable {
-	if c, ok := a.reasonClick[key]; ok {
-		return c
-	}
-	c := &widget.Clickable{}
-	a.reasonClick[key] = c
-	return c
-}
-
-func (a *App) copyClick(key string) *widget.Clickable {
-	if c, ok := a.copyClicks[key]; ok {
-		return c
-	}
-	c := &widget.Clickable{}
-	a.copyClicks[key] = c
-	return c
-}
-
-func (a *App) selectable(key string) *widget.Selectable {
-	if s, ok := a.selectables[key]; ok {
-		return s
-	}
-	s := &widget.Selectable{}
-	a.selectables[key] = s
-	return s
-}
-
-func (a *App) decisionClick(key decisionOptionKey) *widget.Clickable {
-	if c, ok := a.decisionClicks[key]; ok {
-		return c
-	}
-	c := &widget.Clickable{}
-	a.decisionClicks[key] = c
-	return c
+func (a *App) quizToggle(turnID int) *widget.Clickable { return getOrInit(a.quizToggleBtn, turnID) }
+func (a *App) quizOptClick(key quizOptionKey) *widget.Clickable {
+	return getOrInit(a.quizOptClicks, key)
 }
 
 func (a *App) decisionSlider(key string, initial float32) *widget.Float {
@@ -3958,27 +4075,19 @@ func (a *App) decisionEditor(key, initial string) *widget.Editor {
 	return ed
 }
 
-func (a *App) quizToggle(turnID int) *widget.Clickable {
-	if c, ok := a.quizToggleBtn[turnID]; ok {
-		return c
-	}
-	c := &widget.Clickable{}
-	a.quizToggleBtn[turnID] = c
-	return c
-}
-
-func (a *App) quizOptClick(key quizOptionKey) *widget.Clickable {
-	if c, ok := a.quizOptClicks[key]; ok {
-		return c
-	}
-	c := &widget.Clickable{}
-	a.quizOptClicks[key] = c
-	return c
-}
-
 func formatDecimalK(tokens int) string {
 	if tokens < 1000 {
 		return fmt.Sprintf("%d", tokens)
+	}
+	return fmt.Sprintf("%.1fk", float64(tokens)/1000.0)
+}
+
+func formatThresholdK(tokens int) string {
+	if tokens < 1000 {
+		return fmt.Sprintf("%d", tokens)
+	}
+	if tokens%1000 == 0 {
+		return fmt.Sprintf("%dk", tokens/1000)
 	}
 	return fmt.Sprintf("%.1fk", float64(tokens)/1000.0)
 }
@@ -4009,15 +4118,42 @@ func truncateRunes(s string, max int) string {
 	return string(r[:max]) + "..."
 }
 
-// truncateUTF8 returns the longest prefix of s that is at most maxBytes long
-// and does not split a UTF-8 sequence.
-func truncateUTF8(s string, maxBytes int) string {
-	if len(s) <= maxBytes {
-		return s
+// reasoningAnchor returns up to reasoningAnchorBytes of the leading
+// non-whitespace runes of s, so EventItemDone whitespace reformatting does not
+// invalidate an expanded reasoning trace's identity.
+func reasoningAnchor(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if unicode.IsSpace(r) {
+			continue
+		}
+		if b.Len()+utf8.RuneLen(r) > reasoningAnchorBytes {
+			break
+		}
+		b.WriteRune(r)
 	}
-	cut := maxBytes
-	for cut > 0 && !utf8.RuneStart(s[cut]) {
-		cut--
+	return b.String()
+}
+
+// matchesReasoningAnchor reports whether the leading non-whitespace runes of
+// text match anchor (as produced by reasoningAnchor).
+func matchesReasoningAnchor(text, anchor string) bool {
+	if anchor == "" {
+		return strings.TrimSpace(text) == ""
 	}
-	return s[:cut]
+	pos := 0
+	for _, r := range text {
+		if unicode.IsSpace(r) {
+			continue
+		}
+		ar, sz := utf8.DecodeRuneInString(anchor[pos:])
+		if r != ar {
+			return false
+		}
+		pos += sz
+		if pos >= len(anchor) {
+			return true
+		}
+	}
+	return false
 }

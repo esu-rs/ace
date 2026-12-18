@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	_ "golang.org/x/image/webp" // registers WebP for DetectImage
 
@@ -56,16 +57,19 @@ type tpsSample struct {
 // reordering races) while coalescing replaceable snapshot/telemetry updates
 // under backpressure and never dropping critical lifecycle or blocking-gate events.
 type eventSubscriber struct {
-	mu    sync.Mutex
-	cond  *sync.Cond
-	queue []Event
-	outCh chan Event
+	mu     sync.Mutex
+	cond   *sync.Cond
+	queue  []Event
+	outCh  chan Event
+	closed bool
+	done   chan struct{}
 }
 
 func newEventSubscriber() *eventSubscriber {
 	s := &eventSubscriber{
 		queue: make([]Event, 0, subscriberSoftQueueCap),
 		outCh: make(chan Event, subscriberSoftQueueCap),
+		done:  make(chan struct{}),
 	}
 	s.cond = sync.NewCond(&s.mu)
 	go s.pump()
@@ -74,6 +78,10 @@ func newEventSubscriber() *eventSubscriber {
 
 func (s *eventSubscriber) enqueue(ev Event) {
 	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
 	if len(s.queue) >= subscriberSoftQueueCap {
 		// First try to evict/coalesce an older replaceable Snapshot or Telemetry event.
 		evicted := false
@@ -108,18 +116,38 @@ func (s *eventSubscriber) enqueue(ev Event) {
 	s.mu.Unlock()
 }
 
+func (s *eventSubscriber) close() {
+	s.mu.Lock()
+	if !s.closed {
+		s.closed = true
+		close(s.done)
+		s.cond.Broadcast()
+	}
+	s.mu.Unlock()
+}
+
 func (s *eventSubscriber) pump() {
+	defer close(s.outCh)
 	for {
 		s.mu.Lock()
-		for len(s.queue) == 0 {
+		for len(s.queue) == 0 && !s.closed {
 			s.cond.Wait()
+		}
+		if s.closed {
+			s.queue = nil
+			s.mu.Unlock()
+			return
 		}
 		ev := s.queue[0]
 		s.queue[0] = Event{}
 		s.queue = s.queue[1:]
 		s.mu.Unlock()
 
-		s.outCh <- ev
+		select {
+		case s.outCh <- ev:
+		case <-s.done:
+			return
+		}
 	}
 }
 
@@ -165,7 +193,6 @@ type clarifyBookmark struct {
 	TurnID       int
 	StepID       string
 	CardCallID   string
-	CardTitle    string
 	WatermarkSeq int64
 }
 
@@ -387,12 +414,49 @@ func restoreBoardFromStore(store *session.Store) (*hitl.Board, int) {
 }
 
 // Subscribe returns a buffered event channel receiving state updates in strict FIFO order.
+// Call Unsubscribe when done (or Shutdown the engine) to release the subscriber goroutine.
 func (e *Engine) Subscribe() <-chan Event {
-	sub := newEventSubscriber()
 	e.mu.Lock()
+	if e.shuttingDown && !e.busy {
+		e.mu.Unlock()
+		ch := make(chan Event)
+		close(ch)
+		return ch
+	}
+	sub := newEventSubscriber()
 	e.subscribers = append(e.subscribers, sub)
 	e.mu.Unlock()
 	return sub.outCh
+}
+
+// Unsubscribe detaches a channel returned by Subscribe and terminates its pump goroutine.
+func (e *Engine) Unsubscribe(ch <-chan Event) {
+	if ch == nil {
+		return
+	}
+	var target *eventSubscriber
+	e.mu.Lock()
+	for i, sub := range e.subscribers {
+		if sub.outCh == ch {
+			target = sub
+			e.subscribers = append(e.subscribers[:i], e.subscribers[i+1:]...)
+			break
+		}
+	}
+	e.mu.Unlock()
+	if target != nil {
+		target.close()
+	}
+}
+
+func (e *Engine) closeSubscribers() {
+	e.mu.Lock()
+	subs := e.subscribers
+	e.subscribers = nil
+	e.mu.Unlock()
+	for _, sub := range subs {
+		sub.close()
+	}
 }
 
 // Snapshot returns deep copies of the current board and telemetry.
@@ -496,12 +560,16 @@ func (e *Engine) launchReservedTurn(ctx context.Context, cancel context.CancelFu
 		e.steering = nil
 		e.telemetry.SteeringQueued = 0
 		lastTurn := e.turnCounter
+		shuttingDown := e.shuttingDown
 		e.mu.Unlock()
-		close(idleCh)
 		if dropped > 0 {
 			e.appendNotice(lastTurn, fmt.Sprintf("Could not save your message to the session log, so it was not sent; %d message(s) queued after it were discarded too.", dropped))
 		}
 		e.emitTelemetry()
+		if shuttingDown {
+			e.closeSubscribers()
+		}
+		close(idleCh)
 		return fmt.Errorf("save message to session log: %w", err)
 	}
 
@@ -704,6 +772,13 @@ func (e *Engine) HarnessDir() string {
 // symlinks, junctions, and hardlinks) and regular-file checks for user-picked
 // composer attachments in the GUI.
 func (e *Engine) ValidateAttachmentFile(rawPath string, info os.FileInfo) error {
+	return e.ValidateAttachmentOpenFile(rawPath, nil, info)
+}
+
+// ValidateAttachmentOpenFile enforces the protected ~/.ace_harness boundary
+// using an already-opened *os.File when available so single-link local files
+// skip walking ~/.ace_harness without losing TOCTOU or hardlink protection.
+func (e *Engine) ValidateAttachmentOpenFile(rawPath string, f *os.File, info os.FileInfo) error {
 	if p := strings.TrimSpace(rawPath); p != "" {
 		canonical, realTarget, err := resolveWorkspacePath(e.cfg.WorkspaceDir, p)
 		if err != nil {
@@ -713,9 +788,16 @@ func (e *Engine) ValidateAttachmentFile(rawPath string, info os.FileInfo) error 
 			return errors.New("access to protected ~/.ace_harness directory is prohibited")
 		}
 	}
-	if info != nil {
-		if config.ReferencesHarnessFile(e.cfg.HarnessDir, info) {
+	if info != nil || f != nil {
+		if config.ReferencesHarnessOpenFile(e.cfg.HarnessDir, f, info) {
 			return errors.New("access to protected ~/.ace_harness file is prohibited")
+		}
+		if info == nil && f != nil {
+			var err error
+			info, err = f.Stat()
+			if err != nil {
+				return err
+			}
 		}
 		if info.IsDir() || !info.Mode().IsRegular() {
 			return errors.New("selected attachment must be a regular file")
@@ -736,16 +818,20 @@ func (e *Engine) Cancel() {
 }
 
 // Shutdown cancels active work, prevents new or queued turns from launching,
-// and drops any queued messages so WaitIdle settles cleanly on process exit.
+// drops any queued messages, and closes event subscribers once idle.
 func (e *Engine) Shutdown() {
 	e.mu.Lock()
 	e.shuttingDown = true
 	e.steering = nil
 	e.telemetry.SteeringQueued = 0
 	cancel := e.turnCancel
+	idle := !e.busy
 	e.mu.Unlock()
 	if cancel != nil {
 		cancel()
+	}
+	if idle {
+		e.closeSubscribers()
 	}
 }
 
@@ -1142,9 +1228,11 @@ func (e *Engine) streamModelStepWithTLS(ctx context.Context, turnID int) ([]sess
 					uCopy := *ev.Usage
 					stepUsage = &uCopy
 					e.recordMainUsage(*ev.Usage)
-					e.mu.Lock()
-					e.telemetry.CurrentInputTokens = ev.Usage.InputTokens
-					e.mu.Unlock()
+					if ev.Usage.InputTokens > 0 {
+						e.mu.Lock()
+						e.telemetry.CurrentInputTokens = ev.Usage.InputTokens
+						e.mu.Unlock()
+					}
 					e.emitTelemetry()
 				}
 				if ev.Type == provider.EventIncomplete {
@@ -1217,7 +1305,7 @@ func (e *Engine) executeToolCall(ctx context.Context, turnID int, call pendingCa
 	case "present_visual":
 		res = e.runPresentVisual(turnID, call)
 	case "decision_prompt":
-		res, canceled = e.runDecisionPrompt(ctx, turnID, tc)
+		res, canceled = e.runDecisionPrompt(ctx, turnID, call)
 		if !canceled {
 			return res, toolStopBatch
 		}
@@ -1320,33 +1408,8 @@ func resolveWorkspacePath(workspaceDir, rawPath string) (canonical string, realP
 		}
 	}
 	canonical = filepath.Clean(p)
-	realPath = resolveSymlinksBestEffort(canonical)
+	realPath = config.ResolveRealPath(canonical)
 	return canonical, realPath, nil
-}
-
-func resolveSymlinksBestEffort(cleanPath string) string {
-	if resolved, err := filepath.EvalSymlinks(cleanPath); err == nil {
-		return filepath.Clean(resolved)
-	}
-	// Walk up existing ancestor components so a symlinked parent directory is
-	// still resolved even if the leaf does not exist yet.
-	cur := cleanPath
-	var tail []string
-	for {
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return cleanPath
-		}
-		tail = append(tail, filepath.Base(cur))
-		cur = parent
-		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
-			out := resolved
-			for i := len(tail) - 1; i >= 0; i-- {
-				out = filepath.Join(out, tail[i])
-			}
-			return filepath.Clean(out)
-		}
-	}
 }
 
 func isWindowsReservedDevice(stem string) bool {
@@ -1411,6 +1474,7 @@ func (e *Engine) runReviewedShell(ctx context.Context, turnID int, call pendingC
 	gate := e.gateWithReviewer(ctx, turnID, reviewer.Proposal{
 		ToolName:    "shell",
 		CallID:      tc.CallID,
+		CallSeq:     call.seq,
 		Command:     args.Command,
 		CWD:         cwd,
 		ResolvedCWD: realCWD,
@@ -1427,7 +1491,7 @@ func (e *Engine) runReviewedShell(ctx context.Context, turnID int, call pendingC
 	}
 
 	// Re-resolve symlinks right before execution to defeat post-approval TOCTOU swaps.
-	if e.isHarnessProtectedPath(cwd, resolveSymlinksBestEffort(cwd)) {
+	if e.isHarnessProtectedPath(cwd, config.ResolveRealPath(cwd)) {
 		return blockHarnessCWD()
 	}
 
@@ -1489,8 +1553,21 @@ func (e *Engine) isHarnessProtectedPath(paths ...string) bool {
 	if strings.TrimSpace(e.cfg.HarnessDir) == "" {
 		return false
 	}
-	for _, p := range paths {
-		if p != "" && config.IsInsideHarnessDir(e.cfg.HarnessDir, p) {
+	for i, p := range paths {
+		if p == "" {
+			continue
+		}
+		dup := false
+		for j := 0; j < i; j++ {
+			if paths[j] == p {
+				dup = true
+				break
+			}
+		}
+		if dup {
+			continue
+		}
+		if config.IsInsideHarnessDir(e.cfg.HarnessDir, p) {
 			return true
 		}
 	}
@@ -1561,15 +1638,12 @@ func (e *Engine) runReviewedViewAttachment(ctx context.Context, turnID int, call
 	}
 
 	// Stat before review to reject directories, FIFOs, pipes, and devices
-	// (which could block os.Open indefinitely) and hardlinks into
-	// ~/.ace_harness, and to pin the file's identity against a swap after
-	// approval.
+	// (which could block os.Open indefinitely) and to pin the file's identity
+	// against a swap after approval. Hardlinks and junctions were checked by
+	// isHarnessProtectedPath above and are re-verified on the open handle below.
 	preInfo, preErr := os.Stat(realTarget)
 	if preErr != nil {
 		return fail(fmt.Sprintf("error inspecting %q: %v", target, preErr))
-	}
-	if config.ReferencesHarnessFile(e.cfg.HarnessDir, preInfo) {
-		return block("A hardlink to a protected ~/.ace_harness file cannot be read.")
 	}
 	if !preInfo.Mode().IsRegular() {
 		return fail(fmt.Sprintf("%q is not a regular file", target))
@@ -1581,6 +1655,7 @@ func (e *Engine) runReviewedViewAttachment(ctx context.Context, turnID int, call
 	gate := e.gateWithReviewer(ctx, turnID, reviewer.Proposal{
 		ToolName:         "view_attachment",
 		CallID:           tc.CallID,
+		CallSeq:          call.seq,
 		FilePath:         target,
 		ResolvedFilePath: realTarget,
 		Detail:           detail,
@@ -1596,7 +1671,7 @@ func (e *Engine) runReviewedViewAttachment(ctx context.Context, turnID int, call
 
 	// Re-check the harness boundary, regular-file status, and identity on the
 	// opened file itself, defeating symlink, FIFO, or file swaps after approval.
-	postRealTarget := resolveSymlinksBestEffort(target)
+	postRealTarget := config.ResolveRealPath(target)
 	if e.isHarnessProtectedPath(target, postRealTarget) {
 		return block("The protected ~/.ace_harness directory cannot be read by view_attachment.")
 	}
@@ -1617,17 +1692,12 @@ func (e *Engine) runReviewedViewAttachment(ctx context.Context, turnID int, call
 		closeOnce.Do(func() { _ = f.Close() })
 	}
 	defer closeFile()
-	stopCancel := context.AfterFunc(ctx, closeFile)
-	defer stopCancel()
 
 	info, err := f.Stat()
 	if err != nil {
-		if ctx.Err() != nil {
-			return canceledResult()
-		}
 		return fail(fmt.Sprintf("error inspecting %q: %v", target, err))
 	}
-	if config.ReferencesHarnessFile(e.cfg.HarnessDir, info) {
+	if config.ReferencesHarnessOpenFile(e.cfg.HarnessDir, f, info) {
 		return block("A hardlink to a protected ~/.ace_harness file cannot be read.")
 	}
 	if !info.Mode().IsRegular() {
@@ -1646,6 +1716,12 @@ func (e *Engine) runReviewedViewAttachment(ctx context.Context, turnID int, call
 		return fail(fmt.Sprintf("%q is %d bytes, over the %d-byte limit", target, info.Size(), maxAttachmentBytes))
 	}
 
+	if ctx.Err() != nil {
+		return canceledResult()
+	}
+	stopCancel := context.AfterFunc(ctx, closeFile)
+	defer stopCancel()
+
 	raw, err := io.ReadAll(io.LimitReader(f, maxAttachmentBytes+1))
 	if err != nil {
 		if ctx.Err() != nil {
@@ -1662,7 +1738,7 @@ func (e *Engine) runReviewedViewAttachment(ctx context.Context, turnID int, call
 		if isPDFContent(raw) {
 			return fail(pdfViewGuidance)
 		}
-		return fail(fmt.Sprintf("%q is not a PNG, JPEG, GIF, or WebP image (checked by decoding its content, not its name). view_attachment shows images only; read text files with the shell tool.", target))
+		return fail(fmt.Sprintf("%q is not a PNG, JPEG, GIF, or WebP image (checked by inspecting its image header, not its name). view_attachment shows images only; read text files with the shell tool.", target))
 	}
 	name := filepath.Base(target)
 	part := session.ContentPart{
@@ -1694,35 +1770,108 @@ func (e *Engine) runReviewedViewAttachment(ctx context.Context, turnID int, call
 	}, false
 }
 
+func trimReviewerEntry(entry session.TopLevelEntry, maxBytes int) session.TopLevelEntry {
+	if maxBytes <= 0 || len(entry.Text) <= maxBytes {
+		return entry
+	}
+	const marker = "\n[... truncated for reviewer budget ...]\n"
+	if maxBytes <= len(marker)+16 {
+		end := maxBytes
+		for step := 0; end > 0 && step < utf8.UTFMax-1 && !utf8.RuneStart(entry.Text[end]); step++ {
+			end--
+		}
+		entry.Text = entry.Text[:end]
+		return entry
+	}
+	avail := maxBytes - len(marker)
+	headMax := avail / 2
+	tailMax := avail - headMax
+
+	headEnd := headMax
+	for step := 0; headEnd > 0 && step < utf8.UTFMax-1 && !utf8.RuneStart(entry.Text[headEnd]); step++ {
+		headEnd--
+	}
+	tailStart := len(entry.Text) - tailMax
+	for step := 0; tailStart < len(entry.Text) && step < utf8.UTFMax-1 && !utf8.RuneStart(entry.Text[tailStart]); step++ {
+		tailStart++
+	}
+	entry.Text = entry.Text[:headEnd] + marker + entry.Text[tailStart:]
+	return entry
+}
+
 func boundReviewerTranscript(top []session.TopLevelEntry) []session.TopLevelEntry {
 	totalBytes := 0
 	for _, entry := range top {
 		totalBytes += len(entry.Text)
 	}
-	if totalBytes <= maxReviewerTranscriptBytes || len(top) <= 2 {
+	if totalBytes <= maxReviewerTranscriptBytes {
 		return top
 	}
-	// Quantize prefix trimming in blocks of reviewerTrimBlockSize while keeping
-	// top[0] (the initial user goal) so reviewer prompt cache stays stable across
-	// dozens of calls even in marathon sessions.
+	if len(top) == 1 {
+		return []session.TopLevelEntry{trimReviewerEntry(top[0], maxReviewerTranscriptBytes)}
+	}
+	// Keep top[0] (the initial user goal, capped to at most half the budget so
+	// an oversized first paste cannot blind the reviewer to later turns) and as
+	// much of the recent suffix as fits. Quantize prefix trimming in blocks of
+	// reviewerTrimBlockSize so the reviewer prompt cache stays warm across
+	// dozens of calls in marathon sessions, without ever dropping entries from
+	// the current turn.
+	first := trimReviewerEntry(top[0], maxReviewerTranscriptBytes/2)
+	rem := maxReviewerTranscriptBytes - len(first.Text)
+
+	curTurnStart := len(top) - 1
+	if lastTurn := top[len(top)-1].TurnID; lastTurn > 0 {
+		for curTurnStart > 1 && top[curTurnStart-1].TurnID == lastTurn {
+			curTurnStart--
+		}
+	}
+
 	startIdx := 1
-	curBytes := len(top[0].Text)
+	used := 0
 	for i := len(top) - 1; i >= 1; i-- {
-		if curBytes+len(top[i].Text) > maxReviewerTranscriptBytes {
+		if used+len(top[i].Text) > rem {
 			startIdx = i + 1
 			break
 		}
-		curBytes += len(top[i].Text)
+		used += len(top[i].Text)
 	}
-	if startIdx > 1 {
-		quantized := ((startIdx - 1 + reviewerTrimBlockSize - 1) / reviewerTrimBlockSize) * reviewerTrimBlockSize
-		if 1+quantized < len(top) {
-			startIdx = 1 + quantized
+
+	if startIdx <= curTurnStart {
+		if startIdx > 1 {
+			quantized := ((startIdx - 1 + reviewerTrimBlockSize - 1) / reviewerTrimBlockSize) * reviewerTrimBlockSize
+			if 1+quantized <= curTurnStart {
+				startIdx = 1 + quantized
+			}
 		}
+		out := make([]session.TopLevelEntry, 0, 1+(len(top)-startIdx))
+		out = append(out, first)
+		out = append(out, top[startIdx:]...)
+		return out
 	}
-	out := make([]session.TopLevelEntry, 0, 1+(len(top)-startIdx))
-	out = append(out, top[0])
-	out = append(out, top[startIdx:]...)
+
+	// The current turn alone exceeded the remaining budget. Always retain the
+	// current turn's opening entry and newest entry (trimmed if needed), plus
+	// as many trailing current-turn entries as fit between them.
+	if curTurnStart == len(top)-1 {
+		return []session.TopLevelEntry{first, trimReviewerEntry(top[curTurnStart], rem)}
+	}
+	turnGoal := trimReviewerEntry(top[curTurnStart], rem/2)
+	tailBudget := rem - len(turnGoal.Text)
+	tailStart := curTurnStart + 1
+	tailUsed := 0
+	for i := len(top) - 1; i >= curTurnStart+1; i-- {
+		if tailUsed+len(top[i].Text) > tailBudget {
+			tailStart = i + 1
+			break
+		}
+		tailUsed += len(top[i].Text)
+	}
+	if tailStart >= len(top) {
+		return []session.TopLevelEntry{first, turnGoal, trimReviewerEntry(top[len(top)-1], tailBudget)}
+	}
+	out := make([]session.TopLevelEntry, 0, 2+(len(top)-tailStart))
+	out = append(out, first, turnGoal)
+	out = append(out, top[tailStart:]...)
 	return out
 }
 
@@ -1828,16 +1977,15 @@ func (e *Engine) gateWithReviewer(ctx context.Context, turnID int, prop reviewer
 			displayPath = fmt.Sprintf("%s (resolves to %s)", prop.FilePath, prop.ResolvedFilePath)
 		}
 		prompt := &ApprovalPrompt{
-			CallID:           prop.CallID,
-			ToolName:         prop.ToolName,
-			Command:          prop.Command,
-			CWD:              displayCWD,
-			ResolvedCWD:      prop.ResolvedCWD,
-			FilePath:         displayPath,
-			ResolvedFilePath: prop.ResolvedFilePath,
-			Reason:           dec.Reason,
-			SuggestedFix:     dec.SuggestedFix,
-			FailClosed:       dec.FailClosed,
+			CallID:       prop.CallID,
+			CallSeq:      prop.CallSeq,
+			ToolName:     prop.ToolName,
+			Command:      prop.Command,
+			CWD:          displayCWD,
+			FilePath:     displayPath,
+			Reason:       dec.Reason,
+			SuggestedFix: dec.SuggestedFix,
+			FailClosed:   dec.FailClosed,
 		}
 		reply, ok := e.awaitHumanApproval(ctx, prompt)
 		if !ok {
@@ -1954,15 +2102,34 @@ func (e *Engine) runAgentCompact(ctx context.Context, turnID int, tc session.Ite
 	}
 
 	if !committed {
+		tailNote := ""
+		if active := e.cfg.Store.ActiveSequencedItems(); len(active) > 0 {
+			if _, upToSeq, mErr := compaction.MaterializePlan(e.cfg.Store, plan); mErr == nil {
+				if lastSeq := active[len(active)-1].Seq; upToSeq < lastSeq {
+					firstUncompacted := upToSeq + 1
+					for _, si := range active {
+						if si.Seq > upToSeq {
+							firstUncompacted = si.Seq
+							break
+						}
+					}
+					if plan.KeepRecentTurns > 0 {
+						tailNote = fmt.Sprintf(" Note: seq %d..%d stayed uncompacted (keep_recent_turns=%d); lower keep_recent_turns or drop more spans.", firstUncompacted, lastSeq, plan.KeepRecentTurns)
+					} else {
+						tailNote = fmt.Sprintf(" Note: seq %d..%d stayed uncompacted (active response/tail); if that tail alone exceeds the target, finish this step so automatic compaction can compact the full session.", firstUncompacted, lastSeq)
+					}
+				}
+			}
+		}
 		if afterTokens < 0 {
 			return toolError(tc, fmt.Sprintf(
-				"Compaction not applied: the compacted context still exceeded the model's context window (above the %d-token target). Drop or summarize much more and call compact_context again.",
-				compaction.TargetMaxTokens,
+				"Compaction not applied: the compacted context still exceeded the model's context window (above the %d-token target). Drop or summarize much more and call compact_context again.%s",
+				compaction.TargetMaxTokens, tailNote,
 			)), false
 		}
 		return toolError(tc, fmt.Sprintf(
-			"Compaction not applied: the compacted context would be %d input tokens, over the %d-token target. Drop or summarize more spans and call compact_context again.",
-			afterTokens, compaction.TargetMaxTokens,
+			"Compaction not applied: the compacted context would be %d input tokens, over the %d-token target. Drop or summarize more spans and call compact_context again.%s",
+			afterTokens, compaction.TargetMaxTokens, tailNote,
 		)), false
 	}
 
@@ -2177,7 +2344,8 @@ func describeAnswer(q hitl.DecisionQuestion, v any) string {
 	}
 }
 
-func (e *Engine) runDecisionPrompt(ctx context.Context, turnID int, tc session.Item) (session.Item, bool) {
+func (e *Engine) runDecisionPrompt(ctx context.Context, turnID int, call pendingCall) (session.Item, bool) {
+	tc := call.item
 	var spec hitl.DecisionSpec
 	if err := decodeToolArgs(tc.Arguments, &spec); err != nil {
 		return toolError(tc, fmt.Sprintf("invalid decision_prompt arguments: %v", err)), false
@@ -2188,6 +2356,7 @@ func (e *Engine) runDecisionPrompt(ctx context.Context, turnID int, tc session.I
 
 	card := &hitl.DecisionCard{
 		CallID:  tc.CallID,
+		CallSeq: call.seq,
 		Spec:    spec,
 		Pending: true,
 	}
@@ -2218,7 +2387,11 @@ func (e *Engine) runDecisionPrompt(ctx context.Context, turnID int, tc session.I
 			}
 			for i := len(st.Decisions) - 1; i >= 0; i-- {
 				d := st.Decisions[i]
-				if !d.Submitted && (d.CallID == bm.CardCallID || d.Spec.Title == spec.Title) {
+				if d.Submitted {
+					continue
+				}
+				sameTopic := d.Spec.Title == spec.Title || sharesDecisionQuestionID(d.Spec, spec)
+				if sameTopic && (d.CallID == bm.CardCallID || d.Spec.Title == spec.Title) {
 					return i
 				}
 			}
@@ -2282,7 +2455,6 @@ func (e *Engine) runDecisionPrompt(ctx context.Context, turnID int, tc session.I
 			TurnID:       turnID,
 			StepID:       curStepID,
 			CardCallID:   tc.CallID,
-			CardTitle:    spec.Title,
 			WatermarkSeq: watermark,
 		}
 		e.mu.Unlock()
@@ -2699,12 +2871,32 @@ func (e *Engine) finishTurnState(ctx context.Context, op opKind, canceled bool, 
 	e.telemetry.Busy = false
 	e.telemetry.WaitingForHuman = false
 	e.telemetry.Phase = "idle"
+	shuttingDown := e.shuttingDown
 	e.mu.Unlock()
 
 	e.emitTelemetry()
+	if shuttingDown {
+		e.closeSubscribers()
+	}
 	if doneCh != nil {
 		close(doneCh)
 	}
+}
+
+func sharesDecisionQuestionID(a, b hitl.DecisionSpec) bool {
+	if len(a.Questions) == 0 || len(b.Questions) == 0 {
+		return false
+	}
+	ids := make(map[string]bool, len(a.Questions))
+	for _, q := range a.Questions {
+		ids[q.ID] = true
+	}
+	for _, q := range b.Questions {
+		if ids[q.ID] {
+			return true
+		}
+	}
+	return false
 }
 
 // drainSteering appends queued steering messages to the turn as user

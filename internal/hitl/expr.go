@@ -72,10 +72,10 @@ func (c *exprCache) lookup(key string) (exprCacheEntry, bool) {
 	return exprCacheEntry{}, false
 }
 
-func (c *exprCache) store(key string, e exprCacheEntry) {
+func (c *exprCache) storeOwned(ownedKey string, e exprCacheEntry) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.insertLocked(strings.Clone(key), e)
+	c.insertLocked(ownedKey, e)
 }
 
 func (c *exprCache) insertLocked(key string, e exprCacheEntry) {
@@ -113,7 +113,7 @@ func compileExpr(expr string) (*compiledExpr, error) {
 	} else {
 		entry.expr = &compiledExpr{root: root, vars: collectVars(root)}
 	}
-	sharedExprCache.store(ownedKey, entry)
+	sharedExprCache.storeOwned(ownedKey, entry)
 	return entry.expr, entry.err
 }
 

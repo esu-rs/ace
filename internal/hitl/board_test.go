@@ -281,3 +281,75 @@ func TestApplyUpdateReopensDoneFinishedAndRejectsTrailingDuplicateID(t *testing.
 		t.Fatalf("expected duplicate trailing id to be rejected, got %v", err)
 	}
 }
+
+func TestApplyUpdateTrailingFinishDoesNotDeleteDoneOrWorkedStep(t *testing.T) {
+	// Variant A: existing TaskDone step titled "Finish" placed last without explicit "finished".
+	b := NewBoard()
+	b.StartTurn(1, "req")
+	if _, err := b.ApplyUpdate(BoardUpdate{Tasks: []TaskItem{
+		{ID: "t1", Title: "Start", Status: TaskActive},
+		{ID: "t2", Title: "Finish", Status: TaskPending},
+		{ID: FinishedStepID, Title: "Finished", Status: TaskPending},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.ApplyUpdate(BoardUpdate{ActiveStepID: "t2"}); err != nil {
+		t.Fatal(err)
+	}
+	b.ActiveStep().AppendNarration(NarrationEntry{Kind: "narration", Text: "done work on t2"})
+	if _, err := b.ApplyUpdate(BoardUpdate{Tasks: []TaskItem{
+		{ID: "t1", Title: "Start", Status: TaskDone},
+		{ID: "t2", Title: "Finish", Status: TaskDone},
+		{ID: "t3", Title: "Follow-up", Status: TaskActive},
+		{ID: FinishedStepID, Title: "Finished", Status: TaskPending},
+	}, ActiveStepID: "t3"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.ApplyUpdate(BoardUpdate{Tasks: []TaskItem{
+		{ID: "t3", Title: "Follow-up", Status: TaskActive},
+		{ID: "t2", Title: "Finish", Status: TaskDone},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	tb := b.CurrentTurn()
+	if st := tb.Steps["t2"]; st == nil || len(st.Narrations) != 1 || st.Status != TaskDone {
+		t.Fatalf("done step t2 titled Finish must not be hijacked or deleted: %+v", st)
+	}
+	if tb.Tasks[len(tb.Tasks)-1].ID != FinishedStepID {
+		t.Fatalf("Finished must still sit last, tasks=%+v", tb.Tasks)
+	}
+
+	// Variant B: existing non-done, non-prevActive step holding recorded work reused on trailing "Finished" row.
+	b2 := NewBoard()
+	b2.StartTurn(1, "req")
+	if _, err := b2.ApplyUpdate(BoardUpdate{Tasks: []TaskItem{
+		{ID: "a", Title: "A", Status: TaskActive},
+		{ID: "b", Title: "B", Status: TaskPending},
+		{ID: "c", Title: "C", Status: TaskPending},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b2.ApplyUpdate(BoardUpdate{ActiveStepID: "b"}); err != nil {
+		t.Fatal(err)
+	}
+	b2.ActiveStep().AppendNarration(NarrationEntry{Kind: "narration", Text: "recorded work on b"})
+	if _, err := b2.ApplyUpdate(BoardUpdate{
+		Tasks:        []TaskItem{{ID: "a", Title: "A", Status: TaskDone}, {ID: "b", Title: "B", Status: TaskPending}, {ID: "c", Title: "C", Status: TaskActive}},
+		ActiveStepID: "c",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b2.ApplyUpdate(BoardUpdate{Tasks: []TaskItem{
+		{ID: "c", Title: "C", Status: TaskActive},
+		{ID: "b", Title: "Finished", Status: TaskPending},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	tb2 := b2.CurrentTurn()
+	if st := tb2.Steps["b"]; st == nil || len(st.Narrations) != 1 {
+		t.Fatalf("worked step b must not be deleted when reused on a trailing Finished row: %+v", st)
+	}
+	if tb2.Tasks[len(tb2.Tasks)-1].ID != FinishedStepID {
+		t.Fatalf("Finished must still sit last, tasks=%+v", tb2.Tasks)
+	}
+}

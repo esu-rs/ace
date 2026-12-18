@@ -248,3 +248,179 @@ func TestFullSummaryPromptHasNoBackwardsSeqRangeWhenOnlyPriorCheckpointCompactab
 		t.Fatalf("backwards seq range in fallback prompt:\n%s", prompt)
 	}
 }
+
+func TestMaterializePlanPreservesUnansweredPostCheckpointUserPrompt(t *testing.T) {
+	store := seedSession(t)
+	if _, err := store.AppendCompaction(1, "s1", session.CompactionCheckpoint{
+		UpToSeq:           5,
+		Tier:              "tier1_prune_tools",
+		MaterializedItems: []session.Item{{Kind: session.KindMessage, Role: session.RoleUser, Parts: []session.ContentPart{{Kind: session.PartText, Text: "OLD_CP"}}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AppendItem(2, "s2", session.Item{
+		Kind:  session.KindMessage,
+		Role:  session.RoleUser,
+		Parts: []session.ContentPart{{Kind: session.PartText, Text: "Unanswered Turn 2 goal"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	items, upTo, err := MaterializePlan(store, Plan{Preset: "tier2_full"})
+	if err != nil {
+		t.Fatalf("MaterializePlan: %v", err)
+	}
+	if upTo != 5 {
+		t.Fatalf("expected only prior checkpoint (upTo=5) compacted so unanswered Turn 2 user prompt stays live, got upTo=%d", upTo)
+	}
+	if _, err := store.AppendCompaction(2, "s2", session.CompactionCheckpoint{
+		UpToSeq:           upTo,
+		Tier:              "tier2_full",
+		MaterializedItems: items,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(joinedText(store.ActiveContext("")), "Unanswered Turn 2 goal") {
+		t.Fatalf("unanswered Turn 2 user prompt was dropped from active context")
+	}
+}
+
+func TestRunAutoOrManualRetryContextOverflowFallsBackToFullSummary(t *testing.T) {
+	store := seedSession(t)
+	tooLong := &provider.APIError{StatusCode: 400, ErrorType: "context_length_exceeded", Message: "too long"}
+	fp := &scriptedProvider{
+		streamReplies: []string{
+			`{"preset":"tier1_prune_tools","default_action":"","keep_recent_turns":0,"drop_previous_checkpoint":false,"reason":"try1","ops":[]}`,
+			"",
+			"Clean full-summary handoff.",
+		},
+		streamErrs:  []error{nil, tooLong, nil},
+		probeCounts: []int{150_000, 22_000},
+	}
+	out, err := RunAutoOrManual(context.Background(), fp, store, Options{Model: "m", SystemPrompt: "S", TurnID: 1, StepID: "s1"})
+	if err != nil {
+		t.Fatalf("RunAutoOrManual: %v", err)
+	}
+	if !out.UsedFallback || out.Checkpoint.AfterTokens != 22_000 {
+		t.Fatalf("expected clean full-summary fallback after retry overflow, got %+v", out)
+	}
+	if !strings.Contains(joinedText(out.Checkpoint.MaterializedItems), "Clean full-summary handoff.") {
+		t.Fatalf("expected model-authored full summary instead of model-free tombstones, got %+v", out.Checkpoint.MaterializedItems)
+	}
+}
+
+func TestFullSummaryFallbackProbeContextLengthDropsTailProtection(t *testing.T) {
+	store := seedSession(t)
+	tooLong := &provider.APIError{StatusCode: 400, ErrorType: "context_length_exceeded", Message: "too long"}
+	fp := &scriptedProvider{
+		streamErrs:    []error{errors.New("plan failed")},
+		streamReplies: []string{"", "Summary without tail.", "Full summary with tail."},
+		probeErrs:     []error{tooLong, nil},
+		probeCounts:   []int{0, 18_000},
+	}
+	out, err := RunAutoOrManual(context.Background(), fp, store, Options{Model: "m", SystemPrompt: "S", TurnID: 1, StepID: "s1"})
+	if err != nil {
+		t.Fatalf("RunAutoOrManual: %v", err)
+	}
+	if out.Checkpoint.UpToSeq != 5 || out.Checkpoint.AfterTokens != 18_000 {
+		t.Fatalf("expected full summary across seq 1..5 after tail-protected probe overflow, got %+v", out.Checkpoint)
+	}
+	if !strings.Contains(joinedText(out.Checkpoint.MaterializedItems), "Full summary with tail.") {
+		t.Fatalf("expected second full-summary attempt to commit instead of model-free fallback, got %+v", out.Checkpoint.MaterializedItems)
+	}
+}
+
+type noCompletedCompactionProvider struct{ delta string }
+
+func (p *noCompletedCompactionProvider) StreamResponse(context.Context, provider.Request) (<-chan provider.StreamEvent, error) {
+	ch := make(chan provider.StreamEvent, 2)
+	ch <- provider.StreamEvent{Type: provider.EventTextDelta, Delta: p.delta}
+	close(ch)
+	return ch, nil
+}
+func (p *noCompletedCompactionProvider) ProbeInputTokens(context.Context, provider.Request) (provider.Usage, error) {
+	return provider.Usage{InputTokens: 1000}, nil
+}
+func (p *noCompletedCompactionProvider) SetTLSDowngradePolicy(provider.TLSDowngradePolicy) {}
+func (p *noCompletedCompactionProvider) LastTLSStatus() provider.TLSStatus {
+	return provider.TLSStatus{}
+}
+
+func TestCallStructuredCompactionRejectsMissingEventCompleted(t *testing.T) {
+	_, _, err := callStructuredCompaction(context.Background(), &noCompletedCompactionProvider{delta: "truncated"}, "m", "low", nil, nil, nil)
+	if err == nil || !strings.Contains(err.Error(), "response.completed") {
+		t.Fatalf("expected error when stream closes without EventCompleted, got %v", err)
+	}
+}
+
+func TestRunAutoOrManualSkipsFutileRetriesWhenProtectedTailAloneExceedsTarget(t *testing.T) {
+	store := seedSession(t) // seq 1..5; newest response is seq 5
+	// Model already drops all compactable items (tier2_full, no ops), yet probe still returns 125k
+	// because the protected tail (seq 5) alone exceeds 100k. Must jump straight to tail-inclusive
+	// full summary instead of burning 3 more planning retries + a tail-protected fallback call.
+	fp := &scriptedProvider{
+		streamReplies: []string{
+			`{"preset":"tier2_full","default_action":"drop","keep_recent_turns":0,"drop_previous_checkpoint":true,"include_tail":false,"reason":"drop all older","ops":[]}`,
+			"Full handoff summary covering the huge tail.",
+		},
+		probeCounts: []int{125_000, 14_000},
+	}
+	out, err := RunAutoOrManual(context.Background(), fp, store, Options{
+		Model: "m", SystemPrompt: "S", TurnID: 1, StepID: "s1",
+	})
+	if err != nil {
+		t.Fatalf("RunAutoOrManual: %v", err)
+	}
+	if !out.UsedFallback || out.Checkpoint.UpToSeq != 5 || out.Checkpoint.AfterTokens != 14_000 {
+		t.Fatalf("expected direct tail-inclusive fallback through seq 5, got %+v", out)
+	}
+	if fp.streamCalls != 2 || fp.probeCalls != 2 {
+		t.Fatalf("expected 2 stream calls and 2 probe calls (no futile retries), got stream=%d probe=%d", fp.streamCalls, fp.probeCalls)
+	}
+}
+
+func TestRunAutoOrManualHonorsIncludeTailInRevisedPlan(t *testing.T) {
+	store := seedSession(t)
+	fp := &scriptedProvider{
+		streamReplies: []string{
+			`{"preset":"tier1_prune_tools","default_action":"","keep_recent_turns":0,"drop_previous_checkpoint":false,"include_tail":false,"reason":"try1","ops":[]}`,
+			`{"preset":"tier2_full","default_action":"drop","keep_recent_turns":0,"drop_previous_checkpoint":true,"include_tail":true,"reason":"summarize tail too","ops":[{"action":"summarize","from_seq":1,"to_seq":5,"note":"","summary":"Everything distilled."}]}`,
+		},
+		probeCounts: []int{130_000, 12_000},
+	}
+	out, err := RunAutoOrManual(context.Background(), fp, store, Options{
+		Model: "m", SystemPrompt: "S", TurnID: 1, StepID: "s1",
+	})
+	if err != nil {
+		t.Fatalf("RunAutoOrManual: %v", err)
+	}
+	if out.UsedFallback || out.Checkpoint.UpToSeq != 5 || out.Checkpoint.AfterTokens != 12_000 {
+		t.Fatalf("expected plan with include_tail=true to commit through seq 5 without fallback, got %+v", out)
+	}
+}
+
+func TestRunAutoOrManualDoesNotSkipRetriesWhenTier2FullOverridesDefaultKeep(t *testing.T) {
+	store := seedSession(t)
+	// preset="tier2_full" with default_action="keep" does NOT drop all compactable
+	// items, so RunAutoOrManual must retry planning instead of jumping straight to
+	// a tail-unprotected full summary.
+	fp := &scriptedProvider{
+		streamReplies: []string{
+			`{"preset":"tier2_full","default_action":"keep","keep_recent_turns":0,"drop_previous_checkpoint":true,"include_tail":false,"reason":"try1","ops":[]}`,
+			`{"preset":"tier2_full","default_action":"drop","keep_recent_turns":0,"drop_previous_checkpoint":true,"include_tail":false,"reason":"try2","ops":[]}`,
+		},
+		probeCounts: []int{130_000, 15_000},
+	}
+	out, err := RunAutoOrManual(context.Background(), fp, store, Options{
+		Model: "m", SystemPrompt: "S", TurnID: 1, StepID: "s1",
+	})
+	if err != nil {
+		t.Fatalf("RunAutoOrManual: %v", err)
+	}
+	if out.UsedFallback || out.Checkpoint.UpToSeq != 4 || out.Checkpoint.AfterTokens != 15_000 {
+		t.Fatalf("expected retry plan to commit through seq 4 without fallback, got %+v", out)
+	}
+	if fp.streamCalls != 2 {
+		t.Fatalf("expected 2 planning stream calls, got %d", fp.streamCalls)
+	}
+}

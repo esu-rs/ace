@@ -100,15 +100,16 @@ func TestLoadNormalizesTrailingSlashAndIgnoresEnv(t *testing.T) {
 		t.Fatalf("expected missing config error even with env set, got: %v", err)
 	}
 
-	if err := Save(dir, Config{
-		APIKey:  "sk-from-disk",
-		BaseURL: "https://OPENROUTER.AI/api/v1/",
-	}); err != nil {
-		t.Fatalf("Save failed: %v", err)
+	if err := os.WriteFile(
+		filepath.Join(dir, ConfigFileName),
+		[]byte(`{"api_key":"sk-from-disk","base_url":"https://OPENROUTER.AI/api/v1/"}`),
+		0o600,
+	); err != nil {
+		t.Fatalf("write config failed: %v", err)
 	}
 	cfg, err := Load(dir)
 	if err != nil {
-		t.Fatalf("Load after Save failed: %v", err)
+		t.Fatalf("Load failed: %v", err)
 	}
 	if cfg.APIKey != "sk-from-disk" {
 		t.Fatalf("expected disk key, got %q", cfg.APIKey)
@@ -217,6 +218,93 @@ func TestIsInsideHarnessDir(t *testing.T) {
 		}
 		if !IsInsideHarnessDir(uncreated, filepath.Join(uncreated+".", "config.json")) {
 			t.Fatal("Windows trailing-dot directory alias must be detected even before harnessDir exists")
+		}
+	}
+}
+
+func TestFastPathSkipsIdentityWalkForDirectoriesAndSingleLinkOpenFiles(t *testing.T) {
+	root := t.TempDir()
+	harness := filepath.Join(root, ".ace_harness")
+	outside := filepath.Join(root, "outside")
+	if err := os.MkdirAll(harness, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(outside, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	secret := filepath.Join(harness, ConfigFileName)
+	if err := os.WriteFile(secret, []byte(`{"api_key":"sk-secret"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	plain := filepath.Join(outside, "plain.png")
+	if err := os.WriteFile(plain, []byte("ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	walks := 0
+	prevHook := onIdentityWalk
+	onIdentityWalk = func() { walks++ }
+	t.Cleanup(func() { onIdentityWalk = prevHook })
+
+	// Normal outside directory must skip the harness identity walk.
+	if IsInsideHarnessDir(harness, outside) {
+		t.Fatal("outside directory reported inside harness")
+	}
+	if walks != 0 {
+		t.Fatalf("expected 0 identity walks for outside directory, got %d", walks)
+	}
+
+	// Single-link outside open file must skip the walk on Windows and Linux.
+	f, err := os.Open(plain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	inside := ReferencesHarnessOpenFile(harness, f, info)
+	_ = f.Close()
+	if inside {
+		t.Fatal("plain outside open file reported inside harness")
+	}
+	if (runtime.GOOS == "windows" || runtime.GOOS == "linux") && walks != 0 {
+		t.Fatalf("expected 0 identity walks for single-link open file on %s, got %d", runtime.GOOS, walks)
+	}
+
+	// Open file actually inside harness must still be blocked immediately.
+	sf, err := os.Open(secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sInfo, err := sf.Stat()
+	if err != nil {
+		_ = sf.Close()
+		t.Fatal(err)
+	}
+	inside = ReferencesHarnessOpenFile(harness, sf, sInfo)
+	_ = sf.Close()
+	if !inside {
+		t.Fatal("open harness file must be detected by ReferencesHarnessOpenFile")
+	}
+
+	// Hardlink to a harness file must fall back to the walk and be blocked.
+	linked := filepath.Join(outside, "linked.png")
+	if err := os.Link(secret, linked); err == nil {
+		lf, err := os.Open(linked)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lInfo, err := lf.Stat()
+		if err != nil {
+			_ = lf.Close()
+			t.Fatal(err)
+		}
+		inside = ReferencesHarnessOpenFile(harness, lf, lInfo)
+		_ = lf.Close()
+		if !inside {
+			t.Fatal("hardlinked open harness file must be detected by ReferencesHarnessOpenFile")
 		}
 	}
 }

@@ -73,7 +73,7 @@ func ToolDefinitions() []provider.ToolDefinition {
 		},
 		{
 			Name:        "view_attachment",
-			Description: "Load a local PNG, JPEG, GIF, or WebP image (at most 20 MB, checked by decoding it) into context for visual inspection. Other files, including PDFs, are rejected: render PDF pages to PNG first. Reviewed automatically.",
+			Description: "Load a local PNG, JPEG, GIF, or WebP image (at most 20 MB, header-verified) into context for visual inspection. Other files, including PDFs, are rejected: render PDF pages to PNG first. Reviewed automatically.",
 			Parameters: json.RawMessage(`{
 				"type": "object",
 				"required": ["path"],

@@ -401,9 +401,8 @@ func (s *Store) clearPendingSpillLocked(callID, spillPath string) {
 	}
 }
 
-func (s *Store) SessionID() string  { return s.sessionID }
-func (s *Store) Dir() string        { return s.dir }
-func (s *Store) OutputsDir() string { return s.outputsDir }
+func (s *Store) SessionID() string { return s.sessionID }
+func (s *Store) Dir() string       { return s.dir }
 
 // Append assigns the next monotonic sequence number and timestamp, persists the
 // record durably to events.jsonl, and updates in-memory indexes.
@@ -583,8 +582,6 @@ func (s *Store) WriteSpill(callID string, data []byte) (string, error) {
 	stem := sanitizeCallID(callID)
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	s.mu.Lock()
-	defer s.mu.Unlock()
 
 	finalPath := filepath.Join(s.outputsDir, stem+".log")
 	for suffix := 2; ; suffix++ {
@@ -606,7 +603,9 @@ func (s *Store) WriteSpill(callID string, data []byte) (string, error) {
 	if callID != "" {
 		// Readable by call_id until the tool result that references it is
 		// persisted; after that, pairing goes through the result record.
+		s.mu.Lock()
 		s.pendingSpill[callID] = append(s.pendingSpill[callID], finalPath)
+		s.mu.Unlock()
 	}
 	return finalPath, nil
 }

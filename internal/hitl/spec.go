@@ -938,22 +938,8 @@ func ValidateQuizSpec(q *QuizSpec) error {
 		if correct == "" {
 			return fmt.Errorf("quiz question %q correct_id must be non-empty", item.ID)
 		}
-		matched := ""
-		for _, opt := range item.Options {
-			if opt.ID == correct {
-				matched = opt.ID
-				break
-			}
-		}
-		if matched == "" {
-			for _, opt := range item.Options {
-				if strings.EqualFold(opt.ID, correct) || strings.EqualFold(opt.Label, correct) {
-					matched = opt.ID
-					break
-				}
-			}
-		}
-		if matched == "" {
+		matched, ok := matchOptionID(item.Options, correct)
+		if !ok {
 			return fmt.Errorf("quiz question %q correct_id %q does not match any option id", item.ID, item.CorrectID)
 		}
 		item.CorrectID = matched

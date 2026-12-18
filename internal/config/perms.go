@@ -75,8 +75,9 @@ func quoteArg(a string) string {
 	}
 	if runtime.GOOS == "windows" {
 		// PowerShell expands $, backtick, and nested double quotes inside "...",
-		// and cmd.exe expands %VAR%. Use PowerShell single-quoting whenever any
-		// of those appear so printed fix commands stay strictly literal.
+		// and treats % literally inside single quotes (in cmd.exe, neither quote
+		// form suppresses %VAR%). Use PowerShell single-quoting whenever any of
+		// those appear so printed fix commands stay literal in PowerShell.
 		if strings.ContainsAny(a, "\"$`%\r\n") {
 			return "'" + strings.ReplaceAll(a, "'", "''") + "'"
 		}
