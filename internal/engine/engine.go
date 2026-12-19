@@ -202,11 +202,13 @@ type Engine struct {
 	cfg          Config
 	systemPrompt string
 	tools        []provider.ToolDefinition
+	serverTools  []provider.ServerTool
 
 	emitMu sync.Mutex // serializes snapshot/telemetry publication order across goroutines
 
 	mu              sync.Mutex
 	board           *hitl.Board
+	sharedTurns     map[*hitl.TurnBoard]*hitl.TurnBoard // copies of earlier turns that published boards share (see cloneBoardLocked)
 	telemetry       Telemetry
 	tlsManualSet    bool
 	turnCounter     int
@@ -314,7 +316,9 @@ func New(cfg Config) (*Engine, error) {
 		cfg:          cfg,
 		systemPrompt: BuildSystemPrompt(cfg.WorkspaceDir, cfg.HarnessDir, cfg.Runner.Env()),
 		tools:        ToolDefinitions(),
+		serverTools:  provider.DefaultServerTools(),
 		board:        board,
+		sharedTurns:  make(map[*hitl.TurnBoard]*hitl.TurnBoard),
 		turnCounter:  maxTurnID,
 		telemetry: Telemetry{
 			MainModel:            cfg.MainModel,
@@ -349,7 +353,8 @@ func New(cfg Config) (*Engine, error) {
 
 // restoreBoardFromStore rebuilds the board from the newest board snapshot of
 // each turn and refills what snapshots leave out: tool-card output text and
-// view_attachment images, both taken from the paired tool-result records.
+// view_attachment images, taken from the paired tool-result records, and
+// server-tool card output, taken from the server-tool records.
 func restoreBoardFromStore(store *session.Store) (*hitl.Board, int) {
 	snaps := store.LatestBoardSnapshots()
 	payloads := make([]json.RawMessage, 0, len(snaps))
@@ -358,32 +363,75 @@ func restoreBoardFromStore(store *session.Store) (*hitl.Board, int) {
 	}
 	board := hitl.RestoreBoard(payloads)
 
+	type turnCall struct {
+		turn   int
+		callID string
+	}
 	maxTurnID := 0
 	resultsByCallSeq := make(map[int64]*session.Item)
 	resultsByCallID := make(map[string]*session.Item) // newest result per ID, for cards from logs without call_seq
+	serverCallsBySeq := make(map[int64]*session.Item)
+	serverCalls := make(map[turnCall][]*session.Item)
 	for _, rec := range store.Records() {
 		if rec.TurnID > maxTurnID {
 			maxTurnID = rec.TurnID
 		}
-		if rec.Kind == session.RecordItem && rec.Item != nil && rec.Item.Kind == session.KindToolResult {
+		if rec.Kind != session.RecordItem || rec.Item == nil {
+			continue
+		}
+		switch rec.Item.Kind {
+		case session.KindToolResult:
 			if rec.Item.CallSeq > 0 {
 				resultsByCallSeq[rec.Item.CallSeq] = rec.Item
 			}
 			if rec.Item.CallID != "" {
 				resultsByCallID[rec.Item.CallID] = rec.Item
 			}
+		case session.KindServerTool:
+			serverCallsBySeq[rec.Seq] = rec.Item
+			key := turnCall{rec.TurnID, rec.Item.CallID}
+			serverCalls[key] = append(serverCalls[key], rec.Item)
 		}
 	}
 	for _, tb := range board.Turns {
 		if tb == nil {
 			continue
 		}
-		for _, st := range tb.Steps {
-			if st == nil {
-				continue
+		// Walk steps in task order so legacy server-tool cards without CallSeq
+		// pair chronologically when a provider reused item IDs within a turn.
+		seenStep := make(map[string]bool, len(tb.Steps))
+		orderedSteps := make([]*hitl.StepSnapshot, 0, len(tb.Steps))
+		for _, task := range tb.Tasks {
+			if st := tb.Steps[task.ID]; st != nil && !seenStep[task.ID] {
+				seenStep[task.ID] = true
+				orderedSteps = append(orderedSteps, st)
 			}
+		}
+		for id, st := range tb.Steps {
+			if st != nil && !seenStep[id] {
+				orderedSteps = append(orderedSteps, st)
+			}
+		}
+		for _, st := range orderedSteps {
 			for i := range st.Tools {
 				tc := &st.Tools[i]
+				if tc.ServerSide {
+					var it *session.Item
+					if tc.CallSeq > 0 {
+						it = serverCallsBySeq[tc.CallSeq]
+					}
+					if it == nil && tc.CallSeq == 0 {
+						key := turnCall{tb.TurnID, tc.CallID}
+						if q := serverCalls[key]; len(q) > 0 {
+							it = q[0]
+							serverCalls[key] = q[1:]
+						}
+					}
+					if it != nil && tc.Output == "" {
+						tc.Output = serverToolCardOutput(session.ParseServerToolCall(*it))
+					}
+					continue
+				}
 				res := resultsByCallSeq[tc.CallSeq]
 				if res == nil && tc.CallSeq == 0 {
 					res = resultsByCallID[tc.CallID]
@@ -464,7 +512,7 @@ func (e *Engine) Snapshot() (*hitl.Board, Telemetry, *ApprovalPrompt, *hitl.Deci
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
-	boardCopy := e.cloneBoardLocked()
+	boardCopy := e.board.Clone()
 	tel := e.snapshotTelemetryLocked()
 
 	var app *ApprovalPrompt
@@ -685,7 +733,7 @@ func (e *Engine) RequestManualCompact(focusHint string) error {
 	e.telemetry.Phase = "compacting"
 	turnID := e.turnCounter
 	stepID := e.board.ActiveStepID
-	curTokens := e.telemetry.CurrentInputTokens
+	curTokens := e.knownInputTokensLocked()
 	e.startWallLocked()
 	ctx, cancel := context.WithCancel(context.Background())
 	e.turnCancel = cancel
@@ -705,6 +753,7 @@ func (e *Engine) RequestManualCompact(focusHint string) error {
 			Effort:       e.cfg.MainEffort,
 			SystemPrompt: e.systemPrompt,
 			Tools:        e.tools,
+			ServerTools:  e.serverTools,
 			CurrentInput: curTokens,
 			FocusHint:    focusHint,
 			TurnID:       turnID,
@@ -734,6 +783,7 @@ func (e *Engine) noteCompaction(label string, cp session.CompactionCheckpoint) {
 	text := fmt.Sprintf("%s (%s): %s -> %d input tokens; history through seq %d is now compacted.", label, cp.Tier, before, cp.AfterTokens, cp.UpToSeq)
 	e.mu.Lock()
 	e.telemetry.CurrentInputTokens = cp.AfterTokens
+	e.telemetry.InputTokensUpperBound = false
 	if st := e.board.ActiveStep(); st != nil {
 		st.AppendNarration(hitl.NarrationEntry{Kind: "compaction", Text: text})
 	}
@@ -891,8 +941,32 @@ func (e *Engine) runTurn(ctx context.Context, turnID int) {
 		// Automatic compaction at a clean step boundary.
 		e.mu.Lock()
 		curIn := e.telemetry.CurrentInputTokens
+		upperBound := e.telemetry.InputTokensUpperBound
 		e.mu.Unlock()
-		if curIn >= compaction.AutoCompactThreshold {
+		needCompact := curIn >= compaction.AutoCompactThreshold
+		if needCompact && upperBound {
+			// After server tools ran, curIn adds up every inner step of the
+			// response; measure the context itself before compacting it. If the
+			// probe fails for a non-fatal reason, compact on the upper bound,
+			// reporting the size as unknown.
+			exact, ok, fatalErr := e.measureActiveContext(ctx)
+			switch {
+			case fatalErr != nil:
+				if ctx.Err() != nil {
+					canceled = true
+					return
+				}
+				hadErr = true
+				e.recordError(turnID, e.activeStepID(), fatalErr)
+				return
+			case ok:
+				curIn = exact
+				needCompact = exact >= compaction.AutoCompactThreshold
+			default:
+				curIn = 0
+			}
+		}
+		if needCompact {
 			if err := e.compactInTurn(ctx, turnID, curIn, "Auto-compacted"); err != nil {
 				if ctx.Err() != nil {
 					canceled = true
@@ -904,7 +978,7 @@ func (e *Engine) runTurn(ctx context.Context, turnID int) {
 			}
 		}
 
-		items, stepErr := e.streamModelStepWithTLS(ctx, turnID)
+		items, serverCardRefs, stepErr := e.streamModelStepWithTLS(ctx, turnID)
 		if stepErr != nil {
 			if ctx.Err() != nil {
 				canceled = true
@@ -935,7 +1009,7 @@ func (e *Engine) runTurn(ctx context.Context, turnID int) {
 		// log never holds an unanswered call.
 		var calls []pendingCall
 		var responseText []string
-		for _, it := range items {
+		for idx, it := range items {
 			rec, err := e.cfg.Store.AppendItem(turnID, e.activeStepID(), it)
 			if err != nil {
 				if len(calls) > 0 {
@@ -954,6 +1028,10 @@ func (e *Engine) runTurn(ctx context.Context, turnID int) {
 				}
 			case session.KindToolCall:
 				calls = append(calls, pendingCall{item: it, seq: rec.Seq})
+			case session.KindServerTool:
+				if ref, ok := serverCardRefs[idx]; ok {
+					e.assignServerToolCallSeq(ref, rec.Seq)
+				}
 			}
 		}
 
@@ -1045,6 +1123,7 @@ func (e *Engine) compactInTurn(ctx context.Context, turnID int, curIn int, label
 		Effort:       e.cfg.MainEffort,
 		SystemPrompt: e.systemPrompt,
 		Tools:        e.tools,
+		ServerTools:  e.serverTools,
 		CurrentInput: curIn,
 		TurnID:       turnID,
 		StepID:       e.activeStepID(),
@@ -1073,7 +1152,14 @@ func (e *Engine) persistBoardSnapshot(turnID int, stepID string, snap hitl.TurnS
 	}
 }
 
-func (e *Engine) streamModelStepWithTLS(ctx context.Context, turnID int) ([]session.Item, error) {
+// serverCardRef identifies one server-tool card created during a response so
+// repeated provider item IDs across responses never overwrite an earlier card.
+type serverCardRef struct {
+	step  *hitl.StepSnapshot
+	order int
+}
+
+func (e *Engine) streamModelStepWithTLS(ctx context.Context, turnID int) ([]session.Item, map[int]serverCardRef, error) {
 	for {
 		// Set on every attempt: a TLS approval gate in the previous attempt
 		// leaves its own phase behind.
@@ -1083,6 +1169,7 @@ func (e *Engine) streamModelStepWithTLS(ctx context.Context, turnID int) ([]sess
 			Effort:                    e.cfg.MainEffort,
 			Input:                     e.cfg.Store.ActiveContext(e.systemPrompt),
 			Tools:                     e.tools,
+			ServerTools:               e.serverTools,
 			IncludeEncryptedReasoning: true,
 		}
 		t0 := time.Now()
@@ -1093,9 +1180,9 @@ func (e *Engine) streamModelStepWithTLS(ctx context.Context, turnID int) ([]sess
 				if e.awaitTLSApproval(ctx, tlsErr) {
 					continue
 				}
-				return nil, tlsErr
+				return nil, nil, tlsErr
 			}
-			return nil, err
+			return nil, nil, err
 		}
 
 		// genStart is the arrival of the first streamed delta, so throughput
@@ -1115,29 +1202,72 @@ func (e *Engine) streamModelStepWithTLS(ctx context.Context, turnID int) ([]sess
 		e.inFlightBytes = 0
 		e.mu.Unlock()
 
+		type reasonRef struct {
+			step  *hitl.StepSnapshot
+			index int
+		}
 		var (
 			items     []session.Item
 			streamErr error
 			stepUsage *provider.Usage
+			// ranServerTools is set once the response runs a server tool; its
+			// input_tokens then add up the input of every inner step.
+			ranServerTools bool
+			// inFlightServerCards tracks running server-tool cards started in
+			// this response (keyed by item ID), and serverCardByItem maps each
+			// finished KindServerTool index in items to its board card so
+			// CallSeq can be recorded after persistence.
+			inFlightServerCards = make(map[string]serverCardRef)
+			serverCardByItem    = make(map[int]serverCardRef)
 			// Board narrations being streamed into; the step is recorded too,
-			// so an index is never applied to a different step.
-			textStep    *hitl.StepSnapshot
-			textIndex   = -1
-			reasonStep  *hitl.StepSnapshot
-			reasonIndex = -1
+			// so an index is never applied to a different step. Each builder
+			// holds its narration's text, so a delta is appended in amortized
+			// constant time instead of copying the whole text. pendingReasons
+			// queues unfinalized reasoning traces in FIFO order so deferred
+			// KindReasoning items emitted at response.completed match each
+			// trace in order.
+			textStep       *hitl.StepSnapshot
+			textIndex      = -1
+			textBuf        strings.Builder
+			pendingReasons []reasonRef
+			reasonBuf      strings.Builder
 		)
+		activeReasonLocked := func() (reasonRef, bool) {
+			if len(pendingReasons) == 0 {
+				return reasonRef{}, false
+			}
+			r := pendingReasons[len(pendingReasons)-1]
+			if r.step == nil || r.index < 0 || r.index >= len(r.step.Narrations) || !r.step.Narrations[r.index].Streaming {
+				return reasonRef{}, false
+			}
+			return r, true
+		}
+		// endReasoningLocked marks the trace being streamed into as complete
+		// and reports whether it was still marked streaming.
+		endReasoningLocked := func() bool {
+			r, ok := activeReasonLocked()
+			if !ok {
+				return false
+			}
+			r.step.Narrations[r.index].Streaming = false
+			return true
+		}
 		for ev := range ch {
 			switch ev.Type {
 			case provider.EventReasoningDelta:
 				markGenerating(len(ev.Delta))
 				e.mu.Lock()
 				if st := e.board.ActiveStep(); st != nil {
-					if st != reasonStep || reasonIndex < 0 || reasonIndex >= len(st.Narrations) {
-						reasonStep = st
-						reasonIndex = st.AppendNarration(hitl.NarrationEntry{Kind: "reasoning", Text: ev.Delta})
-					} else {
-						st.Narrations[reasonIndex].Text += ev.Delta
+					r, ok := activeReasonLocked()
+					if !ok || r.step != st {
+						endReasoningLocked()
+						reasonBuf.Reset()
+						idx := st.AppendNarration(hitl.NarrationEntry{Kind: "reasoning", Streaming: true})
+						r = reasonRef{step: st, index: idx}
+						pendingReasons = append(pendingReasons, r)
 					}
+					reasonBuf.WriteString(ev.Delta)
+					st.Narrations[r.index].Text = reasonBuf.String()
 				}
 				e.mu.Unlock()
 				e.emitBoardThrottled()
@@ -1145,13 +1275,15 @@ func (e *Engine) streamModelStepWithTLS(ctx context.Context, turnID int) ([]sess
 			case provider.EventTextDelta:
 				markGenerating(len(ev.Delta))
 				e.mu.Lock()
+				endReasoningLocked()
 				if st := e.board.ActiveStep(); st != nil {
 					if st != textStep || textIndex < 0 || textIndex >= len(st.Narrations) {
 						textStep = st
-						textIndex = st.AppendNarration(hitl.NarrationEntry{Kind: "narration", Text: ev.Delta})
-					} else {
-						st.Narrations[textIndex].Text += ev.Delta
+						textBuf.Reset()
+						textIndex = st.AppendNarration(hitl.NarrationEntry{Kind: "narration"})
 					}
+					textBuf.WriteString(ev.Delta)
+					st.Narrations[textIndex].Text = textBuf.String()
 				}
 				e.mu.Unlock()
 				e.emitBoardThrottled()
@@ -1160,25 +1292,57 @@ func (e *Engine) streamModelStepWithTLS(ctx context.Context, turnID int) ([]sess
 				if ev.Delta != "" {
 					markGenerating(len(ev.Delta))
 				}
+				e.mu.Lock()
+				ended := endReasoningLocked()
+				e.mu.Unlock()
+				if ended {
+					e.emitBoardThrottled()
+				}
+
+			case provider.EventServerToolStarted:
+				if ev.Item != nil {
+					ranServerTools = true
+					e.mu.Lock()
+					endReasoningLocked()
+					e.mu.Unlock()
+					e.showServerToolCall(*ev.Item, false, inFlightServerCards)
+				}
 
 			case provider.EventItemDone:
 				if ev.Item == nil {
 					continue
 				}
+				itemIdx := len(items)
 				items = append(items, *ev.Item)
 				switch ev.Item.Kind {
+				case session.KindServerTool:
+					ranServerTools = true
+					e.mu.Lock()
+					endReasoningLocked()
+					e.mu.Unlock()
+					if ref, ok := e.showServerToolCall(*ev.Item, true, inFlightServerCards); ok {
+						serverCardByItem[itemIdx] = ref
+					}
 				case session.KindMessage:
+					e.mu.Lock()
+					endReasoningLocked()
 					if textIndex < 0 {
 						if txt := strings.TrimSpace(ev.Item.TextContent()); txt != "" {
-							e.mu.Lock()
 							if st := e.board.ActiveStep(); st != nil {
 								st.AppendNarration(hitl.NarrationEntry{Kind: "narration", Text: txt})
 							}
-							e.mu.Unlock()
 						}
 					}
+					e.mu.Unlock()
 					textStep, textIndex = nil, -1
 					e.emitBoard(false)
+				case session.KindToolCall:
+					e.mu.Lock()
+					ended := endReasoningLocked()
+					e.mu.Unlock()
+					if ended {
+						e.emitBoard(false)
+					}
 				case session.KindReasoning:
 					// The finished item is authoritative: streamed summary parts
 					// arrive without separators, so replace the streamed text.
@@ -1186,27 +1350,54 @@ func (e *Engine) streamModelStepWithTLS(ctx context.Context, turnID int) ([]sess
 					// both were streamed; keep the stream unless nothing arrived.
 					summary := strings.TrimSpace(strings.Join(ev.Item.Summary, "\n\n"))
 					rawText := strings.TrimSpace(ev.Item.ReasoningText)
+					e.mu.Lock()
+					if summary == "" && rawText == "" {
+						// An encrypted-only reasoning item carries no display
+						// text. Stop any live streaming indicator without
+						// consuming a pending slot, so an earlier silent
+						// reasoning item delivered at response.completed or
+						// response.incomplete cannot steal a later streamed
+						// trace's slot.
+						ended := endReasoningLocked()
+						e.mu.Unlock()
+						if ended {
+							e.emitBoard(false)
+						}
+						break
+					}
+					var ref reasonRef
+					hasPending := len(pendingReasons) > 0
+					if hasPending {
+						ref = pendingReasons[0]
+						pendingReasons = pendingReasons[1:]
+					}
 					var final string
 					switch {
 					case rawText == "":
 						final = summary
 					case summary == "":
 						final = rawText
-					case reasonIndex < 0:
+					case !hasPending:
 						final = summary
 					}
-					if final != "" {
-						e.mu.Lock()
-						if reasonStep != nil && reasonIndex >= 0 && reasonIndex < len(reasonStep.Narrations) &&
-							reasonStep.Narrations[reasonIndex].Kind == "reasoning" {
-							reasonStep.Narrations[reasonIndex].Text = final
-						} else if st := e.board.ActiveStep(); st != nil {
-							st.AppendNarration(hitl.NarrationEntry{Kind: "reasoning", Text: final})
+					changed := false
+					if hasPending && ref.step != nil && ref.index >= 0 && ref.index < len(ref.step.Narrations) &&
+						ref.step.Narrations[ref.index].Kind == "reasoning" {
+						if final != "" {
+							ref.step.Narrations[ref.index].Text = final
 						}
-						e.mu.Unlock()
+						ref.step.Narrations[ref.index].Streaming = false
+						changed = true
+					} else if final != "" {
+						if st := e.board.ActiveStep(); st != nil {
+							st.AppendNarration(hitl.NarrationEntry{Kind: "reasoning", Text: final})
+							changed = true
+						}
 					}
-					reasonStep, reasonIndex = nil, -1
-					e.emitBoard(false)
+					e.mu.Unlock()
+					if changed {
+						e.emitBoard(false)
+					}
 				}
 
 			case provider.EventRetrying:
@@ -1231,6 +1422,7 @@ func (e *Engine) streamModelStepWithTLS(ctx context.Context, turnID int) ([]sess
 					if ev.Usage.InputTokens > 0 {
 						e.mu.Lock()
 						e.telemetry.CurrentInputTokens = ev.Usage.InputTokens
+						e.telemetry.InputTokensUpperBound = ranServerTools
 						e.mu.Unlock()
 					}
 					e.emitTelemetry()
@@ -1246,6 +1438,14 @@ func (e *Engine) streamModelStepWithTLS(ctx context.Context, turnID int) ([]sess
 			case provider.EventFailed:
 				streamErr = ev.Err
 			}
+		}
+		// A trace cut off by a failed or canceled response is not streaming
+		// anymore either.
+		e.mu.Lock()
+		cutTrace := endReasoningLocked()
+		e.mu.Unlock()
+		if cutTrace {
+			e.emitBoard(false)
 		}
 		elapsed := time.Since(t0)
 		e.mu.Lock()
@@ -1266,17 +1466,24 @@ func (e *Engine) streamModelStepWithTLS(ctx context.Context, turnID int) ([]sess
 		e.mu.Unlock()
 		e.addMainTime(elapsed)
 
+		// Settle any server-tool card still marked running after the stream
+		// closed (whether due to cancel, failure, or an incomplete response).
+		if streamErr != nil && ctx.Err() != nil {
+			e.settleServerToolCards("canceled")
+		} else {
+			e.settleServerToolCards("error")
+		}
 		if streamErr != nil {
 			var tlsErr *provider.TLSDowngradeError
 			if errors.As(streamErr, &tlsErr) {
 				if e.awaitTLSApproval(ctx, tlsErr) {
 					continue
 				}
-				return nil, tlsErr
+				return nil, nil, tlsErr
 			}
-			return nil, streamErr
+			return nil, nil, streamErr
 		}
-		return items, nil
+		return items, serverCardByItem, nil
 	}
 }
 
@@ -2060,7 +2267,7 @@ func (e *Engine) runAgentCompact(ctx context.Context, turnID int, tc session.Ite
 	}
 
 	e.mu.Lock()
-	curIn := e.telemetry.CurrentInputTokens
+	curIn := e.knownInputTokensLocked()
 	e.mu.Unlock()
 
 	e.setPhase("compacting")
@@ -2077,6 +2284,7 @@ func (e *Engine) runAgentCompact(ctx context.Context, turnID int, tc session.Ite
 			Effort:       e.cfg.MainEffort,
 			SystemPrompt: e.systemPrompt,
 			Tools:        e.tools,
+			ServerTools:  e.serverTools,
 			CurrentInput: curIn,
 			TurnID:       turnID,
 			StepID:       e.activeStepID(),
@@ -3020,6 +3228,205 @@ func (e *Engine) upsertToolCard(card hitl.ToolCard) {
 	e.emitBoard(false)
 }
 
+// serverToolCardContentBytes caps the fetched page text shown on a
+// server-tool card; the model receives the whole page.
+const serverToolCardContentBytes = 8_000
+
+// serverToolCardOutput renders a server-tool call for its tool card.
+func serverToolCardOutput(call session.ServerToolCall) string {
+	return call.Text(serverToolCardContentBytes)
+}
+
+// showServerToolCall adds or updates the tool card of a server-tool call in
+// the active step, matching only an in-progress card started during the
+// current response (tracked in inFlight) so a provider reusing item IDs such
+// as "st_tmp_1" across responses never overwrites an earlier call. done is
+// false while OpenRouter is still running the call.
+func (e *Engine) showServerToolCall(it session.Item, done bool, inFlight map[string]serverCardRef) (serverCardRef, bool) {
+	call := session.ParseServerToolCall(it)
+	var (
+		ref serverCardRef
+		ok  bool
+	)
+	e.mu.Lock()
+	if st := e.board.ActiveStep(); st != nil {
+		idx := -1
+		if existing, tracked := inFlight[it.CallID]; tracked && existing.step == st {
+			for i := len(st.Tools) - 1; i >= 0; i-- {
+				if st.Tools[i].ServerSide && st.Tools[i].Order == existing.order && st.Tools[i].CallID == it.CallID {
+					idx = i
+					break
+				}
+			}
+		}
+		if idx < 0 {
+			st.AppendTool(hitl.ToolCard{CallID: it.CallID, ToolName: it.ToolName, ServerSide: true})
+			idx = len(st.Tools) - 1
+		}
+		c := &st.Tools[idx]
+		c.ToolName = it.ToolName
+		c.Summary = call.Summary()
+		c.Arguments = call.Arguments()
+		switch {
+		case call.Failed():
+			c.Status = "error"
+		case done && call.Status != "in_progress":
+			c.Status = "done"
+		default:
+			c.Status = "running"
+		}
+		if done {
+			c.Output = serverToolCardOutput(call)
+		}
+		if done && c.Status != "running" {
+			delete(inFlight, it.CallID)
+		} else {
+			inFlight[it.CallID] = serverCardRef{step: st, order: c.Order}
+		}
+		ref = serverCardRef{step: st, order: c.Order}
+		ok = true
+	}
+	e.mu.Unlock()
+	e.emitBoard(false)
+	return ref, ok
+}
+
+// assignServerToolCallSeq records the persisted session-log seq on a
+// server-tool card so board restoration pairs each card with its exact log
+// record even when item IDs repeat within a turn.
+func (e *Engine) assignServerToolCallSeq(ref serverCardRef, seq int64) {
+	if ref.step == nil || seq <= 0 {
+		return
+	}
+	e.mu.Lock()
+	for i := len(ref.step.Tools) - 1; i >= 0; i-- {
+		if ref.step.Tools[i].ServerSide && ref.step.Tools[i].Order == ref.order {
+			ref.step.Tools[i].CallSeq = seq
+			break
+		}
+	}
+	e.mu.Unlock()
+}
+
+// settleServerToolCards gives status to the active step's server-tool cards
+// that are still running when their response ended early.
+func (e *Engine) settleServerToolCards(status string) {
+	changed := false
+	e.mu.Lock()
+	if st := e.board.ActiveStep(); st != nil {
+		for i := range st.Tools {
+			if st.Tools[i].ServerSide && st.Tools[i].Status == "running" {
+				st.Tools[i].Status = status
+				changed = true
+			}
+		}
+	}
+	e.mu.Unlock()
+	if changed {
+		e.emitBoard(false)
+	}
+}
+
+// serverToolDisplayName names a server tool type for notices.
+func serverToolDisplayName(toolType string) string {
+	switch toolType {
+	case session.ServerToolWebSearch:
+		return "Web search"
+	case session.ServerToolWebFetch:
+		return "Web fetch"
+	case session.ServerToolDatetime:
+		return "The date and time tool"
+	default:
+		return fmt.Sprintf("The server tool %q", toolType)
+	}
+}
+
+// NoteServerToolBlocked tells the user that the OpenRouter workspace's server
+// tool policy blocks a server tool, which the provider client then leaves out
+// for the rest of the session. It may be called from any goroutine.
+func (e *Engine) NoteServerToolBlocked(toolType string) {
+	e.appendNotice(e.currentTurnID(), fmt.Sprintf(
+		"%s is turned off by this OpenRouter workspace's server tool policy, so ace continues without it for this session. A workspace admin can allow it on the workspace's Server Tools page.",
+		serverToolDisplayName(toolType)))
+}
+
+// RecordLateUsage adds the cost of a request whose stream ended without
+// reporting usage (it was canceled or failed), which the provider client
+// looked up afterwards. It may be called from any goroutine.
+func (e *Engine) RecordLateUsage(u provider.Usage) {
+	if u.CostUSD <= 0 {
+		return
+	}
+	e.mu.Lock()
+	e.telemetry.CachedTokens += u.CachedTokens
+	e.telemetry.TotalOutputTokens += u.OutputTokens
+	e.telemetry.TotalReasoningTokens += u.ReasoningTokens
+	e.telemetry.TotalCostUSD += u.CostUSD
+	e.mu.Unlock()
+
+	raw, _ := json.Marshal(u)
+	_, _ = e.cfg.Store.AppendAudit(e.currentTurnID(), e.activeStepID(), session.AuditRecord{
+		Kind:    session.AuditUsage,
+		Summary: fmt.Sprintf("late cost=$%.4f for a request that ended without reporting usage", u.CostUSD),
+		Detail:  raw,
+	})
+	e.emitTelemetry()
+}
+
+// measureActiveContext probes the exact input size of the next main-model
+// request and records it in telemetry. ok is false if the probe failed for a
+// non-fatal reason (the caller then falls back to compacting on the upper
+// bound). A non-nil fatalErr ends the turn (context cancellation or a
+// rejected TLS downgrade).
+func (e *Engine) measureActiveContext(ctx context.Context) (tokens int, ok bool, fatalErr error) {
+	for {
+		e.setPhase("measuring context")
+		t0 := time.Now()
+		u, err := e.cfg.Client.ProbeInputTokens(ctx, provider.Request{
+			Model:       e.cfg.MainModel,
+			Effort:      e.cfg.MainEffort,
+			Input:       e.cfg.Store.ActiveContext(e.systemPrompt),
+			Tools:       e.tools,
+			ServerTools: e.serverTools,
+		})
+		e.addMainTime(time.Since(t0))
+		if u != (provider.Usage{}) {
+			e.recordMainUsage(u)
+		}
+		if err != nil {
+			var tlsErr *provider.TLSDowngradeError
+			if errors.As(err, &tlsErr) {
+				if e.awaitTLSApproval(ctx, tlsErr) {
+					continue
+				}
+				return 0, false, tlsErr
+			}
+			if ctx.Err() != nil {
+				return 0, false, ctx.Err()
+			}
+			return 0, false, nil
+		}
+		if u.InputTokens <= 0 {
+			return 0, false, nil
+		}
+		e.mu.Lock()
+		e.telemetry.CurrentInputTokens = u.InputTokens
+		e.telemetry.InputTokensUpperBound = false
+		e.mu.Unlock()
+		e.emitTelemetry()
+		return u.InputTokens, true, nil
+	}
+}
+
+// knownInputTokensLocked returns the measured context size for compaction to
+// report, or 0 when only an upper bound is known.
+func (e *Engine) knownInputTokensLocked() int {
+	if e.telemetry.InputTokensUpperBound {
+		return 0
+	}
+	return e.telemetry.CurrentInputTokens
+}
+
 func (e *Engine) updateToolCard(callID string, fn func(*hitl.ToolCard)) {
 	e.mu.Lock()
 	if st := e.board.ActiveStep(); st != nil {
@@ -3081,8 +3488,12 @@ func (e *Engine) recordError(turnID int, stepID string, err error) {
 	e.emit(Event{Kind: EventError, TurnID: turnID, StepID: stepID, Err: err, Message: err.Error()})
 }
 
+// cloneBoardLocked copies the board for publishing. The engine changes only
+// the current turn, so each earlier turn is copied once and the copy is
+// shared by every later published board (which subscribers treat as
+// read-only); only the current turn is copied on every call.
 func (e *Engine) cloneBoardLocked() *hitl.Board {
-	return e.board.Clone()
+	return e.board.CloneShared(e.sharedTurns)
 }
 
 func (e *Engine) emitBoard(flipped bool) {
@@ -3152,7 +3563,9 @@ func isReplaceableEvent(kind EventKind) bool {
 func cloneEventForSubscriber(ev Event) Event {
 	cp := ev
 	if ev.Board != nil {
-		cp.Board = ev.Board.Clone()
+		// Earlier turns of a published board are already shared, read-only
+		// copies; only its current turn needs a copy per subscriber.
+		cp.Board = ev.Board.CloneShared(nil)
 	}
 	if ev.Telemetry != nil {
 		t := *ev.Telemetry

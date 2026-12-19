@@ -307,6 +307,7 @@ func TestSubmitComposerKeepsAttachmentAddedDuringSubmit(t *testing.T) {
 	}
 	a.composer.SetText("see attached")
 	a.submitComposer()
+	waitForUI(t, a, func() bool { return !a.submitting })
 
 	if len(sent) != 1 || sent[0].Filename != "early.pdf" {
 		t.Fatalf("expected only early.pdf to be submitted, got %+v", sent)
@@ -334,12 +335,16 @@ func TestShellWarningIsShownAboveComposer(t *testing.T) {
 	}
 }
 
-func TestComposerSubmitErrorIsLabeledAndDrawnImmediately(t *testing.T) {
+func TestComposerSubmitErrorIsLabeledAndRedrawn(t *testing.T) {
 	env := newTestEnv(t, noopClient{})
 	a := env.app
 	var redraws atomic.Int32
 	a.redraw = func() { redraws.Add(1) }
+	release := make(chan struct{})
+	var calls atomic.Int32
 	a.submitUserInput = func(string, []session.ContentPart) error {
+		calls.Add(1)
+		<-release
 		return errors.New("append user item: fsync: disk full")
 	}
 
@@ -350,10 +355,24 @@ func TestComposerSubmitErrorIsLabeledAndDrawnImmediately(t *testing.T) {
 	// Bare Enter submits through the editor's SubmitEvent path.
 	h.router.Queue(key.Event{Name: key.NameReturn, State: key.Press})
 	h.frame(a)
+	if !containsLabel(h.labels(), "Sending…") {
+		t.Fatalf("expected a sending status in the frame that handled Enter; labels: %q", h.labels())
+	}
+	// A second submit while the first is in flight is ignored.
+	a.submitComposer()
 
+	close(release)
+	waitForUI(t, a, func() bool { return !a.submitting })
+	if n := calls.Load(); n != 1 {
+		t.Fatalf("expected one send while the first was in flight, got %d", n)
+	}
+	h.frame(a)
 	labels := h.labels()
 	if !containsLabel(labels, "Send failed: append user item: fsync: disk full") {
-		t.Fatalf("expected the submit error in the frame that handled Enter; labels: %q", labels)
+		t.Fatalf("expected the submit error after the send finished; labels: %q", labels)
+	}
+	if containsLabel(labels, "Sending…") {
+		t.Fatalf("expected the sending status to clear; labels: %q", labels)
 	}
 	if l, ok := labelContaining(labels, "Attachment error"); ok {
 		t.Fatalf("a non-attachment error must not be labeled as an attachment error: %q", l)
@@ -1242,7 +1261,11 @@ func TestResolveLocalImagePath(t *testing.T) {
 		"img/a\x00.png",
 	}
 	if runtime.GOOS == "windows" {
-		rejected = append(rejected, `\\server\share\a.png`, `\\?\C:\a.png`, `\\.\pipe\x`, "C:a.png")
+		rejected = append(rejected, `\\server\share\a.png`, `\\?\C:\a.png`, `\\.\pipe\x`, "C:a.png",
+			// NT-namespace forms reach network shares without two leading
+			// separators, in any mix of slashes and through file URLs.
+			`\??\UNC\server\share\a.png`, `/??/UNC/server/share/a.png`, `\??/UNC\server/share\a.png`,
+			"file:///%3F%3F/UNC/server/share/a.png", `\??\C:\a.png`)
 	}
 	for _, dest := range rejected {
 		if got, err := resolveLocalImagePath(dest, work); err == nil {

@@ -409,6 +409,7 @@ func TestComposerCtrlReturnSubmitsWhenFocused(t *testing.T) {
 	router.Queue(key.Event{Name: key.NameReturn, Modifiers: key.ModCtrl, State: key.Press})
 	// Frame 3 dispatches Ctrl+Return to the root shortcut while the composer is focused.
 	frame(false)
+	waitForUI(t, appUI, func() bool { return !appUI.submitting })
 	if appUI.composer.Text() != "" {
 		t.Fatalf("expected Ctrl+Return to submit and clear composer, remaining=%q", appUI.composer.Text())
 	}
@@ -655,7 +656,7 @@ func TestIBMPlexGlyphCoverageInlineImagePreviewAndEmptyStepCard(t *testing.T) {
 	// 1. Every non-ASCII glyph retained as text in ace's UI chrome must resolve to a
 	// non-.notdef glyph index in both IBM Plex Sans and IBM Plex Mono (without relying on OS fonts).
 	strictShaper := text.NewShaper(text.NoSystemFonts(), text.WithCollection(col))
-	requiredRunes := []rune{'✓', '–', '—', '•', '×', '…', escapeOpen, escapeClose}
+	requiredRunes := []rune{'✓', '–', '—', '−', '≤', '•', '×', '…', escapeOpen, escapeClose}
 	for _, tf := range []font.Typeface{fonts.SansTypeface, fonts.MonoTypeface} {
 		for _, r := range requiredRunes {
 			strictShaper.LayoutString(text.Parameters{
@@ -873,6 +874,7 @@ func TestComposerEnterSubmitsAndShiftEnterInsertsNewline(t *testing.T) {
 	// Bare Enter must submit the multi-line message and clear the composer.
 	router.Queue(key.Event{Name: key.NameReturn, State: key.Press})
 	frame(false)
+	waitForUI(t, appUI, func() bool { return !appUI.submitting })
 	if got := appUI.composer.Text(); got != "" {
 		t.Fatalf("expected bare Return to submit and clear composer, remaining=%q", got)
 	}
@@ -964,6 +966,8 @@ func TestSmoothAutoFollowUpwardScrollDetachAndScrollToBottomButton(t *testing.T)
 		t.Fatalf("expected multi-frame smooth glide rather than single-frame snap, took %d frames", framesToBottom)
 	}
 
+	posBefore := appUI.middleList.Position
+
 	// Queue an intentional upward wheel scroll inside the Middle pane (X=600, Y=350).
 	router.Queue(pointer.Event{
 		Kind:     pointer.Scroll,
@@ -971,14 +975,26 @@ func TestSmoothAutoFollowUpwardScrollDetachAndScrollToBottomButton(t *testing.T)
 		Position: f32.Pt(600, 350),
 		Scroll:   f32.Pt(0, -320),
 	})
-	for i := 0; i < 12; i++ {
-		stepFrame()
-	}
+	stepFrame()
 	if appUI.middlePinnedBottom {
 		t.Fatal("expected upward wheel scroll to detach middlePinnedBottom immediately")
 	}
+	for i := 0; i < 60 && appUI.middleWheelRemPx != 0; i++ {
+		stepFrame()
+	}
 	if !appUI.middleList.Position.BeforeEnd {
 		t.Fatalf("expected upward wheel scroll to move viewport above bottom, pos=%+v", appUI.middleList.Position)
+	}
+	// The glide covers the whole scroll, though it crosses into earlier
+	// blocks. Every block it scrolled past was laid out, so its height is
+	// known.
+	posAfter := appUI.middleList.Position
+	moved := posBefore.Offset - posAfter.Offset
+	for i := posAfter.First; i < posBefore.First; i++ {
+		moved += appUI.middleHeights[i]
+	}
+	if moved != 320 {
+		t.Fatalf("expected the upward scroll to move 320px, moved %dpx (from %+v to %+v)", moved, posBefore, posAfter)
 	}
 
 	// Appending new blocks while detached must NOT yank the user's scroll position to bottom.

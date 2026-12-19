@@ -22,6 +22,11 @@ const (
 	KindReasoning  ItemKind = "reasoning"
 	KindToolCall   ItemKind = "tool_call"
 	KindToolResult ItemKind = "tool_result"
+	// KindServerTool is a call that OpenRouter ran on its own servers during a
+	// response (such as a web search), together with its result. RawItem holds
+	// the provider's output item verbatim and is replayed as-is; ToolName holds
+	// its type (for example "openrouter:web_search") and CallID its item ID.
+	KindServerTool ItemKind = "server_tool"
 )
 
 // PartKind identifies a typed segment inside a message or multimodal tool result.
@@ -52,14 +57,15 @@ type Item struct {
 	Parts []ContentPart `json:"parts,omitempty"`
 	Phase string        `json:"phase,omitempty"` // optional "commentary" | "final_answer"
 
-	// Reasoning fields (KindReasoning)
+	// Reasoning fields (KindReasoning); RawItem also holds KindServerTool items.
 	ReasoningID      string          `json:"reasoning_id,omitempty"`
 	Summary          []string        `json:"summary,omitempty"`
 	ReasoningText    string          `json:"reasoning_text,omitempty"`
 	EncryptedContent string          `json:"encrypted_content,omitempty"`
 	RawItem          json.RawMessage `json:"raw_item,omitempty"`
 
-	// Tool call / result fields (KindToolCall, KindToolResult)
+	// Tool call / result fields (KindToolCall, KindToolResult; KindServerTool
+	// uses CallID and ToolName too)
 	CallID string `json:"call_id,omitempty"`
 	// CallSeq (KindToolResult only) is the seq of the KindToolCall record this
 	// result answers. Providers may reuse call IDs across turns (e.g. "call_0"),

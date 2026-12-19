@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -20,6 +21,17 @@ const (
 	// exprCacheGeneration is the number of compiled expressions kept per cache
 	// generation; the cache holds at most two generations.
 	exprCacheGeneration = 1024
+
+	// MaxExprStringBytes caps the length of a string built by +. Without it,
+	// computed variables that each concatenate the previous one with itself
+	// double in size at every step and exhaust memory within a few dozen
+	// steps.
+	MaxExprStringBytes = 16 << 10
+
+	// maxInterpolatedBytes caps the text InterpolateTemplate produces from a
+	// template, so a long template that repeats a placeholder cannot multiply
+	// a large value into an unbounded label.
+	maxInterpolatedBytes = 64 << 10
 )
 
 // NonNumberMarker is the text rendered wherever a numeric result is not a
@@ -462,25 +474,56 @@ func forEachTemplateExpr(text string, fn func(expr string)) {
 // outside placeholders is copied verbatim except that \{{ becomes a literal
 // {{; a placeholder whose expression fails to evaluate is left exactly as
 // written. Values are formatted with FormatValue, so non-finite numbers
-// render as NonNumberMarker.
+// render as NonNumberMarker. Output longer than maxInterpolatedBytes is cut
+// at a character boundary and ends with "…"; placeholders after the cut are
+// not evaluated.
 func InterpolateTemplate(text string, vars map[string]any) string {
 	if !strings.Contains(text, "{{") {
 		return text
 	}
 	var out strings.Builder
-	scanTemplate(text, func(s string) {
-		out.WriteString(s)
-	}, func(raw string) {
-		val, err := EvalExpr(strings.TrimSpace(raw), vars)
-		if err != nil {
-			out.WriteString("{{")
-			out.WriteString(raw)
-			out.WriteString("}}")
+	full := false
+	write := func(s string) {
+		if full {
 			return
 		}
-		out.WriteString(FormatValue(val))
+		if room := maxInterpolatedBytes - out.Len(); len(s) > room {
+			out.WriteString(truncateAtRuneBoundary(s, room))
+			out.WriteString("…")
+			full = true
+			return
+		}
+		out.WriteString(s)
+	}
+	scanTemplate(text, write, func(raw string) {
+		if full {
+			return
+		}
+		val, err := EvalExpr(strings.TrimSpace(raw), vars)
+		if err != nil {
+			write("{{")
+			write(raw)
+			write("}}")
+			return
+		}
+		write(FormatValue(val))
 	})
 	return out.String()
+}
+
+// truncateAtRuneBoundary returns the longest prefix of s that is at most n
+// bytes long and does not split a UTF-8 sequence.
+func truncateAtRuneBoundary(s string, n int) string {
+	if n <= 0 {
+		return ""
+	}
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }
 
 // FormatValue renders an expression result for display: numbers via
@@ -1116,11 +1159,19 @@ func evalNode(n *astNode, vars map[string]any) (any, error) {
 		case "!=":
 			return !valuesEqual(lv, rv), nil
 		case "+":
-			if ls, ok := lv.(string); ok {
-				return ls + FormatValue(rv), nil
-			}
-			if rs, ok := rv.(string); ok {
-				return FormatValue(lv) + rs, nil
+			ls, lStr := lv.(string)
+			rs, rStr := rv.(string)
+			if lStr || rStr {
+				if !lStr {
+					ls = FormatValue(lv)
+				}
+				if !rStr {
+					rs = FormatValue(rv)
+				}
+				if len(ls)+len(rs) > MaxExprStringBytes {
+					return nil, fmt.Errorf("string result exceeds %d bytes", MaxExprStringBytes)
+				}
+				return ls + rs, nil
 			}
 			lf, err := toFloat(lv)
 			if err != nil {

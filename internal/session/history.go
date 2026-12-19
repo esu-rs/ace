@@ -234,6 +234,8 @@ func itemTextForMetrics(it Item) string {
 		return it.ToolName + "(" + it.Arguments + ")"
 	case KindToolResult:
 		return it.OutputText
+	case KindServerTool:
+		return ParseServerToolCall(it).Text(0)
 	default:
 		return ""
 	}
@@ -274,6 +276,12 @@ func previewLine(it Item, maxRunes int) string {
 			prefix += " ERROR"
 		}
 		raw = fmt.Sprintf("%s: %s", prefix, it.OutputText)
+	case KindServerTool:
+		call := ParseServerToolCall(it)
+		raw = call.Type + " " + call.Summary()
+		if call.Failed() {
+			raw += " ERROR"
+		}
 	}
 	raw = strings.Join(strings.Fields(raw), " ")
 	runes := []rune(raw)
@@ -507,7 +515,7 @@ func (s *Store) queryToolIndex(q HistoryQuery, re *regexp.Regexp, limit, maxByte
 
 	var matched []HistoryEntry
 	for _, rec := range s.records {
-		if rec.Kind != RecordItem || rec.Item == nil || rec.Item.Kind != KindToolCall {
+		if rec.Kind != RecordItem || rec.Item == nil || (rec.Item.Kind != KindToolCall && rec.Item.Kind != KindServerTool) {
 			continue
 		}
 		if !matchesTurnAndSeq(rec, q) {
@@ -517,6 +525,26 @@ func (s *Store) queryToolIndex(q HistoryQuery, re *regexp.Regexp, limit, maxByte
 			continue
 		}
 		if q.CallID != "" && rec.Item.CallID != q.CallID {
+			continue
+		}
+		if rec.Item.Kind == KindServerTool {
+			// A server tool's call and result are one item, with no reviewer
+			// verdict.
+			call := ParseServerToolCall(*rec.Item)
+			entry := HistoryEntry{
+				Seq:       rec.Seq,
+				TurnID:    rec.TurnID,
+				StepID:    rec.StepID,
+				Kind:      KindServerTool,
+				CallID:    rec.Item.CallID,
+				ToolName:  rec.Item.ToolName,
+				Arguments: call.Arguments(),
+				IsError:   call.Failed(),
+			}
+			if re != nil && !re.MatchString(entry.ToolName) && !re.MatchString(entry.Arguments) {
+				continue
+			}
+			matched = append(matched, entry)
 			continue
 		}
 		entry := HistoryEntry{
@@ -611,6 +639,11 @@ func (s *Store) queryItems(q HistoryQuery, re *regexp.Regexp, limit, maxBytes in
 			entry.TotalBytes = it.TotalBytes
 			entry.TotalLines = it.TotalLines
 			entry.spillPath = it.SpillPath
+		case KindServerTool:
+			call := ParseServerToolCall(*it)
+			entry.Arguments = call.Arguments()
+			entry.Text = call.Text(0)
+			entry.IsError = call.Failed()
 		}
 		if re != nil && !re.MatchString(entry.Text) && (entry.Arguments == "" || !re.MatchString(entry.Arguments)) && (entry.ToolName == "" || !re.MatchString(entry.ToolName)) {
 			continue

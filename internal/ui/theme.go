@@ -10,6 +10,7 @@ import (
 	"gioui.org/font"
 	"gioui.org/io/clipboard"
 	"gioui.org/layout"
+	"gioui.org/op"
 	"gioui.org/op/clip"
 	"gioui.org/op/paint"
 	"gioui.org/text"
@@ -237,6 +238,30 @@ func copyToClipboard(gtx layout.Context, text string) {
 		Type: "application/text",
 		Data: io.NopCloser(strings.NewReader(text)),
 	})
+}
+
+// layoutSelectableLabel lays out lbl, whose State must be set, as
+// LabelStyle.Layout does, except that it does not copy the selectable's whole
+// text out on every frame to detect a change: Selectable.SetText compares the
+// text with the one it last set instead, which keeps frames cheap while long
+// tool outputs and code blocks are on screen.
+func layoutSelectableLabel(gtx layout.Context, lbl material.LabelStyle) layout.Dimensions {
+	s := lbl.State
+	s.SetText(lbl.Text)
+	s.Alignment = lbl.Alignment
+	s.MaxLines = lbl.MaxLines
+	s.Truncator = lbl.Truncator
+	s.WrapPolicy = lbl.WrapPolicy
+	s.LineHeight = lbl.LineHeight
+	s.LineHeightScale = lbl.LineHeightScale
+	return s.Layout(gtx, lbl.Shaper, lbl.Font, lbl.TextSize, colorMaterial(gtx, lbl.Color), colorMaterial(gtx, lbl.SelectionColor))
+}
+
+// colorMaterial records a paint material of color c.
+func colorMaterial(gtx layout.Context, c color.NRGBA) op.CallOp {
+	m := op.Record(gtx.Ops)
+	paint.ColorOp{Color: c}.Add(gtx.Ops)
+	return m.Stop()
 }
 
 func drawDividerH(gtx layout.Context) layout.Dimensions {

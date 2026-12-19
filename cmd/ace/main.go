@@ -87,6 +87,16 @@ func main() {
 				e.UpdateTLSStatus(st)
 			}
 		},
+		OnServerToolBlocked: func(toolType string) {
+			if e := engPtr.Load(); e != nil {
+				e.NoteServerToolBlocked(toolType)
+			}
+		},
+		OnLateUsage: func(u provider.Usage) {
+			if e := engPtr.Load(); e != nil {
+				e.RecordLateUsage(u)
+			}
+		},
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "ace: initialize provider client: %v\n", err)
@@ -125,7 +135,8 @@ func main() {
 	}
 	fmt.Fprintf(os.Stderr, "  main      : %s [%s]\n", mainModel, mainEffort)
 	fmt.Fprintf(os.Stderr, "  reviewer  : %s [%s]\n", revModel, revEffort)
-	fmt.Fprintf(os.Stderr, "  endpoint  : %s (ZDR enforced, TLS 1.3 + PQC required)\n", cfg.BaseURL)
+	fmt.Fprintf(os.Stderr, "  endpoint  : %s (ZDR enforced for inference, TLS 1.3 + PQC required)\n", cfg.BaseURL)
+	fmt.Fprintf(os.Stderr, "  web tools : search and fetch via Exa (outside ZDR), date and time\n")
 	fmt.Fprintf(os.Stderr, "  log dir   : %s\n", store.Dir())
 
 	// Keep terminal attached in foreground; clean Ctrl+C shutdown cancels active

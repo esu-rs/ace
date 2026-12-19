@@ -549,7 +549,7 @@ func (a *App) layoutMDCodeBlock(gtx layout.Context, blockKey string, b mdBlock, 
 			lbl.Font.Typeface = fonts.MonoTypeface
 			lbl.TextSize = codeSize
 			lbl.Color = uiPalette.Text
-			return lbl.Layout(gtx)
+			return layoutSelectableLabel(gtx, lbl)
 		}))
 		if b.CodeLang == "" {
 			rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {

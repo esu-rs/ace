@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,14 +25,23 @@ import (
 )
 
 const (
-	defaultIdleTimeout    = 90 * time.Second
-	defaultDialTimeout    = 15 * time.Second
-	defaultMaxRetries     = 4
-	defaultBaseBackoff    = 750 * time.Millisecond
-	defaultMaxBackoff     = 12 * time.Second
-	maxProbeResponseBytes = 4 * 1024 * 1024
-	maxRawErrorMsgBytes   = 1024
+	defaultIdleTimeout  = 90 * time.Second
+	defaultDialTimeout  = 15 * time.Second
+	defaultMaxRetries   = 4
+	defaultBaseBackoff  = 750 * time.Millisecond
+	defaultMaxBackoff   = 12 * time.Second
+	maxRawErrorMsgBytes = 1024
+	// maxGenerationIDBytes bounds a response ID that is looked up in
+	// generation stats.
+	maxGenerationIDBytes = 256
+	// maxGenerationStatsBytes bounds a generation-stats response body.
+	maxGenerationStatsBytes = 1 << 20
 )
+
+// defaultCostLookupDelays are the waits before each generation-stats lookup
+// for a request whose stream ended without reporting usage; OpenRouter
+// publishes the stats shortly after a generation ends.
+var defaultCostLookupDelays = []time.Duration{2 * time.Second, 5 * time.Second, 10 * time.Second, 20 * time.Second}
 
 var errSSEStop = errors.New("sse terminal event processed")
 
@@ -45,6 +55,15 @@ type Options struct {
 	RootCAs       *x509.CertPool // optional; primarily for TLS tests
 	DialContext   func(ctx context.Context, network, addr string) (net.Conn, error)
 	OnTLSVerified func(TLSStatus)
+	// OnServerToolBlocked is called once for each server tool that the
+	// OpenRouter workspace's server tool policy blocks. The client then leaves
+	// that tool out of every later request.
+	OnServerToolBlocked func(toolType string)
+	// OnLateUsage receives the cost of a request whose stream ended without
+	// reporting usage (because it was canceled or failed after OpenRouter
+	// accepted it), looked up afterwards in OpenRouter's generation stats. It
+	// is called from a background goroutine. Nil disables the lookup.
+	OnLateUsage func(Usage)
 }
 
 // OpenRouterClient implements Client against OpenRouter's stateless
@@ -61,6 +80,15 @@ type OpenRouterClient struct {
 	rootCAs     *x509.CertPool
 	dialContext func(ctx context.Context, network, addr string) (net.Conn, error)
 	streamSeq   atomic.Uint64
+
+	onServerToolBlocked func(string)
+	onLateUsage         func(Usage)
+	costLookupDelays    []time.Duration
+
+	// blockedServerTools holds server tool types that the workspace's server
+	// tool policy rejected; requests omit them for the rest of the session.
+	blockedMu          sync.Mutex
+	blockedServerTools map[string]bool
 
 	httpMu     sync.RWMutex
 	httpClient *http.Client
@@ -106,15 +134,19 @@ func NewOpenRouterClient(opts Options) (*OpenRouterClient, error) {
 
 	guard := &tlsPolicyGuard{onVerified: opts.OnTLSVerified}
 	c := &OpenRouterClient{
-		baseURL:     base,
-		targetHost:  u.Hostname(),
-		apiKey:      opts.APIKey,
-		idleTimeout: idle,
-		maxRetries:  maxRetries,
-		baseBackoff: backoff,
-		tlsGuard:    guard,
-		rootCAs:     opts.RootCAs,
-		dialContext: opts.DialContext,
+		baseURL:             base,
+		targetHost:          u.Hostname(),
+		apiKey:              opts.APIKey,
+		idleTimeout:         idle,
+		maxRetries:          maxRetries,
+		baseBackoff:         backoff,
+		tlsGuard:            guard,
+		rootCAs:             opts.RootCAs,
+		dialContext:         opts.DialContext,
+		onServerToolBlocked: opts.OnServerToolBlocked,
+		onLateUsage:         opts.OnLateUsage,
+		costLookupDelays:    defaultCostLookupDelays,
+		blockedServerTools:  make(map[string]bool),
 	}
 	c.rebuildHTTPClient()
 	return c, nil
@@ -199,6 +231,11 @@ type openRouterTool struct {
 	Strict      bool            `json:"strict,omitempty"`
 }
 
+type openRouterServerTool struct {
+	Type       string          `json:"type"`
+	Parameters json.RawMessage `json:"parameters,omitempty"`
+}
+
 type openRouterTextCfg struct {
 	Format *openRouterTextFormat `json:"format,omitempty"`
 }
@@ -219,9 +256,10 @@ type responsesRequestBody struct {
 	CacheControl      *openRouterCacheControl `json:"cache_control,omitempty"`
 	Include           []string                `json:"include,omitempty"`
 	Reasoning         *openRouterReasoningCfg `json:"reasoning,omitempty"`
-	Tools             []openRouterTool        `json:"tools,omitempty"`
+	Tools             []any                   `json:"tools,omitempty"` // openRouterTool and openRouterServerTool
 	ToolChoice        string                  `json:"tool_choice,omitempty"`
 	ParallelToolCalls *bool                   `json:"parallel_tool_calls,omitempty"`
+	MaxToolCalls      int                     `json:"max_tool_calls,omitempty"`
 	Text              *openRouterTextCfg      `json:"text,omitempty"`
 	MaxOutputTokens   int                     `json:"max_output_tokens,omitempty"`
 }
@@ -256,8 +294,8 @@ func buildResponsesPayload(req Request, stream bool, fallbackMultimodalToolOutpu
 		}
 		body.Reasoning = rc
 	}
-	if !req.DisableTools && len(req.Tools) > 0 {
-		tools := make([]openRouterTool, 0, len(req.Tools))
+	if !req.DisableTools && (len(req.Tools) > 0 || len(req.ServerTools) > 0) {
+		tools := make([]any, 0, len(req.Tools)+len(req.ServerTools))
 		for _, t := range req.Tools {
 			params := t.Parameters
 			if len(bytes.TrimSpace(params)) == 0 {
@@ -271,6 +309,13 @@ func buildResponsesPayload(req Request, stream bool, fallbackMultimodalToolOutpu
 				Strict:      t.Strict,
 			})
 		}
+		for _, st := range req.ServerTools {
+			var params json.RawMessage
+			if len(bytes.TrimSpace(st.Parameters)) > 0 {
+				params = st.Parameters
+			}
+			tools = append(tools, openRouterServerTool{Type: st.Type, Parameters: params})
+		}
 		body.Tools = tools
 		choice := strings.TrimSpace(req.ToolChoice)
 		if choice == "" {
@@ -279,6 +324,9 @@ func buildResponsesPayload(req Request, stream bool, fallbackMultimodalToolOutpu
 		body.ToolChoice = choice
 		ptc := true
 		body.ParallelToolCalls = &ptc
+		if len(req.ServerTools) > 0 {
+			body.MaxToolCalls = MaxServerToolCalls
+		}
 	}
 	if req.JSONSchema != nil {
 		body.Text = &openRouterTextCfg{
@@ -347,6 +395,14 @@ func encodeInputItems(items []session.Item, fallbackMultimodalToolOutput bool) (
 			if len(raw) > 0 {
 				out = append(out, raw)
 			}
+
+		case session.KindServerTool:
+			// Replayed verbatim: the item carries both the call and its result
+			// (such as a fetched page), which the model needs on later steps.
+			if !json.Valid(it.RawItem) {
+				return nil, false, fmt.Errorf("server tool item %q has no valid raw item to replay", it.CallID)
+			}
+			out = append(out, it.RawItem)
 
 		case session.KindToolCall:
 			args := it.Arguments
@@ -571,8 +627,21 @@ func encodeReasoningItem(it session.Item) (json.RawMessage, error) {
 
 // StreamResponse executes a stateless streaming Responses call with bounded
 // retries on transient failures and automatic multimodal tool-output fallback.
+// Server tools that the workspace's server tool policy blocks are left out:
+// when OpenRouter rejects a request for one, the client records the block,
+// reports it through Options.OnServerToolBlocked, and resends the request
+// without that tool.
 func (c *OpenRouterClient) StreamResponse(ctx context.Context, req Request) (<-chan StreamEvent, error) {
-	payload, hasMultimodalToolOut, err := buildResponsesPayload(req, true, false)
+	return c.streamResponse(ctx, req, false, nil)
+}
+
+// streamResponse implements StreamResponse. With fallbackMM set, it sends
+// multimodal tool output in the fallback form from the start. onFallback, if
+// not nil, is called from the stream goroutine, before the channel closes,
+// when the stream switches to the fallback form.
+func (c *OpenRouterClient) streamResponse(ctx context.Context, req Request, fallbackMM bool, onFallback func()) (<-chan StreamEvent, error) {
+	req = c.withoutBlockedServerTools(req)
+	payload, hasMultimodalToolOut, err := buildResponsesPayload(req, true, fallbackMM)
 	if err != nil {
 		return nil, err
 	}
@@ -581,7 +650,7 @@ func (c *OpenRouterClient) StreamResponse(ctx context.Context, req Request) (<-c
 	go func() {
 		defer close(ch)
 
-		useFallback := false
+		useFallback := fallbackMM
 		curPayload := payload
 
 		for attempt := 0; ; attempt++ {
@@ -589,10 +658,29 @@ func (c *OpenRouterClient) StreamResponse(ctx context.Context, req Request) (<-c
 			if completed {
 				return
 			}
+			if _, ok := serverToolPolicyError(retryableErr); ok {
+				if req.DisableTools || !c.blockServerToolsRejectedBy(retryableErr, req.ServerTools) {
+					sendEvent(ctx, ch, StreamEvent{Type: EventFailed, Err: retryableErr})
+					return
+				}
+				// Resend at once without the blocked tool; this is not a retry.
+				req = c.withoutBlockedServerTools(req)
+				rebuilt, _, buildErr := buildResponsesPayload(req, true, useFallback)
+				if buildErr != nil {
+					sendEvent(ctx, ch, StreamEvent{Type: EventFailed, Err: buildErr})
+					return
+				}
+				curPayload = rebuilt
+				attempt--
+				continue
+			}
 			if tryMultimodalFallback && !useFallback {
 				fbPayload, _, fbErr := buildResponsesPayload(req, true, true)
 				if fbErr == nil {
 					useFallback = true
+					if onFallback != nil {
+						onFallback()
+					}
 					curPayload = fbPayload
 					attempt = -1
 					continue
@@ -635,6 +723,82 @@ func (c *OpenRouterClient) StreamResponse(ctx context.Context, req Request) (<-c
 	}()
 
 	return ch, nil
+}
+
+// blockedToolPattern extracts the tool that a server tool policy rejection
+// names, as in "Tool 'openrouter:web_search' is blocked by this workspace's
+// server tool policy."
+var blockedToolPattern = regexp.MustCompile(`(?i)tool '([^']+)' is blocked`)
+
+// serverToolPolicyError returns err as an *APIError when it is OpenRouter
+// rejecting a request (HTTP 403) because the workspace's server tool policy
+// blocks a server tool in it.
+func serverToolPolicyError(err error) (*APIError, bool) {
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusForbidden {
+		return nil, false
+	}
+	if !strings.Contains(strings.ToLower(apiErr.Message+" "+apiErr.UpstreamRaw), "server tool policy") {
+		return nil, false
+	}
+	return apiErr, true
+}
+
+// blockServerToolsRejectedBy records the server tools that a server tool
+// policy rejection blocks: the one it names, or every server tool in tools if
+// it names none. It reports each newly blocked tool through
+// onServerToolBlocked, and returns whether any tool in tools is blocked, that
+// is, whether resending without the blocked tools can succeed.
+func (c *OpenRouterClient) blockServerToolsRejectedBy(err error, tools []ServerTool) bool {
+	apiErr, ok := serverToolPolicyError(err)
+	if !ok || len(tools) == 0 {
+		return false
+	}
+	named := ""
+	if m := blockedToolPattern.FindStringSubmatch(apiErr.Message + " " + apiErr.UpstreamRaw); m != nil {
+		named = strings.TrimSpace(m[1])
+	}
+	matched := false
+	var newlyBlocked []string
+	c.blockedMu.Lock()
+	for _, t := range tools {
+		if named != "" && !strings.EqualFold(t.Type, named) {
+			continue
+		}
+		matched = true
+		if !c.blockedServerTools[t.Type] {
+			c.blockedServerTools[t.Type] = true
+			newlyBlocked = append(newlyBlocked, t.Type)
+		}
+	}
+	c.blockedMu.Unlock()
+	if c.onServerToolBlocked != nil {
+		for _, t := range newlyBlocked {
+			c.onServerToolBlocked(t)
+		}
+	}
+	return matched
+}
+
+// withoutBlockedServerTools returns req without the server tools that the
+// workspace's server tool policy blocks.
+func (c *OpenRouterClient) withoutBlockedServerTools(req Request) Request {
+	if len(req.ServerTools) == 0 {
+		return req
+	}
+	c.blockedMu.Lock()
+	defer c.blockedMu.Unlock()
+	if len(c.blockedServerTools) == 0 {
+		return req
+	}
+	kept := make([]ServerTool, 0, len(req.ServerTools))
+	for _, t := range req.ServerTools {
+		if !c.blockedServerTools[t.Type] {
+			kept = append(kept, t)
+		}
+	}
+	req.ServerTools = kept
+	return req
 }
 
 // errRedirectRefused is returned for any HTTP redirect from the provider.
@@ -757,6 +921,10 @@ func (c *OpenRouterClient) runSingleStream(
 		if resp.StatusCode == http.StatusBadRequest && canMultimodalFallback && !isContextLengthError(apiErr) {
 			return false, apiErr, true
 		}
+		if _, blocked := serverToolPolicyError(apiErr); blocked {
+			// StreamResponse resends without the blocked server tool.
+			return false, apiErr, false
+		}
 		if apiErr.Retryable {
 			return false, apiErr, false
 		}
@@ -772,14 +940,24 @@ func (c *OpenRouterClient) runSingleStream(
 		emittedMsgCount       int
 		emittedReasoningCount int
 		emittedToolCount      int
+		emittedServerCount    int
 		emittedIndices        = make(map[int]bool)
 		emittedItemIDs        = make(map[string]bool)
 		emittedCallIDs        = make(map[string]bool)
 		accumText             strings.Builder
 		callNames             = make(map[string]string) // call_id -> tool name
 		itemCallIDs           = make(map[string]string) // item_id -> call_id
-		indexCallIDs          = make(map[int]string)    // output_index -> call_id
+		indexCallIDs          = make(map[int]string)    // output_index -> call_id (or server-tool item ID)
+		// responseID is the generation ID from response.created. If the stream
+		// ends without reporting usage, the cost is looked up by this ID.
+		responseID    string
+		usageReported bool
 	)
+	defer func() {
+		if responseID != "" && !usageReported {
+			c.lookUpLateCost(responseID)
+		}
+	}()
 
 	emitTerminalFallbacks := func(respRaw json.RawMessage) {
 		var env struct {
@@ -793,7 +971,7 @@ func (c *OpenRouterClient) runSingleStream(
 				matched bool
 			}
 			candidates := make([]parsedCandidate, 0, len(env.Output))
-			var matchedMsgs, matchedReasonings, matchedTools int
+			var matchedMsgs, matchedReasonings, matchedTools, matchedServers int
 
 			for idx, rawItem := range env.Output {
 				fbCID := indexCallIDs[idx]
@@ -816,6 +994,8 @@ func (c *OpenRouterClient) runSingleStream(
 						matchedReasonings++
 					case session.KindToolCall:
 						matchedTools++
+					case session.KindServerTool:
+						matchedServers++
 					}
 				}
 				candidates = append(candidates, parsedCandidate{
@@ -838,6 +1018,7 @@ func (c *OpenRouterClient) runSingleStream(
 			if unmatchedTools < 0 {
 				unmatchedTools = 0
 			}
+			unmatchedServers := max(emittedServerCount-matchedServers, 0)
 
 			for _, cand := range candidates {
 				if cand.matched {
@@ -866,6 +1047,12 @@ func (c *OpenRouterClient) runSingleStream(
 					if cand.item.CallID != "" {
 						emittedCallIDs[cand.item.CallID] = true
 					}
+				case session.KindServerTool:
+					if unmatchedServers > 0 {
+						unmatchedServers--
+						continue
+					}
+					emittedServerCount++
 				}
 				emittedIndices[cand.idx] = true
 				if cand.itemID != "" {
@@ -940,7 +1127,28 @@ func (c *OpenRouterClient) runSingleStream(
 				CallID string `json:"call_id"`
 				Name   string `json:"name"`
 			}
-			if json.Unmarshal(env.Item, &meta) == nil && meta.Type == "function_call" {
+			if json.Unmarshal(env.Item, &meta) != nil {
+				break
+			}
+			if isServerToolItemType(meta.Type) {
+				id := strings.TrimSpace(meta.ID)
+				if id == "" {
+					id = strings.TrimSpace(env.ItemID)
+				}
+				if id == "" {
+					id = syntheticCallID(streamID, idx)
+				}
+				// The finished item falls back to this ID if it omits its own.
+				indexCallIDs[idx] = id
+				emittedAny = true
+				rawCopy := append(json.RawMessage(nil), env.Item...)
+				sendEvent(ctx, ch, StreamEvent{
+					Type:     EventServerToolStarted,
+					CallID:   id,
+					ToolName: meta.Type,
+					Item:     &session.Item{Kind: session.KindServerTool, CallID: id, ToolName: meta.Type, RawItem: rawCopy},
+				})
+			} else if meta.Type == "function_call" {
 				cid := strings.TrimSpace(meta.CallID)
 				if cid == "" {
 					cid = strings.TrimSpace(meta.ID)
@@ -1037,14 +1245,27 @@ func (c *OpenRouterClient) runSingleStream(
 					if item.CallID != "" {
 						emittedCallIDs[item.CallID] = true
 					}
+				case session.KindServerTool:
+					emittedServerCount++
 				}
 				sendEvent(ctx, ch, StreamEvent{Type: EventItemDone, Item: &item})
+			}
+
+		case "response.created", "response.in_progress":
+			if responseID == "" {
+				var r struct {
+					ID string `json:"id"`
+				}
+				if json.Unmarshal(env.Response, &r) == nil {
+					responseID = strings.TrimSpace(r.ID)
+				}
 			}
 
 		case "response.completed":
 			gotTerminal = true
 			emitTerminalFallbacks(env.Response)
 			u := extractUsageFromResponse(env.Response)
+			usageReported = u != nil
 			sendEvent(ctx, ch, StreamEvent{Type: EventCompleted, Usage: u})
 			return errSSEStop
 
@@ -1052,6 +1273,7 @@ func (c *OpenRouterClient) runSingleStream(
 			gotTerminal = true
 			emitTerminalFallbacks(env.Response)
 			u := extractUsageFromResponse(env.Response)
+			usageReported = u != nil
 			reason := extractIncompleteReason(env.Response, env.IncompleteDetail)
 			sendEvent(ctx, ch, StreamEvent{
 				Type:             EventIncomplete,
@@ -1114,8 +1336,11 @@ func (c *OpenRouterClient) runSingleStream(
 }
 
 // ProbeInputTokens measures exact upstream input_tokens for req with zero local
-// tokenizer heuristics by issuing a minimal-output non-streaming probe (which
-// also pre-warms the upstream prompt cache when the payload is accepted).
+// tokenizer heuristics by issuing a minimal-output probe (which also pre-warms
+// the upstream prompt cache when the payload is accepted). The probe streams,
+// like every other request, so a large context that takes long to process
+// never runs into the transport's response-header timeout, and it gets the
+// same retries, multimodal tool-output fallback, and server-tool filtering.
 func (c *OpenRouterClient) ProbeInputTokens(ctx context.Context, req Request) (Usage, error) {
 	probeInput := make([]session.Item, len(req.Input), len(req.Input)+1)
 	copy(probeInput, req.Input)
@@ -1125,7 +1350,10 @@ func (c *OpenRouterClient) ProbeInputTokens(ctx context.Context, req Request) (U
 		Parts: []session.ContentPart{{Kind: session.PartText, Text: "Reply with OK."}},
 	})
 
-	tryProbe := func(maxOut int, effort string, fallbackMM bool) (Usage, bool, error) {
+	// Once one probe needs the multimodal tool-output fallback, the later ones
+	// start with it.
+	mmFallback := false
+	tryProbe := func(maxOut int, effort string, withServerTools bool) (Usage, error) {
 		pReq := Request{
 			Model:                     req.Model,
 			Effort:                    effort,
@@ -1137,18 +1365,14 @@ func (c *OpenRouterClient) ProbeInputTokens(ctx context.Context, req Request) (U
 			IncludeEncryptedReasoning: false,
 			MaxOutputTokens:           maxOut,
 		}
-		payload, hasMM, err := buildResponsesPayload(pReq, false, fallbackMM)
-		if err != nil {
-			return Usage{}, false, err
+		if withServerTools && !req.DisableTools && len(req.ServerTools) > 0 {
+			pReq.ServerTools = req.ServerTools
+			// A probe must never run a server tool: the call would be billed,
+			// and input_tokens would then count every inner step of the
+			// response instead of the context once.
+			pReq.ToolChoice = "none"
 		}
-		u, err := c.executeNonStreamingUsage(ctx, payload)
-		return u, hasMM, err
-	}
-
-	// Responses API enforces a minimum max_output_tokens of 16.
-	u, hasMM, err := tryProbe(16, "none", false)
-	if err == nil {
-		return u, nil
+		return c.streamUsage(ctx, pReq, mmFallback, func() { mmFallback = true })
 	}
 
 	isRetryableProbe400 := func(e error) bool {
@@ -1156,113 +1380,136 @@ func (c *OpenRouterClient) ProbeInputTokens(ctx context.Context, req Request) (U
 		return errors.As(e, &ae) && ae.StatusCode == http.StatusBadRequest && !isContextLengthError(ae)
 	}
 
-	if isRetryableProbe400(err) {
-		useFallbackMM := false
-		// If the payload includes multimodal tool outputs, retry with the user-message attachment fallback.
-		if hasMM {
-			if u2, _, err2 := tryProbe(16, "none", true); err2 == nil {
-				return u2, nil
-			} else {
-				if !isRetryableProbe400(err2) {
-					return Usage{}, err2
-				}
-				useFallbackMM = true
-			}
+	probeWith := func(withServerTools bool) (Usage, error) {
+		// Responses API enforces a minimum max_output_tokens of 16.
+		u, err := tryProbe(16, "none", withServerTools)
+		if err == nil || !isRetryableProbe400(err) {
+			return u, err
 		}
-		// Thinking-always models may reject effort="none" or small max_output_tokens
-		// with HTTP 400. Cap probe effort to "minimal" (then "low" if rejected)
-		// rather than forwarding high/xhigh/max, which can violate max_output_tokens=1024
-		// or stall a non-streaming probe against ResponseHeaderTimeout.
+		// Thinking-always models may reject effort="none" or small
+		// max_output_tokens with HTTP 400. Cap probe effort to "minimal" (then
+		// "low" if rejected) rather than forwarding high/xhigh/max, which can
+		// violate max_output_tokens=1024 or make the probe slow.
 		fallbackEffort := "minimal"
 		if req.Effort == "low" {
 			fallbackEffort = "low"
 		}
-		u3, _, err3 := tryProbe(1024, fallbackEffort, useFallbackMM)
-		if err3 == nil {
-			return u3, nil
+		u, err = tryProbe(1024, fallbackEffort, withServerTools)
+		if err == nil || !isRetryableProbe400(err) || fallbackEffort == "low" {
+			return u, err
 		}
-		if fallbackEffort == "minimal" && isRetryableProbe400(err3) {
-			u3, _, err3 = tryProbe(1024, "low", useFallbackMM)
-			if err3 == nil {
-				return u3, nil
-			}
-		}
-		if useFallbackMM && isRetryableProbe400(err3) {
-			u4, _, err4 := tryProbe(1024, "low", false)
-			if err4 == nil {
-				return u4, nil
-			}
-			if !isRetryableProbe400(err4) {
-				return Usage{}, err4
-			}
-		}
-		return Usage{}, err3
+		return tryProbe(1024, "low", withServerTools)
 	}
-	return Usage{}, err
+
+	u, err := probeWith(true)
+	if err != nil && isRetryableProbe400(err) && !req.DisableTools && len(req.ServerTools) > 0 {
+		// The model may reject tool_choice "none", which keeps the probe from
+		// running a server tool. Measure without the server tools instead; the
+		// count then leaves out their (small) definitions.
+		return probeWith(false)
+	}
+	return u, err
 }
 
-func (c *OpenRouterClient) executeNonStreamingUsage(ctx context.Context, payload []byte) (Usage, error) {
-	for attempt := 0; ; attempt++ {
-		reqCtx, cancelReq := context.WithCancel(ctx)
-		httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, c.baseURL+"/responses", bytes.NewReader(payload))
-		if err != nil {
-			cancelReq()
-			return Usage{}, err
-		}
-		httpReq.Header.Set("Authorization", "Bearer "+c.apiKey)
-		httpReq.Header.Set("Content-Type", "application/json")
-
-		resp, err := c.client().Do(httpReq)
-		if err != nil {
-			cancelReq()
-			var tlsErr *TLSDowngradeError
-			if errors.As(err, &tlsErr) || ctx.Err() != nil || attempt >= c.maxRetries || isPermanentTransportError(err) {
-				return Usage{}, err
+// streamUsage streams req (see streamResponse) and returns the usage its
+// response reports.
+func (c *OpenRouterClient) streamUsage(ctx context.Context, req Request, fallbackMM bool, onFallback func()) (Usage, error) {
+	ch, err := c.streamResponse(ctx, req, fallbackMM, onFallback)
+	if err != nil {
+		return Usage{}, err
+	}
+	var (
+		usage   *Usage
+		failErr error
+	)
+	for ev := range ch {
+		switch ev.Type {
+		case EventCompleted, EventIncomplete:
+			// An incomplete probe (it reached max_output_tokens) still
+			// measured its input.
+			if ev.Usage != nil {
+				u := *ev.Usage
+				usage = &u
 			}
-			if !sleepCtx(ctx, c.computeBackoff(attempt, err)) {
-				return Usage{}, ctx.Err()
-			}
-			continue
+		case EventFailed:
+			failErr = ev.Err
 		}
-		c.tlsGuard.recordCompletedHandshake(resp.TLS, c.targetHost)
+	}
+	if failErr != nil {
+		return Usage{}, failErr
+	}
+	if err := ctx.Err(); err != nil {
+		return Usage{}, err
+	}
+	if usage == nil {
+		return Usage{}, errors.New("probe response omitted usage block")
+	}
+	return *usage, nil
+}
 
-		ir, cleanup := newIdleTimeoutReader(ctx, resp.Body, c.idleTimeout, cancelReq)
-		body, readErr := io.ReadAll(io.LimitReader(ir, maxProbeResponseBytes+1))
-		cleanup()
-		_ = resp.Body.Close()
-		cancelReq()
-		if ctx.Err() != nil {
-			return Usage{}, ctx.Err()
-		}
-		if resp.StatusCode != http.StatusOK {
-			apiErr := parseHTTPErrorBytes(resp.StatusCode, resp.Header, body)
-			if apiErr.Retryable && attempt < c.maxRetries {
-				if !sleepCtx(ctx, c.computeBackoff(attempt, apiErr)) {
-					return Usage{}, ctx.Err()
-				}
+// lookUpLateCost reports, through onLateUsage, the cost of the generation
+// genID, whose stream ended without reporting usage. It looks the cost up in
+// the background, a few times, because OpenRouter publishes generation stats
+// shortly after a generation ends; it gives up quietly if they never appear.
+func (c *OpenRouterClient) lookUpLateCost(genID string) {
+	if c.onLateUsage == nil || genID == "" || len(genID) > maxGenerationIDBytes {
+		return
+	}
+	delays := c.costLookupDelays
+	go func() {
+		for _, d := range delays {
+			time.Sleep(d)
+			cost, final := c.fetchGenerationCost(genID)
+			if !final {
 				continue
 			}
-			return Usage{}, apiErr
-		}
-		if readErr != nil {
-			if attempt >= c.maxRetries {
-				return Usage{}, readErr
+			if cost > 0 {
+				c.onLateUsage(Usage{CostUSD: cost})
 			}
-			if !sleepCtx(ctx, c.computeBackoff(attempt, readErr)) {
-				return Usage{}, ctx.Err()
-			}
-			continue
+			return
 		}
-		if len(body) > maxProbeResponseBytes {
-			return Usage{}, fmt.Errorf("probe response exceeded %d-byte limit", maxProbeResponseBytes)
-		}
+	}()
+}
 
-		u := extractUsageFromResponse(body)
-		if u == nil {
-			return Usage{}, errors.New("probe response omitted usage block")
-		}
-		return *u, nil
+// fetchGenerationCost returns the total cost of generation genID from
+// OpenRouter's generation stats. final is false when the stats are not
+// available yet (or the lookup failed transiently) and a later lookup may
+// succeed.
+func (c *OpenRouterClient) fetchGenerationCost(genID string) (cost float64, final bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/generation?id="+url.QueryEscape(genID), nil)
+	if err != nil {
+		return 0, true
 	}
+	httpReq.Header.Set("Authorization", "Bearer "+c.apiKey)
+	httpReq.Header.Set("Accept", "application/json")
+	resp, err := c.client().Do(httpReq)
+	if err != nil {
+		// A TLS downgrade needs the human, who is not asked from here.
+		var tlsErr *TLSDowngradeError
+		return 0, errors.As(err, &tlsErr) || isPermanentTransportError(err)
+	}
+	defer resp.Body.Close()
+	c.tlsGuard.recordCompletedHandshake(resp.TLS, c.targetHost)
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxGenerationStatsBytes))
+	switch {
+	case resp.StatusCode == http.StatusNotFound || isRetryableStatus(resp.StatusCode):
+		return 0, false
+	case resp.StatusCode != http.StatusOK:
+		return 0, true
+	case readErr != nil:
+		return 0, false
+	}
+	var env struct {
+		Data struct {
+			TotalCost *float64 `json:"total_cost"`
+		} `json:"data"`
+	}
+	if json.Unmarshal(body, &env) != nil || env.Data.TotalCost == nil {
+		return 0, true
+	}
+	return *env.Data.TotalCost, true
 }
 
 func extractRawItemID(raw json.RawMessage) string {
@@ -1402,8 +1649,26 @@ func parseOutputItemWithFallback(raw json.RawMessage, fallbackCallID string) (se
 		}, true
 
 	default:
-		return session.Item{}, false
+		if !isServerToolItemType(base.Type) {
+			return session.Item{}, false
+		}
+		id := extractRawItemID(raw)
+		if id == "" {
+			id = fallbackCallID
+		}
+		return session.Item{
+			Kind:     session.KindServerTool,
+			CallID:   id,
+			ToolName: base.Type,
+			RawItem:  append(json.RawMessage(nil), raw...),
+		}, true
 	}
+}
+
+// isServerToolItemType reports whether an output item type is an OpenRouter
+// server tool's call, such as "openrouter:web_search".
+func isServerToolItemType(t string) bool {
+	return strings.HasPrefix(t, "openrouter:")
 }
 
 func extractUsageFromResponse(raw json.RawMessage) *Usage {
