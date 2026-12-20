@@ -38,7 +38,11 @@ type Options struct {
 	Effort       string
 	SystemPrompt string
 	Tools        []provider.ToolDefinition
-	CurrentInput int    // exact usage.input_tokens from the preceding API response
+	// ServerTools are the main model's server tools. Compaction requests carry
+	// them (never running them) so the tool definitions, and with them the
+	// prompt cache, match the main model's requests.
+	ServerTools  []provider.ServerTool
+	CurrentInput int    // exact input size of the active context, or 0 when unknown
 	FocusHint    string // optional user focus hint for manual compaction
 	TurnID       int
 	StepID       string
@@ -485,6 +489,7 @@ func computeCutoff(active []session.SequencedItem, prevCP *session.CompactionChe
 func isAssistantStepItem(it session.Item) bool {
 	return it.Kind == session.KindReasoning ||
 		it.Kind == session.KindToolCall ||
+		it.Kind == session.KindServerTool ||
 		(it.Kind == session.KindMessage && it.Role == session.RoleAssistant)
 }
 
@@ -614,6 +619,16 @@ func materializeKeptItem(si session.SequencedItem) session.Item {
 			}},
 		}
 
+	case session.KindServerTool:
+		return session.Item{
+			Kind: session.KindMessage,
+			Role: session.RoleUser,
+			Parts: []session.ContentPart{{
+				Kind: session.PartText,
+				Text: fmt.Sprintf("[Kept verbatim | turn %d seq %d | server tool %s]\n%s", si.TurnID, si.Seq, it.ToolName, session.ParseServerToolCall(it).Text(0)),
+			}},
+		}
+
 	default:
 		return session.Item{
 			Kind: session.KindMessage,
@@ -678,10 +693,11 @@ var errZeroProbe = errors.New("the token probe reported 0 input tokens, so the c
 // probeCandidate measures candidate with the provider's exact token count.
 func probeCandidate(ctx context.Context, client provider.Client, opts Options, candidate []session.Item) (int, provider.Usage, error) {
 	u, err := client.ProbeInputTokens(ctx, provider.Request{
-		Model:  opts.Model,
-		Effort: opts.Effort,
-		Input:  candidate,
-		Tools:  opts.Tools,
+		Model:       opts.Model,
+		Effort:      opts.Effort,
+		Input:       candidate,
+		Tools:       opts.Tools,
+		ServerTools: opts.ServerTools,
 	})
 	if err != nil {
 		return 0, u, err
@@ -809,7 +825,7 @@ func RunAutoOrManual(
 	skipTailProtectedFallback := false
 	for attempt := 0; attempt <= MaxTrimRetries; attempt++ {
 		attempts = attempt + 1
-		planText, u, err := callStructuredCompaction(ctx, client, opts.Model, opts.Effort, compThread, opts.Tools, &provider.JSONSchemaFormat{
+		planText, u, err := callStructuredCompaction(ctx, client, opts.Model, opts.Effort, compThread, opts.Tools, opts.ServerTools, &provider.JSONSchemaFormat{
 			Name:        "ace_compaction_plan",
 			Description: "Declarative keep/drop/summarize compaction plan",
 			Schema:      compactionPlanSchema,
@@ -1025,7 +1041,7 @@ func runFullSummaryFallback(
 			}},
 		})
 
-		summaryText, u, err := callStructuredCompaction(ctx, client, opts.Model, opts.Effort, fallbackThread, opts.Tools, nil)
+		summaryText, u, err := callStructuredCompaction(ctx, client, opts.Model, opts.Effort, fallbackThread, opts.Tools, opts.ServerTools, nil)
 		addUsage(u)
 		if err != nil {
 			if !isFatalCompactionErr(ctx, err) && provider.IsContextLengthError(err) {
@@ -1183,11 +1199,14 @@ func callStructuredCompaction(
 	model, effort string,
 	input []session.Item,
 	tools []provider.ToolDefinition,
+	serverTools []provider.ServerTool,
 	schema *provider.JSONSchemaFormat,
 ) (string, provider.Usage, error) {
-	// Keep identical tool definitions with tool_choice="none" so upstream prompt
-	// caches over [tools + system + active history] stay hot during compaction;
-	// fall back to DisableTools only if a provider rejects tool_choice="none" (400).
+	// Keep identical tool definitions (function and server tools) with
+	// tool_choice="none" so upstream prompt caches over [tools + system +
+	// active history] stay hot during compaction and no tool runs; fall back
+	// to DisableTools only if a provider rejects tool_choice="none" (400).
+	hasTools := len(tools) > 0 || len(serverTools) > 0
 	runOnce := func(disableTools bool) (string, provider.Usage, error) {
 		req := provider.Request{
 			Model:        model,
@@ -1196,8 +1215,9 @@ func callStructuredCompaction(
 			DisableTools: disableTools,
 			JSONSchema:   schema,
 		}
-		if !disableTools && len(tools) > 0 {
+		if !disableTools && hasTools {
 			req.Tools = tools
+			req.ServerTools = serverTools
 			req.ToolChoice = "none"
 		}
 		ch, err := client.StreamResponse(ctx, req)
@@ -1260,8 +1280,8 @@ func callStructuredCompaction(
 		return text, usage, nil
 	}
 
-	text, usage, err := runOnce(len(tools) == 0)
-	if err != nil && len(tools) > 0 {
+	text, usage, err := runOnce(!hasTools)
+	if err != nil && hasTools {
 		var apiErr *provider.APIError
 		// A 400 may mean the provider rejects tool_choice="none"; retry without
 		// tools, unless the request was simply too long, which would fail again.

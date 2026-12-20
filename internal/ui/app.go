@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -25,7 +26,9 @@ import (
 	"unicode/utf8"
 
 	"gioui.org/app"
+	"gioui.org/f32"
 	"gioui.org/font"
+	"gioui.org/gesture"
 	"gioui.org/io/event"
 	"gioui.org/io/key"
 	"gioui.org/io/pointer"
@@ -92,7 +95,10 @@ type toolCardKey struct {
 }
 
 func newToolCardKey(turnID int, stepID string, tc hitl.ToolCard) toolCardKey {
-	if tc.CallSeq > 0 {
+	// Server-tool cards appear while streaming before their session-log seq is
+	// assigned, so keep them keyed by step position to avoid collapsing an
+	// expanded card when the response finishes.
+	if tc.CallSeq > 0 && !tc.ServerSide {
 		return toolCardKey{callSeq: tc.CallSeq}
 	}
 	return toolCardKey{turn: turnID, step: stepID, order: tc.Order, callID: tc.CallID}
@@ -255,13 +261,28 @@ type App struct {
 	middleWheelRemPx   float64
 	lastMiddleScrollAt time.Time
 	scrollBottomBtn    widget.Clickable
+	// middleHeights caches the measured height of each Middle-pane block, by
+	// index, at list width middleHeightsW (0 means not measured yet); the
+	// Middle scrollbar maps scroll positions in pixels through it.
+	middleHeights  []int
+	middleHeightsW int
+	middleBar      middleScrollbar
+	// middleMeasureOps receives the discarded drawing of measureMiddleBlocks.
+	middleMeasureOps op.Ops
+	// stickyBtn is the header kept at the top of the Middle pane for the
+	// expanded block whose own header is scrolled out of view; clicking it
+	// runs stickyCollapse, which collapses block stickyIndex.
+	stickyBtn      widget.Clickable
+	stickyCollapse func()
+	stickyIndex    int
 
 	// Interactive widget state caches (UI thread only).
 	leftList        widget.List
-	middleList      widget.List
+	middleList      layout.List
 	rightList       widget.List
 	attachChipsList widget.List
 	composer        widget.Editor
+	submitting      bool // a submitComposer send is in flight
 	attachBtn       widget.Clickable
 	attachDelClicks map[uint64]*widget.Clickable
 	sendBtn         widget.Clickable
@@ -273,14 +294,20 @@ type App struct {
 	toolExpanded    map[toolCardKey]bool
 	toolToggleClick map[toolCardKey]*widget.Clickable
 	toolSpillViews  map[toolCardKey]*spillViewState
-	// reasonExpanded maps an expanded reasoning trace to the leading text it
-	// had when expanded (see layoutNarrationBlock).
-	reasonExpanded  map[narrationKey]string
+	// reasonToggled records the user's last expand or collapse choice for a
+	// reasoning trace (see reasoningMode).
+	reasonToggled   map[narrationKey]reasonToggle
 	reasonClick     map[narrationKey]*widget.Clickable
+	requestViews    map[int]*requestView
 	copyClicks      map[string]*widget.Clickable
 	selectables     map[string]*widget.Selectable
 	mdCache         map[string]cachedMarkdown
 	composerDropTag struct{}
+
+	// widgetLastUse records the frame (counted by widgetFrame) in which each
+	// copyClicks and selectables entry was last laid out; see sweepWidgetState.
+	widgetFrame   uint64
+	widgetLastUse map[widgetUseKey]uint64
 
 	// Decoded image previews (tool cards and local Markdown images).
 	previews    *previewCache
@@ -341,7 +368,7 @@ func NewApp(eng *engine.Engine) *App {
 		middlePinnedBottom: true,
 		collapsedTurns:     make(map[int]bool),
 		leftList:           widget.List{List: layout.List{Axis: layout.Vertical}},
-		middleList:         widget.List{List: layout.List{Axis: layout.Vertical}},
+		middleList:         layout.List{Axis: layout.Vertical},
 		rightList:          widget.List{List: layout.List{Axis: layout.Vertical}},
 		attachChipsList:    widget.List{List: layout.List{Axis: layout.Horizontal}},
 		composer:           widget.Editor{Submit: true},
@@ -351,8 +378,9 @@ func NewApp(eng *engine.Engine) *App {
 		toolExpanded:       make(map[toolCardKey]bool),
 		toolToggleClick:    make(map[toolCardKey]*widget.Clickable),
 		toolSpillViews:     make(map[toolCardKey]*spillViewState),
-		reasonExpanded:     make(map[narrationKey]string),
+		reasonToggled:      make(map[narrationKey]reasonToggle),
 		reasonClick:        make(map[narrationKey]*widget.Clickable),
+		requestViews:       make(map[int]*requestView),
 		copyClicks:         make(map[string]*widget.Clickable),
 		selectables:        make(map[string]*widget.Selectable),
 		mdCache:            make(map[string]cachedMarkdown),
@@ -545,6 +573,11 @@ func (a *App) layoutRoot(gtx layout.Context) layout.Dimensions {
 	// images, local image checks) before laying out anything that reads them.
 	a.runUIQueue()
 
+	a.widgetFrame++
+	if a.widgetFrame%widgetSweepInterval == 0 {
+		a.sweepWidgetState()
+	}
+
 	// Background fill.
 	fillRect(gtx, gtx.Constraints.Max, uiPalette.Bg)
 
@@ -732,6 +765,9 @@ func (a *App) selectStep(turnID int, stepID string, followLive bool) {
 			a.middleWheelRemPx = 0
 			a.lastMiddleScrollAt = time.Time{}
 			a.middlePinnedBottom = followLive
+			a.middleHeights = a.middleHeights[:0]
+			a.middleBar.dragging = false
+			a.stickyCollapse = nil
 		}
 		a.lastRenderedTurnID = a.selectedTurnID
 		a.lastRenderedStepID = a.selectedStepID
@@ -952,14 +988,18 @@ func (a *App) layoutMiddlePane(
 		// Main scrollable step body (chronological top-to-bottom stream of reasoning,
 		// narrations, visuals, tool chips, decisions, finished quiz, and active blocking gates).
 		layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-			var blocks []layout.Widget
+			var blocks []middleBlock
+			add := func(w layout.Widget) { blocks = append(blocks, middleBlock{layout: w}) }
+			// contentStart is where the step's own blocks begin, after the
+			// request that started the turn.
+			contentStart := 0
 
 			if step == nil {
 				a.mu.Lock()
 				startupErr := a.lastErr
 				a.mu.Unlock()
 				if startupErr != "" {
-					blocks = append(blocks, func(gtx layout.Context) layout.Dimensions {
+					add(func(gtx layout.Context) layout.Dimensions {
 						return fillRoundedCard(gtx, uiPalette.DangerBg, uiPalette.Danger, unit.Dp(6), unit.Dp(8), func(gtx layout.Context) layout.Dimensions {
 							lbl := material.Caption(a.th, "Error: "+startupErr)
 							lbl.Color = uiPalette.Danger
@@ -967,28 +1007,35 @@ func (a *App) layoutMiddlePane(
 						})
 					})
 				}
-				blocks = append(blocks, func(gtx layout.Context) layout.Dimensions {
+				add(func(gtx layout.Context) layout.Dimensions {
 					return fillRoundedCard(gtx, uiPalette.Card, uiPalette.Border, unit.Dp(8), unit.Dp(16), func(gtx layout.Context) layout.Dimensions {
-						lbl := material.Body2(a.th, fmt.Sprintf("Ready in %s.\nMain: %s (%s) • Reviewer: %s (%s)\nZDR enforced • TLS 1.3 + PQC verified before transmitting credentials.",
+						lbl := material.Body2(a.th, fmt.Sprintf("Ready in %s.\nMain: %s (%s) • Reviewer: %s (%s)\nZDR enforced for inference • TLS 1.3 + PQC verified before transmitting credentials.",
 							tel.WorkspaceDir, tel.MainModel, tel.MainEffort, tel.ReviewerModel, tel.ReviewerEffort))
 						lbl.Color = uiPalette.TextMuted
 						return lbl.Layout(gtx)
 					})
 				})
 			} else {
+				if req, ok := stepUserRequest(board, step); ok {
+					turnID := step.TurnID
+					add(func(gtx layout.Context) layout.Dimensions {
+						return a.layoutUserRequest(gtx, turnID, req)
+					})
+					contentStart = len(blocks)
+				}
 				blocks = append(blocks, a.orderedStepBlocks(step)...)
 
 				// Finished summary + optional comprehension quiz.
 				if step.StepID == hitl.FinishedStepID {
 					if step.FinishedSummary != "" {
 						sum := step.FinishedSummary
-						blocks = append(blocks, func(gtx layout.Context) layout.Dimensions {
+						add(func(gtx layout.Context) layout.Dimensions {
 							return a.layoutFinishedSummary(gtx, step.TurnID, sum)
 						})
 					}
 					if step.FinishedQuiz != nil && len(step.FinishedQuiz.Questions) > 0 {
 						q := *step.FinishedQuiz
-						blocks = append(blocks, func(gtx layout.Context) layout.Dimensions {
+						add(func(gtx layout.Context) layout.Dimensions {
 							return a.layoutComprehensionQuiz(gtx, step.TurnID, q)
 						})
 					}
@@ -1002,7 +1049,7 @@ func (a *App) layoutMiddlePane(
 				if tlsP != nil {
 					p := *tlsP
 					activePromptKey = "tls:" + p.Reason
-					blocks = append(blocks, func(gtx layout.Context) layout.Dimensions {
+					add(func(gtx layout.Context) layout.Dimensions {
 						return a.layoutTLSDowngradeCard(gtx, p)
 					})
 				}
@@ -1013,7 +1060,7 @@ func (a *App) layoutMiddlePane(
 					} else {
 						activePromptKey = fmt.Sprintf("app:%s:%p", p.CallID, p)
 					}
-					blocks = append(blocks, func(gtx layout.Context) layout.Dimensions {
+					add(func(gtx layout.Context) layout.Dimensions {
 						return a.layoutApprovalCard(gtx, p)
 					})
 				}
@@ -1024,7 +1071,7 @@ func (a *App) layoutMiddlePane(
 					} else {
 						activePromptKey = fmt.Sprintf("dec:%s:%p", d.CallID, d)
 					}
-					blocks = append(blocks, func(gtx layout.Context) layout.Dimensions {
+					add(func(gtx layout.Context) layout.Dimensions {
 						return a.layoutDecisionCard(gtx, d)
 					})
 				}
@@ -1038,7 +1085,7 @@ func (a *App) layoutMiddlePane(
 				gtx.Execute(op.InvalidateCmd{})
 			}
 
-			if step != nil && len(blocks) == 0 {
+			if step != nil && len(blocks) == contentStart {
 				emptyMsg := "No narration or tool activity recorded on this step yet."
 				switch step.Status {
 				case hitl.TaskPending:
@@ -1053,7 +1100,7 @@ func (a *App) layoutMiddlePane(
 					}
 				}
 				msg := emptyMsg
-				blocks = append(blocks, func(gtx layout.Context) layout.Dimensions {
+				add(func(gtx layout.Context) layout.Dimensions {
 					return fillRoundedCard(gtx, uiPalette.Card, uiPalette.Border, unit.Dp(8), unit.Dp(14), func(gtx layout.Context) layout.Dimensions {
 						lbl := material.Body2(a.th, msg)
 						lbl.Color = uiPalette.TextMuted
@@ -1073,20 +1120,135 @@ func (a *App) layoutMiddlePane(
 	)
 }
 
+// requestPreviewLines is how many lines of a long request its block shows
+// until it is expanded.
+const requestPreviewLines = 12
+
+// requestView is the state of the block showing a turn's request.
+type requestView struct {
+	toggle   widget.Clickable
+	expanded bool
+}
+
+// stepUserRequest returns the request that started step's turn if step is
+// the turn's first task, whose Middle pane shows it first.
+func stepUserRequest(board *hitl.Board, step *hitl.StepSnapshot) (string, bool) {
+	if board == nil || step == nil || step.StepID == hitl.FinishedStepID {
+		return "", false
+	}
+	for _, tb := range board.Turns {
+		if tb == nil || tb.TurnID != step.TurnID {
+			continue
+		}
+		if len(tb.Tasks) == 0 || tb.Tasks[0].ID != step.StepID || strings.TrimSpace(tb.UserRequest) == "" {
+			return "", false
+		}
+		return tb.UserRequest, true
+	}
+	return "", false
+}
+
+// layoutUserRequest renders the request req that started turn turnID, as
+// typed. A long request shows its first requestPreviewLines lines until
+// expanded.
+func (a *App) layoutUserRequest(gtx layout.Context, turnID int, req string) layout.Dimensions {
+	key := fmt.Sprintf("req:%d", turnID)
+	rv := getOrInit(a.requestViews, turnID)
+	if rv.toggle.Clicked(gtx) {
+		rv.expanded = !rv.expanded
+	}
+	cpClk := a.copyClick(key)
+	if cpClk.Clicked(gtx) {
+		copyToClipboard(gtx, req)
+	}
+	sel := a.selectable(key)
+	return fillRoundedCard(gtx, uiPalette.AccentSoft, uiPalette.Border, unit.Dp(8), unit.Dp(12), func(gtx layout.Context) layout.Dimensions {
+		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				lbl := material.Caption(a.th, "YOUR REQUEST")
+				lbl.Font.Weight = font.Bold
+				lbl.Color = uiPalette.Accent
+				return layout.Inset{Bottom: unit.Dp(4)}.Layout(gtx, lbl.Layout)
+			}),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				// Tabs are expanded for display (Gio draws a tab as a single
+				// space); Copy still copies the original text.
+				lbl := material.Body1(a.th, expandTabs(req, mdTabWidth))
+				lbl.State = sel
+				lbl.TextSize = unit.Sp(15.75)
+				lbl.Color = uiPalette.Text
+				if !rv.expanded {
+					lbl.MaxLines = requestPreviewLines
+				}
+				return layoutSelectableLabel(gtx, lbl)
+			}),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return layout.Inset{Top: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							// Laid out after the text, so Truncated reports
+							// this frame's layout.
+							if !rv.expanded && !sel.Truncated() {
+								return layout.Dimensions{}
+							}
+							label := "Show full request"
+							if rv.expanded {
+								label = "Show less"
+							}
+							return drawActionButton(gtx, a.th, &rv.toggle, label, uiPalette.Accent, uiPalette.Card)
+						}),
+						layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+							return layout.E.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+								return drawActionButton(gtx, a.th, cpClk, "Copy", uiPalette.TextMuted, uiPalette.Card)
+							})
+						}),
+					)
+				})
+			}),
+		)
+	})
+}
+
+const (
+	// middleBarMinor is the width of the Middle scrollbar's indicator and
+	// middleBarPad the padding around it, as in material.Scrollbar.
+	middleBarMinor = unit.Dp(6)
+	middleBarPad   = unit.Dp(2)
+	// middleAttachSlop is how close to the end of the Middle pane a downward
+	// scroll must come to re-attach auto-follow. Streamed content can grow
+	// the pane between frames, so requiring the exact end would let a busy
+	// stream keep the user from ever reaching it.
+	middleAttachSlop = unit.Dp(48)
+	// maxScrollFrameDt bounds the time step, in seconds, of one frame of
+	// Middle-pane scroll animation. The bound is loose so that the animation
+	// keeps pace with the clock through slow frames instead of stalling and
+	// then catching up.
+	maxScrollFrameDt = 0.25
+)
+
 // layoutSmoothMiddleList renders the Middle pane's block stream with:
-//   - container-edge scrollbar (horizontal padding inside list items, matching
-//     18dp bottom margin on the bottommost block);
+//   - a container-edge scrollbar (horizontal padding inside list items,
+//     matching 18dp bottom margin on the bottommost block) that maps the
+//     scroll position in pixels (see middleScrollbar);
 //   - 60/120+ FPS exponential smooth wheel scrolling (positioned below child
 //     widgets in the Z-stack so flowchart pan/zoom still receives wheel events);
-//   - smooth auto-follow when attached to the bottom, immediate detach on upward
-//     scroll/drag, and a floating down-arrow button to glide back to bottom.
-func (a *App) layoutSmoothMiddleList(gtx layout.Context, blocks []layout.Widget, viewingSnapshot bool) layout.Dimensions {
+//   - smooth auto-follow when attached to the bottom, immediate detach on
+//     upward scroll/drag, re-attachment when a downward scroll reaches the end,
+//     and a floating down-arrow button to glide back to bottom;
+//   - the header of an expanded block scrolled past the top kept in view, so
+//     the block can be collapsed from anywhere within it.
+func (a *App) layoutSmoothMiddleList(gtx layout.Context, blocks []middleBlock, viewingSnapshot bool) layout.Dimensions {
+	n := len(blocks)
+	listW := max(0, gtx.Constraints.Max.X-gtx.Dp(middleBarMinor+2*middleBarPad))
+	viewH := gtx.Constraints.Max.Y
+	a.syncMiddleHeights(n, listW)
+
 	if a.scrollBottomBtn.Clicked(gtx) {
 		a.middlePinnedBottom = true
 		a.middleWheelRemPx = 0
 		pos := a.middleList.Position
-		if keepWindow := pos.Count + 4; len(blocks) > keepWindow && pos.First < len(blocks)-keepWindow {
-			a.middleList.Position.First = len(blocks) - keepWindow
+		if keepWindow := pos.Count + 4; n > keepWindow && pos.First < n-keepWindow {
+			a.middleList.Position.First = n - keepWindow
 			a.middleList.Position.Offset = 0
 		}
 		if !viewingSnapshot {
@@ -1094,6 +1256,18 @@ func (a *App) layoutSmoothMiddleList(gtx layout.Context, blocks []layout.Widget,
 		}
 		gtx.Execute(op.InvalidateCmd{})
 	}
+	if a.stickyBtn.Clicked(gtx) && a.stickyCollapse != nil {
+		a.stickyCollapse()
+		// Show the collapsed block's header where the sticky header was;
+		// attached to the bottom, the pane stays at the bottom instead.
+		if !a.middlePinnedBottom && a.stickyIndex < n {
+			a.middleList.Position.First = a.stickyIndex
+			a.middleList.Position.Offset = 0
+		}
+		a.middleWheelRemPx = 0
+		gtx.Execute(op.InvalidateCmd{})
+	}
+	a.stickyCollapse = nil
 
 	// Drain wheel/trackpad scroll events from the smooth scroller layer.
 	for {
@@ -1121,6 +1295,16 @@ func (a *App) layoutSmoothMiddleList(gtx layout.Context, blocks []layout.Widget,
 		a.middleWheelRemPx += float64(pe.Scroll.Y)
 	}
 
+	// A scrollbar press or drag positions the list directly.
+	if frac, ok := a.middleBar.update(gtx, a.middleBarGeometry(gtx, n, viewH)); ok {
+		a.middleWheelRemPx = 0
+		if frac < 1 {
+			a.middlePinnedBottom = false
+		}
+		a.scrollMiddleTo(gtx, frac, n, viewH)
+	}
+	scrollingDown := a.middleWheelRemPx > 0
+
 	now := gtx.Now
 	if now.IsZero() {
 		now = time.Now()
@@ -1131,11 +1315,7 @@ func (a *App) layoutSmoothMiddleList(gtx layout.Context, blocks []layout.Widget,
 		dt := 1.0 / 60.0
 		if !a.lastMiddleScrollAt.IsZero() {
 			if d := now.Sub(a.lastMiddleScrollAt).Seconds(); d > 0 {
-				if d > 0.05 {
-					dt = 0.05
-				} else {
-					dt = d
-				}
+				dt = min(d, maxScrollFrameDt)
 			}
 		}
 		a.lastMiddleScrollAt = now
@@ -1157,7 +1337,7 @@ func (a *App) layoutSmoothMiddleList(gtx layout.Context, blocks []layout.Widget,
 			}
 		}
 		pos := a.middleList.Position
-		if intStep > 0 && pos.Count > 0 && pos.First+pos.Count >= len(blocks) {
+		if intStep > 0 && pos.Count > 0 && pos.First+pos.Count >= n {
 			maxDown := -pos.OffsetLast
 			if maxDown <= 0 {
 				intStep = 0
@@ -1186,25 +1366,17 @@ func (a *App) layoutSmoothMiddleList(gtx layout.Context, blocks []layout.Widget,
 		}
 	} else {
 		a.middleWheelRemPx = 0
-		if a.middlePinnedBottom && a.middleList.Position.BeforeEnd && len(blocks) > 0 {
+		if a.middlePinnedBottom && !a.middleBar.dragging && a.middleList.Position.BeforeEnd && n > 0 {
 			pos := a.middleList.Position
-			if keepWindow := pos.Count + 6; pos.Count > 0 && len(blocks) > keepWindow && pos.First < len(blocks)-keepWindow {
-				a.middleList.Position.First = len(blocks) - (pos.Count + 4)
+			if keepWindow := pos.Count + 6; pos.Count > 0 && n > keepWindow && pos.First < n-keepWindow {
+				a.middleList.Position.First = n - (pos.Count + 4)
 				a.middleList.Position.Offset = 0
 				pos = a.middleList.Position
 			}
-			remPx := 0
-			if pos.OffsetLast < 0 {
-				remPx += -pos.OffsetLast
-			}
-			if remItems := len(blocks) - (pos.First + pos.Count); remItems > 0 {
-				avgH := 72
-				if pos.Length > 0 {
-					if h := pos.Length / len(blocks); h > 24 {
-						avgH = h
-					}
-				}
-				remPx += remItems * avgH
+			remPx := max(0, -pos.OffsetLast)
+			avg := a.middleAvgHeight(gtx, n)
+			for i := pos.First + pos.Count; i < n; i++ {
+				remPx += a.middleHeight(i, avg)
 			}
 			if remPx > 0 {
 				alpha := 1.0 - math.Exp(-18.0*stepDt())
@@ -1233,22 +1405,13 @@ func (a *App) layoutSmoothMiddleList(gtx layout.Context, blocks []layout.Widget,
 
 	return layout.Stack{}.Layout(gtx,
 		layout.Stacked(func(gtx layout.Context) layout.Dimensions {
-			dims := material.List(a.th, &a.middleList).Layout(gtx, len(blocks), func(gtx layout.Context, idx int) layout.Dimensions {
-				topPad := unit.Dp(6)
-				if idx == 0 {
-					topPad = unit.Dp(14)
-				}
-				botPad := unit.Dp(6)
-				if idx == len(blocks)-1 {
-					botPad = unit.Dp(18)
-				}
+			size := gtx.Constraints.Max
+			lgtx := gtx
+			lgtx.Constraints.Max.X = listW
+			lgtx.Constraints.Min.X = min(lgtx.Constraints.Min.X, listW)
+			a.middleList.Layout(lgtx, n, func(gtx layout.Context, idx int) layout.Dimensions {
 				m := op.Record(gtx.Ops)
-				itemDims := layout.Inset{
-					Top:    topPad,
-					Bottom: botPad,
-					Left:   unit.Dp(18),
-					Right:  unit.Dp(18),
-				}.Layout(gtx, blocks[idx])
+				itemDims := middleItemInset(idx, n).Layout(gtx, blocks[idx].layout)
 				itemCall := m.Stop()
 
 				if itemDims.Size.X > 0 && itemDims.Size.Y > 0 {
@@ -1259,6 +1422,7 @@ func (a *App) layoutSmoothMiddleList(gtx layout.Context, blocks []layout.Widget,
 					area.Pop()
 				}
 				itemCall.Add(gtx.Ops)
+				a.middleHeights[idx] = itemDims.Size.Y
 				return itemDims
 			})
 
@@ -1271,17 +1435,42 @@ func (a *App) layoutSmoothMiddleList(gtx layout.Context, blocks []layout.Widget,
 				}
 				gtx.Execute(op.InvalidateCmd{})
 			}
+			// Measure every block when the scrollbar asks to, and while the
+			// pointer is on the bar whenever a block has no height yet (it
+			// is new, or the step or width changed). This runs after the
+			// list, so the blocks have handled this frame's input, and the
+			// bar below is drawn with the measured heights.
+			if a.middleBar.measure || (a.middleBar.overBar && slices.Contains(a.middleHeights, 0)) {
+				a.middleBar.measure = false
+				a.measureMiddleBlocks(lgtx, blocks)
+			}
 			movedUp := after.First < preFirst || (after.First == preFirst && after.Offset < preOffset)
-			if movedUp && after.BeforeEnd {
+			// The end counts as reached within middleAttachSlop of it when
+			// scrolling down, since the stream may have grown the content
+			// since the scroll step was computed.
+			nearEnd := !after.BeforeEnd || (after.First+after.Count >= n && -after.OffsetLast <= gtx.Dp(middleAttachSlop))
+			switch {
+			case a.middleBar.dragging:
+			case movedUp && after.BeforeEnd:
 				a.middlePinnedBottom = false
-				a.middleWheelRemPx = 0
-			} else if !after.BeforeEnd && a.middleWheelRemPx >= 0 && !viewingSnapshot {
+				// Upward wheel momentum continues: moving into an earlier
+				// block renumbers First, which is not a reason to stop.
+				if a.middleWheelRemPx > 0 {
+					a.middleWheelRemPx = 0
+				}
+			case viewingSnapshot:
+			case !after.BeforeEnd && a.middleWheelRemPx >= 0, scrollingDown && nearEnd:
 				a.middlePinnedBottom = true
 			}
-			if a.middlePinnedBottom && after.BeforeEnd {
+			if a.middlePinnedBottom && !a.middleBar.dragging && after.BeforeEnd {
 				gtx.Execute(op.InvalidateCmd{})
 			}
-			return dims
+			return layout.Dimensions{Size: size}
+		}),
+		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
+			a.layoutMiddleBar(gtx, a.middleBarGeometry(gtx, n, viewH), listW)
+			a.layoutMiddleSticky(gtx, blocks, listW)
+			return layout.Dimensions{}
 		}),
 		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
 			if a.middlePinnedBottom || !a.middleList.Position.BeforeEnd {
@@ -1296,21 +1485,367 @@ func (a *App) layoutSmoothMiddleList(gtx layout.Context, blocks []layout.Widget,
 	)
 }
 
+// middleItemPads returns the vertical padding around block idx of the n
+// Middle-pane blocks.
+func middleItemPads(idx, n int) (top, bottom unit.Dp) {
+	top, bottom = unit.Dp(6), unit.Dp(6)
+	if idx == 0 {
+		top = unit.Dp(14)
+	}
+	if idx == n-1 {
+		bottom = unit.Dp(18)
+	}
+	return top, bottom
+}
+
+// middleItemInset returns the inset around block idx of the n Middle-pane
+// blocks.
+func middleItemInset(idx, n int) layout.Inset {
+	top, bottom := middleItemPads(idx, n)
+	return layout.Inset{Top: top, Bottom: bottom, Left: unit.Dp(18), Right: unit.Dp(18)}
+}
+
+// measureMiddleBlocks records the height of every Middle-pane block that the
+// list did not just lay out, by laying it out once more with input disabled
+// and discarding what it draws. gtx is the list's context. With every height
+// measured, the scrollbar maps positions exactly instead of through estimates
+// that change as blocks come into view, which would move the content
+// unevenly, and even backwards, under a steady drag. Since this lays out the
+// whole step, it runs only while the scrollbar is in use (see
+// layoutSmoothMiddleList), not on every frame.
+func (a *App) measureMiddleBlocks(gtx layout.Context, blocks []middleBlock) {
+	pos := a.middleList.Position
+	mgtx := gtx
+	mgtx.Ops = &a.middleMeasureOps
+	mgtx.Source = gtx.Source.Disabled()
+	// The main-axis constraints layout.List gives its children.
+	mgtx.Constraints.Min.Y = 0
+	mgtx.Constraints.Max.Y = 1e6
+	for i, b := range blocks {
+		if i >= len(a.middleHeights) {
+			break
+		}
+		if i >= pos.First && i < pos.First+pos.Count {
+			continue
+		}
+		a.middleMeasureOps.Reset()
+		a.middleHeights[i] = middleItemInset(i, len(blocks)).Layout(mgtx, b.layout).Size.Y
+	}
+	a.middleMeasureOps.Reset()
+}
+
+// syncMiddleHeights sizes the block height cache for n blocks laid out at
+// width, dropping every measurement when the width changed.
+func (a *App) syncMiddleHeights(n, width int) {
+	if width != a.middleHeightsW {
+		a.middleHeightsW = width
+		clear(a.middleHeights)
+	}
+	if len(a.middleHeights) > n {
+		a.middleHeights = a.middleHeights[:n]
+	}
+	if k := n - len(a.middleHeights); k > 0 {
+		a.middleHeights = append(a.middleHeights, make([]int, k)...)
+	}
+}
+
+// middleAvgHeight returns the average measured height of the first n
+// Middle-pane blocks, or a typical block height when none is measured.
+func (a *App) middleAvgHeight(gtx layout.Context, n int) int {
+	sum, known := 0, 0
+	for _, h := range a.middleHeights[:min(n, len(a.middleHeights))] {
+		if h > 0 {
+			sum += h
+			known++
+		}
+	}
+	if known == 0 {
+		return gtx.Dp(unit.Dp(72))
+	}
+	return sum / known
+}
+
+// middleHeight returns block i's measured height, or avg if it has none.
+func (a *App) middleHeight(i, avg int) int {
+	if i < len(a.middleHeights) && a.middleHeights[i] > 0 {
+		return a.middleHeights[i]
+	}
+	return avg
+}
+
+// middleExtent estimates the height of all n Middle-pane blocks and how far
+// the pane is scrolled down into them, in pixels. Unmeasured blocks count at
+// the average measured height.
+func (a *App) middleExtent(gtx layout.Context, n int) (total, top int) {
+	avg := a.middleAvgHeight(gtx, n)
+	first := min(a.middleList.Position.First, n)
+	for i := range n {
+		h := a.middleHeight(i, avg)
+		if i < first {
+			top += h
+		}
+		total += h
+	}
+	return total, top + a.middleList.Position.Offset
+}
+
+// scrollMiddleTo scrolls the Middle list so that the fraction frac of the
+// content's scrollable height lies above the pane; 1 scrolls to the end.
+func (a *App) scrollMiddleTo(gtx layout.Context, frac float32, n, viewH int) {
+	if n == 0 {
+		return
+	}
+	total, _ := a.middleExtent(gtx, n)
+	top := int(math.Round(float64(frac) * float64(max(total-viewH, 0))))
+	if frac >= 1 {
+		// Past the last block: the list stops at its end, which the
+		// estimate may place too high.
+		top = total
+	}
+	avg := a.middleAvgHeight(gtx, n)
+	i := 0
+	for ; i < n-1; i++ {
+		h := a.middleHeight(i, avg)
+		if top < h {
+			break
+		}
+		top -= h
+	}
+	a.middleList.Position.First = i
+	a.middleList.Position.Offset = top
+}
+
+// middleScrollbar is the Middle pane's scrollbar. The pane's blocks range
+// from one line to thousands of pixels tall, so the scrollbar maps the scroll
+// position in pixels, through the measured block heights, rather than in rows
+// as material.Scrollbar does; and it positions the list from where the
+// pointer is rather than by how far it moved, so a dragged indicator stays
+// under the pointer. When the pointer reaches the bar or presses it, every
+// block is measured (see measureMiddleBlocks), so a drag maps exactly.
+type middleScrollbar struct {
+	drag     gesture.Drag
+	hover    gesture.Hover // over the indicator
+	hovered  bool
+	dragging bool
+	grab     float32 // pointer offset from the indicator's top, in pixels
+	frac     float32 // scroll fraction the press or drag asks for
+	// thumb is the indicator's length when the drag began; it is kept while
+	// dragging, since the heights it comes from can still change (a block
+	// that is streaming, or every block when a press measures them).
+	thumb int
+	// barHover tracks the pointer over the whole bar; overBar is its state.
+	barHover gesture.Hover
+	overBar  bool
+	// measure asks layoutSmoothMiddleList to measure every block this frame.
+	measure bool
+}
+
+// barGeometry is the layout of the Middle scrollbar, in pixels.
+type barGeometry struct {
+	scrollable bool
+	pad        int     // padding at each end of the track
+	track      int     // length of the track between the paddings
+	thumb      int     // length of the indicator
+	frac       float32 // scroll fraction: 0 at the top, 1 at the end
+}
+
+// middleBarGeometry lays out the Middle scrollbar along a viewH-pixel pane
+// showing n blocks at the list's current position.
+func (a *App) middleBarGeometry(gtx layout.Context, n, viewH int) barGeometry {
+	pad := gtx.Dp(middleBarPad)
+	g := barGeometry{pad: pad, track: viewH - 2*pad}
+	pos := a.middleList.Position
+	atTop := pos.First == 0 && pos.Offset <= 0
+	if n == 0 || g.track <= 0 || (atTop && !pos.BeforeEnd) {
+		// Everything fits.
+		return g
+	}
+	g.scrollable = true
+	total, top := a.middleExtent(gtx, n)
+	total = max(total, viewH+1)
+	switch {
+	case a.middleBar.dragging:
+		g.frac = a.middleBar.frac
+	case !pos.BeforeEnd:
+		g.frac = 1
+	case atTop:
+		g.frac = 0
+	default:
+		g.frac = min(max(float32(top)/float32(total-viewH), 0), 1)
+	}
+	thumb := int(float32(g.track) * float32(viewH) / float32(total))
+	if a.middleBar.dragging {
+		thumb = a.middleBar.thumb
+	}
+	g.thumb = min(max(thumb, gtx.Dp(a.th.FingerSize)), g.track)
+	return g
+}
+
+// update handles input on the scrollbar laid out last frame with geometry g.
+// It reports the scroll fraction that a press or drag asks for, if any. A
+// press on the track off the indicator centers the indicator there.
+func (sb *middleScrollbar) update(gtx layout.Context, g barGeometry) (float32, bool) {
+	sb.hovered = sb.hover.Update(gtx.Source)
+	over := sb.barHover.Update(gtx.Source)
+	if over && !sb.overBar {
+		// Measure as the pointer arrives, so that a press then starts from
+		// exact geometry.
+		sb.measure = true
+	}
+	sb.overBar = over
+	moved := false
+	for {
+		ev, ok := sb.drag.Update(gtx.Metric, gtx.Source, gesture.Vertical)
+		if !ok {
+			break
+		}
+		y := ev.Position.Y - float32(g.pad)
+		switch ev.Kind {
+		case pointer.Press:
+			if !g.scrollable {
+				continue
+			}
+			// A touch press arrives without hovering first; measuring again
+			// also catches blocks that changed size off screen.
+			sb.measure = true
+			sb.dragging = true
+			sb.thumb = g.thumb
+			sb.grab = y - g.frac*float32(g.track-g.thumb)
+			if sb.grab < 0 || sb.grab > float32(g.thumb) {
+				sb.grab = float32(g.thumb) / 2
+			}
+		case pointer.Drag:
+			if !sb.dragging {
+				continue
+			}
+		default: // pointer.Release or pointer.Cancel
+			sb.dragging = false
+			continue
+		}
+		travel := float32(g.track - g.thumb)
+		if travel <= 0 {
+			continue
+		}
+		sb.frac = min(max((y-sb.grab)/travel, 0), 1)
+		moved = true
+	}
+	return sb.frac, moved
+}
+
+// layoutMiddleBar draws the Middle scrollbar with geometry g in the pane's
+// columns from x to its right edge, and registers its input areas.
+func (a *App) layoutMiddleBar(gtx layout.Context, g barGeometry, x int) {
+	if !g.scrollable {
+		return
+	}
+	sb := &a.middleBar
+	size := image.Pt(gtx.Constraints.Max.X-x, gtx.Constraints.Max.Y)
+	defer op.Offset(image.Pt(x, 0)).Push(gtx.Ops).Pop()
+
+	area := clip.Rect{Max: size}.Push(gtx.Ops)
+	sb.drag.Add(gtx.Ops)
+	// The wheel scrolls the pane over its scrollbar too.
+	pass := pointer.PassOp{}.Push(gtx.Ops)
+	event.Op(gtx.Ops, &a.middleWheelTag)
+	sb.barHover.Add(gtx.Ops)
+	pass.Pop()
+	area.Pop()
+
+	minor := gtx.Dp(middleBarPad)
+	top := g.pad + int(math.Round(float64(g.frac)*float64(g.track-g.thumb)))
+	thumb := image.Rect(minor, top, size.X-minor, top+g.thumb)
+	col := a.th.Palette.Fg
+	col.A = 150
+	if sb.hovered || sb.dragging {
+		col.A = 200
+	}
+	paint.FillShape(gtx.Ops, col, clip.UniformRRect(thumb, thumb.Dx()/2).Op(gtx.Ops))
+	hover := clip.Rect(thumb).Push(gtx.Ops)
+	pass = pointer.PassOp{}.Push(gtx.Ops)
+	sb.hover.Add(gtx.Ops)
+	pass.Pop()
+	hover.Pop()
+}
+
+// middleBlock is one block of the Middle pane's stream.
+type middleBlock struct {
+	layout layout.Widget
+	// sticky, when set, returns the block's header while the block is
+	// expanded, so that layoutMiddleSticky can keep it in view.
+	sticky func() (stickyHeader, bool)
+}
+
+// stickyHeader is the header row of an expanded block, its card colors, and
+// the action that collapses the block.
+type stickyHeader struct {
+	bg, border color.NRGBA
+	row        layout.Widget
+	collapse   func()
+}
+
+// layoutMiddleSticky keeps the header of an expanded block in view at the top
+// of the Middle pane while the block's own header is scrolled out of it, as a
+// click target that collapses the block. listW is the width of the list.
+func (a *App) layoutMiddleSticky(gtx layout.Context, blocks []middleBlock, listW int) {
+	pos := a.middleList.Position
+	i := pos.First
+	if i < 0 || i >= len(blocks) || i >= len(a.middleHeights) || blocks[i].sticky == nil {
+		return
+	}
+	sh, ok := blocks[i].sticky()
+	if !ok {
+		return
+	}
+	topPad, botPad := middleItemPads(i, len(blocks))
+	// visible is how much of the block's card is still in view.
+	visible := a.middleHeights[i] - gtx.Dp(botPad) - pos.Offset
+	if pos.Offset <= gtx.Dp(topPad) || visible <= 0 {
+		return
+	}
+	inset := gtx.Dp(unit.Dp(18))
+	cgtx := gtx
+	cgtx.Constraints = layout.Constraints{
+		Min: image.Pt(max(0, listW-2*inset), 0),
+		Max: image.Pt(max(0, listW-2*inset), gtx.Constraints.Max.Y),
+	}
+	m := op.Record(gtx.Ops)
+	dims := a.stickyBtn.Layout(cgtx, func(gtx layout.Context) layout.Dimensions {
+		return fillRoundedCard(gtx, sh.bg, sh.border, unit.Dp(6), unit.Dp(8), sh.row)
+	})
+	call := m.Stop()
+
+	// Clip to the Middle pane so the header slides cleanly behind its top edge
+	// as its block leaves, rather than bleeding over the step header above it.
+	defer clip.Rect{Max: image.Pt(listW, gtx.Constraints.Max.Y)}.Push(gtx.Ops).Pop()
+	// The header leaves with the end of its block rather than covering the
+	// block after it.
+	defer op.Offset(image.Pt(inset, min(0, visible-dims.Size.Y))).Push(gtx.Ops).Pop()
+	call.Add(gtx.Ops)
+	area := clip.Rect{Max: dims.Size}.Push(gtx.Ops)
+	pass := pointer.PassOp{}.Push(gtx.Ops)
+	event.Op(gtx.Ops, &a.middleWheelTag)
+	pass.Pop()
+	area.Pop()
+	a.stickyCollapse = sh.collapse
+	a.stickyIndex = i
+}
+
 type orderedStepItem struct {
 	hasOrder bool
 	order    int
 	seq      int
 	kind     string // for testing/inspection
 	widget   layout.Widget
+	sticky   func() (stickyHeader, bool) // see middleBlock
 }
 
 // orderedStepBlocks interleaves reasoning traces, narrations, visual panels, tool
 // cards, and submitted decisions in strict chronological order top-to-bottom.
-func (a *App) orderedStepBlocks(step *hitl.StepSnapshot) []layout.Widget {
+func (a *App) orderedStepBlocks(step *hitl.StepSnapshot) []middleBlock {
 	ordered := a.collectOrderedStepItems(step)
-	out := make([]layout.Widget, len(ordered))
+	out := make([]middleBlock, len(ordered))
 	for i, item := range ordered {
-		out[i] = item.widget
+		out[i] = middleBlock{layout: item.widget, sticky: item.sticky}
 	}
 	return out
 }
@@ -1332,7 +1867,7 @@ func (a *App) collectOrderedStepItems(step *hitl.StepSnapshot) []orderedStepItem
 			nk.index = idx
 		}
 		seq++
-		items = append(items, orderedStepItem{
+		item := orderedStepItem{
 			hasOrder: n.Order > 0,
 			order:    n.Order,
 			seq:      seq,
@@ -1340,7 +1875,23 @@ func (a *App) collectOrderedStepItems(step *hitl.StepSnapshot) []orderedStepItem
 			widget: func(gtx layout.Context) layout.Dimensions {
 				return a.layoutNarrationBlock(gtx, nk, n)
 			},
-		})
+		}
+		if n.Kind == "reasoning" {
+			item.sticky = func() (stickyHeader, bool) {
+				if a.reasoningMode(nk, n) != reasonFull {
+					return stickyHeader{}, false
+				}
+				return stickyHeader{
+					bg:     uiPalette.VioletBg,
+					border: uiPalette.Violet,
+					row: func(gtx layout.Context) layout.Dimensions {
+						return a.reasoningHeader(gtx, reasonFull)
+					},
+					collapse: func() { a.setReasoningExpanded(nk, n, false) },
+				}, true
+			}
+		}
+		items = append(items, item)
 	}
 	for _, vis := range step.Visuals {
 		v := vis
@@ -1367,6 +1918,19 @@ func (a *App) collectOrderedStepItems(step *hitl.StepSnapshot) []orderedStepItem
 			kind:     "tool:" + c.CallID,
 			widget: func(gtx layout.Context) layout.Dimensions {
 				return a.layoutToolCard(gtx, ck, c)
+			},
+			sticky: func() (stickyHeader, bool) {
+				if !a.isToolExpanded(ck, c) {
+					return stickyHeader{}, false
+				}
+				return stickyHeader{
+					bg:     uiPalette.Card,
+					border: uiPalette.Border,
+					row: func(gtx layout.Context) layout.Dimensions {
+						return a.toolCardHeader(gtx, c, true)
+					},
+					collapse: func() { a.toolExpanded[ck] = false },
+				}, true
 			},
 		})
 	}
@@ -1403,60 +1967,181 @@ func (a *App) collectOrderedStepItems(step *hitl.StepSnapshot) []orderedStepItem
 	return items
 }
 
+// reasonMode is how a reasoning trace is shown.
+type reasonMode uint8
+
+const (
+	reasonCollapsed reasonMode = iota
+	// reasonLive shows the newest lines of a trace that is still streaming,
+	// in a box at most liveReasoningMaxHeight tall.
+	reasonLive
+	reasonFull
+)
+
+const (
+	// liveReasoningMaxHeight bounds the box of a live reasoning trace.
+	liveReasoningMaxHeight = unit.Dp(200)
+	// liveReasoningTailBytes is about how much of the end of a live
+	// reasoning trace is rendered, since its box shows only the last lines.
+	liveReasoningTailBytes = 4096
+)
+
+// reasonToggle is the user's last choice to expand or collapse a reasoning
+// trace, with the trace's leading text at the time (see reasoningAnchor).
+type reasonToggle struct {
+	anchor   string
+	expanded bool
+}
+
+// reasoningMode returns how the reasoning trace n under key nk is shown: as
+// the user last chose, or else live while it streams and collapsed once it is
+// complete. A choice is remembered with the trace's leading non-whitespace
+// text, so formatting changes on EventItemDone (trimming leading whitespace
+// or joining summary parts with blank lines) keep it, while a different trace
+// that inherits the key after step migration does not.
+func (a *App) reasoningMode(nk narrationKey, n hitl.NarrationEntry) reasonMode {
+	if tg, ok := a.reasonToggled[nk]; ok && matchesReasoningAnchor(n.Text, tg.anchor) {
+		if tg.expanded {
+			return reasonFull
+		}
+		return reasonCollapsed
+	}
+	if n.Streaming {
+		return reasonLive
+	}
+	return reasonCollapsed
+}
+
+// setReasoningExpanded records the user's choice to expand or collapse the
+// reasoning trace n under key nk.
+func (a *App) setReasoningExpanded(nk narrationKey, n hitl.NarrationEntry, expanded bool) {
+	if !expanded && !n.Streaming {
+		// A complete trace is collapsed anyway.
+		delete(a.reasonToggled, nk)
+		return
+	}
+	a.reasonToggled[nk] = reasonToggle{anchor: reasoningAnchor(n.Text), expanded: expanded}
+}
+
+// reasoningHeader lays out the header row of a reasoning trace shown in mode.
+func (a *App) reasoningHeader(gtx layout.Context, mode reasonMode) layout.Dimensions {
+	label := "Reasoning trace (click to expand)"
+	switch mode {
+	case reasonLive:
+		label = "Thinking…"
+	case reasonFull:
+		label = "Reasoning trace"
+	}
+	return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			return drawChevron(gtx, mode != reasonCollapsed, uiPalette.Violet)
+		}),
+		layout.Rigid(layout.Spacer{Width: unit.Dp(5)}.Layout),
+		layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+			lbl := material.Caption(a.th, label)
+			lbl.Color = uiPalette.Violet
+			lbl.Font.Weight = font.SemiBold
+			return lbl.Layout(gtx)
+		}),
+	)
+}
+
+// reasoningTail returns the part of a live reasoning trace to render: the
+// paragraphs within about its last liveReasoningTailBytes, or all of it when
+// the cut could fall inside a fenced code block.
+func reasoningTail(s string) string {
+	if len(s) <= liveReasoningTailBytes {
+		return s
+	}
+	from := len(s) - liveReasoningTailBytes
+	cut := strings.Index(s[from:], "\n\n")
+	if cut < 0 {
+		return s
+	}
+	cut += from + 2
+	if strings.Count(s[:cut], "```")%2 != 0 || strings.Count(s[:cut], "~~~")%2 != 0 {
+		return s
+	}
+	return s[cut:]
+}
+
+// layoutTail lays out w at its natural height, up to maxH pixels. Taller
+// content shows only its last maxH pixels, fading into bg at the top edge.
+func layoutTail(gtx layout.Context, maxH int, bg color.NRGBA, w layout.Widget) layout.Dimensions {
+	cgtx := gtx
+	cgtx.Constraints.Min.Y = 0
+	cgtx.Constraints.Max.Y = 1 << 24
+	m := op.Record(gtx.Ops)
+	dims := w(cgtx)
+	call := m.Stop()
+	if dims.Size.Y <= maxH {
+		call.Add(gtx.Ops)
+		return dims
+	}
+	size := image.Pt(max(dims.Size.X, gtx.Constraints.Min.X), maxH)
+	defer clip.Rect{Max: size}.Push(gtx.Ops).Pop()
+	off := op.Offset(image.Pt(0, maxH-dims.Size.Y)).Push(gtx.Ops)
+	call.Add(gtx.Ops)
+	off.Pop()
+
+	fade := min(maxH/4, gtx.Dp(unit.Dp(28)))
+	transparent := bg
+	transparent.A = 0
+	paint.LinearGradientOp{
+		Stop1:  f32.Pt(0, 0),
+		Color1: bg,
+		Stop2:  f32.Pt(0, float32(fade)),
+		Color2: transparent,
+	}.Add(gtx.Ops)
+	fadeArea := clip.Rect{Max: image.Pt(size.X, fade)}.Push(gtx.Ops)
+	paint.PaintOp{}.Add(gtx.Ops)
+	fadeArea.Pop()
+	return layout.Dimensions{Size: size}
+}
+
 func (a *App) layoutNarrationBlock(gtx layout.Context, nk narrationKey, n hitl.NarrationEntry) layout.Dimensions {
 	key := nk.String()
 	if n.Kind == "reasoning" {
 		clk := a.reasonToggleClick(nk)
-		// Expansion state is remembered together with the trace's leading
-		// non-whitespace text so formatting changes on EventItemDone (trimming
-		// leading whitespace or joining summary parts with blank lines) keep an
-		// open trace expanded, while a different trace that inherits this key
-		// after step migration stays collapsed.
-		anchor, wasExpanded := a.reasonExpanded[nk]
-		expanded := wasExpanded && matchesReasoningAnchor(n.Text, anchor)
+		mode := a.reasoningMode(nk, n)
 		if clk.Clicked(gtx) {
-			expanded = !expanded
-			if expanded {
-				a.reasonExpanded[nk] = reasoningAnchor(n.Text)
-			} else {
-				delete(a.reasonExpanded, nk)
+			// A click opens a collapsed trace in full and collapses a live
+			// or open one.
+			open := mode == reasonCollapsed
+			a.setReasoningExpanded(nk, n, open)
+			mode = reasonCollapsed
+			if open {
+				mode = reasonFull
 			}
-		}
-		label := "Reasoning trace (click to expand)"
-		if expanded {
-			label = "Reasoning trace"
 		}
 		return fillRoundedCard(gtx, uiPalette.VioletBg, uiPalette.Violet, unit.Dp(6), unit.Dp(8), func(gtx layout.Context) layout.Dimensions {
-			var parts []layout.FlexChild
-			parts = append(parts, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			header := layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				return clk.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							return drawChevron(gtx, expanded, uiPalette.Violet)
-						}),
-						layout.Rigid(layout.Spacer{Width: unit.Dp(5)}.Layout),
-						layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-							lbl := material.Caption(a.th, label)
-							lbl.Color = uiPalette.Violet
-							lbl.Font.Weight = font.SemiBold
-							return lbl.Layout(gtx)
-						}),
-					)
+					return a.reasoningHeader(gtx, mode)
 				})
-			}))
-			if expanded {
-				parts = append(parts, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					return layout.Inset{Top: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-						return a.layoutMarkdown(gtx, "reason:"+key, n.Text, a.mdTheme(mdThemeOpts{
-							BaseSize:  unit.Sp(14.5),
-							TextColor: uiPalette.TextMuted,
-							MutedCol:  uiPalette.TextMuted,
-							CodeBg:    uiPalette.Card,
-						}))
-					})
-				}))
+			})
+			if mode == reasonCollapsed || strings.TrimSpace(n.Text) == "" {
+				return layout.Flex{Axis: layout.Vertical}.Layout(gtx, header)
 			}
-			return layout.Flex{Axis: layout.Vertical}.Layout(gtx, parts...)
+			th := a.mdTheme(mdThemeOpts{
+				BaseSize:  unit.Sp(14.5),
+				TextColor: uiPalette.TextMuted,
+				MutedCol:  uiPalette.TextMuted,
+				CodeBg:    uiPalette.Card,
+			})
+			body := func(gtx layout.Context) layout.Dimensions {
+				if mode == reasonLive {
+					return layoutTail(gtx, gtx.Dp(liveReasoningMaxHeight), uiPalette.VioletBg, func(gtx layout.Context) layout.Dimensions {
+						return a.layoutMarkdown(gtx, "reason-live:"+key, reasoningTail(n.Text), th)
+					})
+				}
+				return a.layoutMarkdown(gtx, "reason:"+key, n.Text, th)
+			}
+			return layout.Flex{Axis: layout.Vertical}.Layout(gtx, header,
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return layout.Inset{Top: unit.Dp(6)}.Layout(gtx, body)
+				}),
+			)
 		})
 	}
 
@@ -1526,49 +2211,13 @@ func (a *App) layoutToolCard(gtx layout.Context, key toolCardKey, tc hitl.ToolCa
 		expanded = !expanded
 		a.toolExpanded[key] = expanded
 	}
-	stFg, stBg := toneColors(tc.Status)
+	viaExa := serverToolViaExa(tc)
 
 	return fillRoundedCard(gtx, uiPalette.Card, uiPalette.Border, unit.Dp(6), unit.Dp(8), func(gtx layout.Context) layout.Dimensions {
 		var rows []layout.FlexChild
 		rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 			return clk.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return drawChevron(gtx, expanded, uiPalette.Accent)
-					}),
-					layout.Rigid(layout.Spacer{Width: unit.Dp(5)}.Layout),
-					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						lbl := material.Caption(a.th, escapeInvisibleRunes(tc.ToolName))
-						lbl.Font.Typeface = fonts.MonoTypeface
-						lbl.Font.Weight = font.Bold
-						lbl.Color = uiPalette.Accent
-						return layout.Inset{Right: unit.Dp(8)}.Layout(gtx, lbl.Layout)
-					}),
-					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-						// The summary is usually the command awaiting
-						// approval, so it gets the same escaping as the
-						// approval card.
-						lbl := material.Caption(a.th, escapeInvisibleRunes(tc.Summary))
-						lbl.Font.Typeface = fonts.MonoTypeface
-						lbl.Color = uiPalette.Text
-						lbl.MaxLines = 1
-						return lbl.Layout(gtx)
-					}),
-					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						if tc.ReviewerVerdict == "" {
-							return layout.Dimensions{}
-						}
-						rfg, rbg := toneColors(tc.ReviewerVerdict)
-						return layout.Inset{Left: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-							return drawPill(gtx, a.th, "rev:"+tc.ReviewerVerdict, rfg, rbg)
-						})
-					}),
-					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return layout.Inset{Left: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-							return drawPill(gtx, a.th, tc.Status, stFg, stBg)
-						})
-					}),
-				)
+				return a.toolCardHeader(gtx, tc, expanded)
 			})
 		}))
 
@@ -1595,6 +2244,15 @@ func (a *App) layoutToolCard(gtx layout.Context, key toolCardKey, tc hitl.ToolCa
 					})
 				}))
 			}
+			if viaExa {
+				rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return layout.Inset{Top: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+						lbl := material.Caption(a.th, exaPrivacyNote)
+						lbl.Color = uiPalette.TextMuted
+						return lbl.Layout(gtx)
+					})
+				}))
+			}
 			// The text output is replaced by the image preview while it decodes
 			// or displays, and shown again if the preview fails.
 			showTextOutput := (tc.Output != "" || tc.HasSpill) && (preview == nil || preview.state == previewFailed)
@@ -1604,6 +2262,69 @@ func (a *App) layoutToolCard(gtx layout.Context, key toolCardKey, tc hitl.ToolCa
 		}
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx, rows...)
 	})
+}
+
+// toolCardHeader lays out the header row of a tool card: its disclosure
+// chevron, tool name, summary, and pills.
+func (a *App) toolCardHeader(gtx layout.Context, tc hitl.ToolCard, expanded bool) layout.Dimensions {
+	stFg, stBg := toneColors(tc.Status)
+	name := tc.ToolName
+	if tc.ServerSide {
+		name = strings.TrimPrefix(name, "openrouter:")
+	}
+	return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			return drawChevron(gtx, expanded, uiPalette.Accent)
+		}),
+		layout.Rigid(layout.Spacer{Width: unit.Dp(5)}.Layout),
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			lbl := material.Caption(a.th, escapeInvisibleRunes(name))
+			lbl.Font.Typeface = fonts.MonoTypeface
+			lbl.Font.Weight = font.Bold
+			lbl.Color = uiPalette.Accent
+			return layout.Inset{Right: unit.Dp(8)}.Layout(gtx, lbl.Layout)
+		}),
+		layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+			// The summary is usually the command awaiting approval, so it
+			// gets the same escaping as the approval card.
+			lbl := material.Caption(a.th, escapeInvisibleRunes(tc.Summary))
+			lbl.Font.Typeface = fonts.MonoTypeface
+			lbl.Color = uiPalette.Text
+			lbl.MaxLines = 1
+			return lbl.Layout(gtx)
+		}),
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			if !serverToolViaExa(tc) {
+				return layout.Dimensions{}
+			}
+			return layout.Inset{Left: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				return drawPill(gtx, a.th, "via Exa", uiPalette.TextMuted, uiPalette.CardAlt)
+			})
+		}),
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			if tc.ReviewerVerdict == "" {
+				return layout.Dimensions{}
+			}
+			rfg, rbg := toneColors(tc.ReviewerVerdict)
+			return layout.Inset{Left: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				return drawPill(gtx, a.th, "rev:"+tc.ReviewerVerdict, rfg, rbg)
+			})
+		}),
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			return layout.Inset{Left: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				return drawPill(gtx, a.th, tc.Status, stFg, stBg)
+			})
+		}),
+	)
+}
+
+// exaPrivacyNote is the caption of an expanded web search or fetch card.
+const exaPrivacyNote = "Runs on OpenRouter through Exa. ace's zero-data-retention setting covers model inference, not web searches or fetches."
+
+// serverToolViaExa reports whether tc is a web search or fetch that
+// OpenRouter ran through Exa (see provider.DefaultServerTools).
+func serverToolViaExa(tc hitl.ToolCard) bool {
+	return tc.ServerSide && (tc.ToolName == session.ServerToolWebSearch || tc.ToolName == session.ServerToolWebFetch)
 }
 
 // layoutToolImagePreview renders a view_attachment card's inline preview, or
@@ -1717,7 +2438,7 @@ func (a *App) toolOutputRow(gtx layout.Context, key toolCardKey, tc hitl.ToolCar
 						lbl.Font.Typeface = fonts.MonoTypeface
 						lbl.TextSize = unit.Sp(13)
 						lbl.Color = uiPalette.Text
-						return lbl.Layout(gtx)
+						return layoutSelectableLabel(gtx, lbl)
 					}),
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 						return layout.Inset{Top: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
@@ -1795,7 +2516,7 @@ func (a *App) layoutTLSDowngradeCard(gtx layout.Context, p engine.TLSDowngradePr
 				return lbl.Layout(gtx)
 			}),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				msg := fmt.Sprintf("%s\nObserved: %s • Key exchange: %s\nNo HTTP headers or API key bytes were sent.",
+				msg := fmt.Sprintf("%s\nObserved: %s • Key exchange: %s\nNo HTTP headers or API key bytes were sent. Proceeding allows connections like this one for the rest of this session.",
 					escapeInvisibleRunes(p.Reason), escapeInvisibleRunes(p.Observed.VersionName), escapeInvisibleRunes(p.Observed.CurveName))
 				lbl := material.Body2(a.th, msg)
 				lbl.Color = uiPalette.Text
@@ -1862,7 +2583,7 @@ func (a *App) layoutApprovalCard(gtx layout.Context, p *engine.ApprovalPrompt) l
 			layout.Rigid(layout.Spacer{Height: unit.Dp(8)}.Layout),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				return fillRoundedCard(gtx, uiPalette.Card, uiPalette.Border, unit.Dp(6), unit.Dp(6), func(gtx layout.Context) layout.Dimensions {
-					ed := material.Editor(a.th, &a.approvalNoteEd, "Optional feedback for the agent if denying...")
+					ed := material.Editor(a.th, &a.approvalNoteEd, "Optional note for the agent, sent with your decision...")
 					ed.Color = uiPalette.Text
 					ed.HintColor = uiPalette.TextMuted
 					return ed.Layout(gtx)
@@ -2738,6 +3459,9 @@ func (a *App) snapshotComposer() composerView {
 	if a.attachLoading > 0 {
 		v.status = append(v.status, composerStatus{"Attaching…", uiPalette.TextMuted})
 	}
+	if a.submitting {
+		v.status = append(v.status, composerStatus{"Sending…", uiPalette.TextMuted})
+	}
 	for _, msg := range a.attachErrs {
 		v.status = append(v.status, composerStatus{"Attachment error: " + msg, uiPalette.Danger})
 	}
@@ -2752,7 +3476,7 @@ func (a *App) snapshotComposer() composerView {
 
 func (a *App) layoutComposer(gtx layout.Context, tel engine.Telemetry) layout.Dimensions {
 	// Handle every input before snapshotting state so the outcome of this
-	// frame's actions, including an error from an Enter submit, is drawn in
+	// frame's actions, such as "Sending…" after an Enter submit, is drawn in
 	// this same frame.
 	if a.attachBtn.Clicked(gtx) {
 		a.toggleAttachmentPicker()
@@ -3209,8 +3933,18 @@ func (a *App) launchAttachmentPicker() {
 	}()
 }
 
+// submitComposer sends the composer text and pending attachments to the
+// engine on a background goroutine: when the engine is idle it writes the
+// message, inline images included, to the session log and syncs it to disk
+// before accepting it, which must not stall the frame loop. The composer keeps
+// its content until the engine has accepted the message, and a submit while
+// another is in flight is ignored. It runs on the UI goroutine.
 func (a *App) submitComposer() {
-	txt := strings.TrimSpace(a.composer.Text())
+	if a.submitting {
+		return
+	}
+	raw := a.composer.Text()
+	txt := strings.TrimSpace(raw)
 	a.mu.Lock()
 	a.syncAttachmentIDsLocked()
 	attachments := append([]session.ContentPart(nil), a.pendingAttachments...)
@@ -3220,11 +3954,23 @@ func (a *App) submitComposer() {
 		return
 	}
 
-	if err := a.submitUserInput(txt, attachments); err != nil {
+	a.submitting = true
+	submit := a.submitUserInput
+	go func() {
+		err := submit(txt, attachments)
+		a.postUI(func() { a.finishSubmit(raw, sentIDs, err) }, true)
+	}()
+}
+
+// finishSubmit applies the outcome of a submission started by submitComposer
+// for the composer text sentText and the attachments sentIDs. It runs on the
+// UI goroutine.
+func (a *App) finishSubmit(sentText string, sentIDs []uint64, err error) {
+	a.submitting = false
+	if err != nil {
 		a.mu.Lock()
 		a.submitErr = err.Error()
 		a.mu.Unlock()
-		a.requestRedraw()
 		return
 	}
 
@@ -3255,7 +4001,11 @@ func (a *App) submitComposer() {
 		delete(a.attachDelClicks, id)
 	}
 
-	a.composer.SetText("")
+	// Text added after the sent text while it was being sent stays for the
+	// next message; if the sent text itself was edited, everything stays.
+	if cur := a.composer.Text(); strings.HasPrefix(cur, sentText) {
+		a.composer.SetText(strings.TrimLeft(cur[len(sentText):], " \t\r\n"))
+	}
 	a.followLive = true
 	a.middlePinnedBottom = true
 	a.middleWheelRemPx = 0
@@ -3376,7 +4126,13 @@ func (a *App) layoutBottomBar(gtx layout.Context, tel engine.Telemetry, hasHisto
 	if ctxLimit <= 0 {
 		ctxLimit = compaction.AutoCompactThreshold
 	}
-	ctxText := fmt.Sprintf("Ctx %s / %s", formatDecimalK(tel.CurrentInputTokens), formatThresholdK(ctxLimit))
+	// After server tools run, the reported input size is an upper bound
+	// (see engine.Telemetry.InputTokensUpperBound).
+	ctxBound := ""
+	if tel.InputTokensUpperBound {
+		ctxBound = "≤"
+	}
+	ctxText := fmt.Sprintf("Ctx %s%s / %s", ctxBound, formatDecimalK(tel.CurrentInputTokens), formatThresholdK(ctxLimit))
 	costText := fmt.Sprintf("$%.4f", tel.TotalCostUSD)
 	modelTime := fmt.Sprintf("Model %s (rev %s)", formatDur(tel.MainModelTime+tel.ReviewerModelTime), formatDur(tel.ReviewerModelTime))
 	wallTime := fmt.Sprintf("Wall %s", formatDur(tel.WallClockTime))
@@ -3622,7 +4378,7 @@ var errHarnessImage = errors.New("images inside the protected ~/.ace_harness dir
 // Any local regular file of at most 20 MB in PNG, JPEG, GIF, or WebP format
 // may be shown, except files inside (or hard-linked from) the protected
 // ~/.ace_harness directory. Other URL schemes and network paths (starting
-// with "//", or UNC paths on Windows) are rejected.
+// with "//", or UNC, device, and NT-namespace paths on Windows) are rejected.
 func (a *App) markdownLocalImage(dest string) (imgOp paint.ImageOp, size image.Point, ready, failed bool, errMsg string) {
 	ref := a.localImages[dest]
 	if ref == nil {
@@ -3740,9 +4496,10 @@ func loadLocalPreview(key localImageKey, harnessDir string) decodedPreview {
 // resolveLocalImagePath maps a Markdown image destination to an absolute
 // local path without touching the filesystem. It accepts file:// URLs with
 // an empty or "localhost" host and plain paths; relative paths resolve
-// against workspaceDir. Other schemes, network paths (leading "//", or UNC
-// and device paths on Windows), and Windows drive-relative paths are
-// rejected.
+// against workspaceDir. Other schemes, network paths (leading "//", or UNC,
+// device, and NT-namespace paths on Windows), and Windows drive-relative
+// paths are rejected; on Windows an absolute path must start with a drive
+// letter.
 func resolveLocalImagePath(dest, workspaceDir string) (string, error) {
 	d := strings.TrimSpace(dest)
 	if d == "" {
@@ -3788,6 +4545,14 @@ func resolveLocalImagePath(dest, workspaceDir string) (string, error) {
 	}
 	if isNetworkPath(p) {
 		return "", errors.New("network image paths are not loaded")
+	}
+	if runtime.GOOS == "windows" {
+		// Only drive-letter volumes name local files. NT-namespace and device
+		// forms such as \??\UNC\host\share (in any mix of slashes) reach
+		// network shares and devices without starting with two separators.
+		if vol := filepath.VolumeName(p); vol != "" && !isWindowsDrivePath(vol) {
+			return "", errors.New("network image paths are not loaded")
+		}
 	}
 	if !filepath.IsAbs(p) {
 		if filepath.VolumeName(p) != "" {
@@ -4027,6 +4792,45 @@ func (sv *spillViewState) applyPage(gen uint64, nav spillNav, start spillPos, re
 
 // --- Widget state accessors & formatters ---
 
+// widgetSweepInterval is how often, in frames, sweepWidgetState runs, and how
+// many frames a copyClicks or selectables entry survives without being laid
+// out.
+const widgetSweepInterval = 600
+
+// widgetUseKey identifies an entry of copyClicks (selectable false) or
+// selectables (selectable true).
+type widgetUseKey struct {
+	selectable bool
+	key        string
+}
+
+func (a *App) touchWidget(k widgetUseKey) {
+	if a.widgetLastUse == nil {
+		a.widgetLastUse = make(map[widgetUseKey]uint64)
+	}
+	a.widgetLastUse[k] = a.widgetFrame
+}
+
+// sweepWidgetState drops the copy buttons and text selections of content
+// that has not been laid out recently (scrolled far away, collapsed, or no
+// longer on the board), so a long session does not keep a widget, and the
+// text a Selectable holds, for everything it ever showed. Lists lay out only
+// visible rows, and a dropped entry is recreated empty when its content is
+// shown again.
+func (a *App) sweepWidgetState() {
+	for k, last := range a.widgetLastUse {
+		if a.widgetFrame-last < widgetSweepInterval {
+			continue
+		}
+		delete(a.widgetLastUse, k)
+		if k.selectable {
+			delete(a.selectables, k.key)
+		} else {
+			delete(a.copyClicks, k.key)
+		}
+	}
+}
+
 func getOrInit[K comparable, V any](m map[K]*V, key K) *V {
 	if v, ok := m[key]; ok {
 		return v
@@ -4042,8 +4846,17 @@ func (a *App) turnClick(turnID int) *widget.Clickable             { return getOr
 func (a *App) toolClick(key toolCardKey) *widget.Clickable        { return getOrInit(a.toolToggleClick, key) }
 func (a *App) spillView(key toolCardKey) *spillViewState          { return getOrInit(a.toolSpillViews, key) }
 func (a *App) reasonToggleClick(k narrationKey) *widget.Clickable { return getOrInit(a.reasonClick, k) }
-func (a *App) copyClick(key string) *widget.Clickable             { return getOrInit(a.copyClicks, key) }
-func (a *App) selectable(key string) *widget.Selectable           { return getOrInit(a.selectables, key) }
+
+func (a *App) copyClick(key string) *widget.Clickable {
+	a.touchWidget(widgetUseKey{key: key})
+	return getOrInit(a.copyClicks, key)
+}
+
+func (a *App) selectable(key string) *widget.Selectable {
+	a.touchWidget(widgetUseKey{selectable: true, key: key})
+	return getOrInit(a.selectables, key)
+}
+
 func (a *App) decisionClick(k decisionOptionKey) *widget.Clickable {
 	return getOrInit(a.decisionClicks, k)
 }

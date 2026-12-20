@@ -33,6 +33,10 @@ type Telemetry struct {
 	// ShellWarning is the shell detection warning (for example, a failed
 	// process-containment self-test), empty when there is none.
 	ShellWarning string `json:"shell_warning,omitempty"`
+	// InputTokensUpperBound reports that CurrentInputTokens is an upper
+	// bound rather than the exact context size: the last response ran server
+	// tools, and its input_tokens add up the input of every inner step.
+	InputTokensUpperBound bool `json:"input_tokens_upper_bound,omitempty"`
 }
 
 // ApprovalPrompt describes a blocking command/attachment escalation in the GUI.
@@ -74,7 +78,8 @@ const (
 	EventTurnCanceled        EventKind = "turn_canceled"
 )
 
-// Event is pushed asynchronously to UI subscribers.
+// Event is pushed asynchronously to UI subscribers. Board is read-only: its
+// turns before the current one are shared with other events.
 type Event struct {
 	Kind         EventKind
 	TurnID       int

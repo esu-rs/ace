@@ -28,10 +28,16 @@ const (
 // ~/.ace_harness/sessions/<session_id>/. Nothing written to a session is
 // ever deleted automatically.
 //
-// In memory, Store keeps every record except the bytes of superseded board
-// snapshots: only the newest snapshot of each turn keeps its BoardSnap
-// payload (older snapshot records keep their seq, turn, and step). The full
-// snapshot history always remains in events.jsonl.
+// In memory, Store keeps every record but drops payload bytes that nothing in
+// the process reads again; events.jsonl always keeps them:
+//   - Only the newest board snapshot of each turn keeps its BoardSnap payload
+//     (older snapshot records keep their seq, turn, and step).
+//   - Appending a compaction drops the attachment bytes (DataBase64) of the
+//     items at or below its UpToSeq, which ActiveContext no longer projects,
+//     and of the materialized items of the checkpoints it supersedes. The
+//     parts themselves stay, so attachment counts are unchanged. A store
+//     loaded with Open keeps every attachment until its next compaction, so
+//     the board can be restored from them.
 type Store struct {
 	writeMu     sync.Mutex   // serializes Append; see Append
 	mu          sync.RWMutex // guards the in-memory index below
@@ -250,6 +256,11 @@ func (s *Store) validateRecordLocked(rec Record) error {
 				return fmt.Errorf("invalid message role %q", rec.Item.Role)
 			}
 		case KindReasoning, KindToolCall:
+		case KindServerTool:
+			// The raw item is what gets replayed to the provider.
+			if !json.Valid(rec.Item.RawItem) {
+				return errors.New("server_tool item requires a valid JSON raw_item")
+			}
 		case KindToolResult:
 			if cs := rec.Item.CallSeq; cs != 0 && !s.isOpenCallLocked(rec.Item.CallID, cs) {
 				return fmt.Errorf("tool result call_seq %d does not match an unanswered tool call with call_id %q", cs, rec.Item.CallID)
@@ -305,8 +316,8 @@ func (s *Store) indexRecordLocked(rec Record) {
 		s.nextSeq = cloned.Seq + 1
 	}
 	if cloned.Kind == RecordCompaction && cloned.Compaction != nil {
-		cp := cloned.Compaction.Clone()
-		s.lastComp = &cp
+		// Shared with the record; neither is mutated while it is the latest.
+		s.lastComp = cloned.Compaction
 		s.lastCompSeq = cloned.Seq
 	}
 	if cloned.Kind == RecordItem && cloned.Item != nil {
@@ -434,8 +445,44 @@ func (s *Store) Append(rec Record) (Record, error) {
 
 	s.mu.Lock()
 	s.indexRecordLocked(rec)
+	if rec.Kind == RecordCompaction {
+		s.releaseCompactedAttachmentsLocked()
+	}
 	s.mu.Unlock()
 	return rec.Clone(), nil
+}
+
+// releaseCompactedAttachmentsLocked drops, from memory only, the attachment
+// bytes that the latest compaction made unreachable (see Store).
+func (s *Store) releaseCompactedAttachmentsLocked() {
+	if s.lastComp == nil {
+		return
+	}
+	for i := range s.records {
+		rec := &s.records[i]
+		if rec.Seq >= s.lastCompSeq {
+			break
+		}
+		switch {
+		case rec.Kind == RecordItem && rec.Item != nil && rec.Seq <= s.lastComp.UpToSeq:
+			dropAttachmentData(rec.Item)
+		case rec.Kind == RecordCompaction && rec.Compaction != nil:
+			for j := range rec.Compaction.MaterializedItems {
+				dropAttachmentData(&rec.Compaction.MaterializedItems[j])
+			}
+		}
+	}
+}
+
+func dropAttachmentData(it *Item) {
+	for i := range it.Parts {
+		if it.Parts[i].Kind != PartText {
+			it.Parts[i].DataBase64 = ""
+		}
+	}
+	for i := range it.Attachments {
+		it.Attachments[i].DataBase64 = ""
+	}
 }
 
 // appendLineLocked durably appends one complete JSONL line. A failed write is
@@ -707,7 +754,8 @@ func (s *Store) resolveContainedSpillPath(candidate string) (string, error) {
 }
 
 // Records returns a deep copy of all canonical records in order. Superseded
-// board snapshots come back with an empty BoardSnap (see Store).
+// board snapshots come back with an empty BoardSnap, and compacted
+// attachments with an empty DataBase64 (see Store).
 func (s *Store) Records() []Record {
 	s.mu.RLock()
 	defer s.mu.RUnlock()

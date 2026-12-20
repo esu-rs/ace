@@ -26,17 +26,51 @@ type JSONSchemaFormat struct {
 	Strict      bool            `json:"strict"`
 }
 
+// ServerTool is an OpenRouter server tool: OpenRouter runs it on its own
+// servers while generating a response, and the call and its result come back
+// as one output item (a session.KindServerTool item).
+type ServerTool struct {
+	Type       string          // such as session.ServerToolWebSearch
+	Parameters json.RawMessage // optional tool configuration
+}
+
+// DefaultServerTools returns the server tools that ace offers the main model:
+// web search and web fetch, both through Exa, and the current date and time
+// in UTC (which does not reveal the user's time zone).
+func DefaultServerTools() []ServerTool {
+	return []ServerTool{
+		{Type: session.ServerToolWebSearch, Parameters: json.RawMessage(`{"engine":"exa","max_results":5}`)},
+		{Type: session.ServerToolWebFetch, Parameters: json.RawMessage(fmt.Sprintf(`{"engine":"exa","max_content_tokens":%d}`, MaxWebFetchContentTokens))},
+		{Type: session.ServerToolDatetime},
+	}
+}
+
+const (
+	// MaxWebFetchContentTokens caps the page text one web fetch returns. The
+	// page stays in context (and is resent with every request) until
+	// compaction removes it.
+	MaxWebFetchContentTokens = 20_000
+	// MaxServerToolCalls caps the server-tool calls OpenRouter runs within one
+	// response (the request's max_tool_calls); OpenRouter's own default and
+	// maximum is 30.
+	MaxServerToolCalls = 10
+)
+
 // Request represents one stateless Responses API generation call.
 type Request struct {
-	Model                     string
-	Effort                    string // "none", "minimal", "low", "medium", "high", "xhigh", "max"
-	Input                     []session.Item
-	Tools                     []ToolDefinition
-	ToolChoice                string // optional: defaults to "auto" when tools enabled (e.g. "none" for cache-preserving compaction)
+	Model       string
+	Effort      string // "none", "minimal", "low", "medium", "high", "xhigh", "max"
+	Input       []session.Item
+	Tools       []ToolDefinition
+	ServerTools []ServerTool // OpenRouter server tools; the client omits any the workspace blocks
+	// ToolChoice is optional and defaults to "auto" when tools are enabled
+	// ("none" keeps the tool definitions, and so the prompt cache, while
+	// preventing tool calls, as compaction does).
+	ToolChoice                string
 	JSONSchema                *JSONSchemaFormat
 	IncludeEncryptedReasoning bool
 	MaxOutputTokens           int
-	DisableTools              bool
+	DisableTools              bool // omit all tools, function and server
 }
 
 // Usage captures upstream-reported token accounting and USD cost.
@@ -57,11 +91,16 @@ const (
 	EventTextDelta      StreamEventType = "text_delta"
 	EventReasoningDelta StreamEventType = "reasoning_delta"
 	EventToolCallDelta  StreamEventType = "tool_call_delta"
-	EventItemDone       StreamEventType = "item_done"
-	EventRetrying       StreamEventType = "retrying"
-	EventCompleted      StreamEventType = "completed"
-	EventIncomplete     StreamEventType = "incomplete"
-	EventFailed         StreamEventType = "failed"
+	// EventServerToolStarted reports that OpenRouter started running a server
+	// tool: CallID is the output item's ID, ToolName its type, and Item a
+	// KindServerTool item holding whatever the started item already reports.
+	// The finished call arrives later as an EventItemDone with the same CallID.
+	EventServerToolStarted StreamEventType = "server_tool_started"
+	EventItemDone          StreamEventType = "item_done"
+	EventRetrying          StreamEventType = "retrying"
+	EventCompleted         StreamEventType = "completed"
+	EventIncomplete        StreamEventType = "incomplete"
+	EventFailed            StreamEventType = "failed"
 )
 
 // StreamEvent is emitted by Client.StreamResponse in causal stream order.

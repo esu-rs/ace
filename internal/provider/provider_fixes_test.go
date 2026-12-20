@@ -367,8 +367,8 @@ func TestProbeInputTokensCapsThinkingEffortAndPreservesMMFallback(t *testing.T) 
 				_, _ = io.WriteString(w, `{"error":{"message":"unsupported probe parameter"}}`)
 				return
 			}
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = io.WriteString(w, `{"usage":{"input_tokens":55000,"output_tokens":8,"total_tokens":55008}}`)
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, `data: {"type":"response.completed","response":{"usage":{"input_tokens":55000,"output_tokens":8,"total_tokens":55008}}}`+"\n\n")
 		}))
 	client, err := NewOpenRouterClient(Options{
 		BaseURL: srv.BaseURL, APIKey: "sk-test", RootCAs: srv.Pool, DialContext: srv.DialContext,
@@ -399,7 +399,8 @@ func TestProbeInputTokensCapsThinkingEffortAndPreservesMMFallback(t *testing.T) 
 			t.Fatalf("probe forwarded heavy reasoning effort %q (efforts=%v)", eff, efforts)
 		}
 	}
-	// Attempt 3 should have preserved fallbackMM=true instead of resetting to native MM tool output.
+	// Attempt 3 should have preserved fallbackMM=true instead of resetting to
+	// native MM tool output: none (native), none (fallback), minimal, low.
 	if len(payloads) != 4 || !strings.Contains(payloads[2], "[Attachment(s) returned by tool call c1]") {
 		t.Fatalf("expected attempt 3 to keep fallbackMM=true (attempts=%d, efforts=%v)", len(payloads), efforts)
 	}

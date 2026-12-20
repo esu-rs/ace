@@ -61,6 +61,9 @@ type NarrationEntry struct {
 	Kind  string `json:"kind"` // "narration" | "reasoning" | "notice" | "compaction"
 	Text  string `json:"text"`
 	Order int    `json:"order,omitempty"`
+	// Streaming marks a reasoning trace that the model is still streaming.
+	// It is live state for the UI and is never saved.
+	Streaming bool `json:"-"`
 }
 
 // ToolCard summarizes a tool invocation inside a step's Middle pane.
@@ -80,6 +83,7 @@ type ToolCard struct {
 	ExitCode             int    `json:"exit_code,omitempty"`
 	Truncated            bool   `json:"truncated,omitempty"`
 	HasSpill             bool   `json:"has_spill,omitempty"`
+	ServerSide           bool   `json:"server_side,omitempty"` // an OpenRouter server tool, run during the response without the reviewer
 	Output               string `json:"output,omitempty"`
 	Order                int    `json:"order,omitempty"`
 	ImageMIME            string `json:"-"`
@@ -870,6 +874,45 @@ func (b *Board) Clone() *Board {
 		cp.Turns = make([]*TurnBoard, len(b.Turns))
 		for i, tb := range b.Turns {
 			cp.Turns[i] = cloneTurn(tb)
+		}
+	}
+	return cp
+}
+
+// CloneShared is Clone for publishing frequent snapshots of a board that only
+// ever changes its current turn (see CurrentTurn): it deep-copies the current
+// turn and shares a copy of every other turn across snapshots. cache maps each
+// such turn of b to its shared copy and is filled on first use, so an earlier
+// turn is copied once rather than on every call. With a nil cache, the other
+// turns of b itself are shared, which suits re-cloning a board that
+// CloneShared returned. Shared turns must be treated as read-only.
+func (b *Board) CloneShared(cache map[*TurnBoard]*TurnBoard) *Board {
+	if b == nil {
+		return NewBoard()
+	}
+	cp := &Board{
+		ActiveTurnID: b.ActiveTurnID,
+		ActiveStepID: b.ActiveStepID,
+		LiveThoughts: cloneThoughts(b.LiveThoughts),
+	}
+	if len(b.Turns) == 0 {
+		return cp
+	}
+	cur := b.CurrentTurn()
+	cp.Turns = make([]*TurnBoard, len(b.Turns))
+	for i, tb := range b.Turns {
+		switch {
+		case tb == nil || tb == cur:
+			cp.Turns[i] = cloneTurn(tb)
+		case cache == nil:
+			cp.Turns[i] = tb
+		default:
+			shared, ok := cache[tb]
+			if !ok {
+				shared = cloneTurn(tb)
+				cache[tb] = shared
+			}
+			cp.Turns[i] = shared
 		}
 	}
 	return cp

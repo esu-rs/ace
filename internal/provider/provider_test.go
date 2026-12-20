@@ -510,6 +510,11 @@ func TestProbeInputTokensRetryAndThinkingFallback(t *testing.T) {
 		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			n := attempts.Add(1)
 			raw, _ := io.ReadAll(r.Body)
+			// Probes stream like every other request, so a large context
+			// never runs into the response-header timeout.
+			if !strings.Contains(string(raw), `"stream":true`) {
+				t.Errorf("probe %d did not stream: %s", n, raw)
+			}
 			if n == 1 {
 				if !strings.Contains(string(raw), `"max_output_tokens":16`) {
 					t.Errorf("expected initial probe max_output_tokens=16, got %s", string(raw))
@@ -518,8 +523,11 @@ func TestProbeInputTokensRetryAndThinkingFallback(t *testing.T) {
 				_, _ = io.WriteString(w, `{"error":{"message":"thinking model requires min 1024 output tokens"}}`)
 				return
 			}
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = io.WriteString(w, `{"usage":{"input_tokens":87420,"output_tokens":12,"total_tokens":87432,"cost":0.011}}`)
+			if !strings.Contains(string(raw), `"max_output_tokens":1024`) || !strings.Contains(string(raw), `"effort":"minimal"`) {
+				t.Errorf("expected the fallback probe to use max_output_tokens=1024 and effort minimal, got %s", raw)
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, `data: {"type":"response.completed","response":{"usage":{"input_tokens":87420,"output_tokens":12,"total_tokens":87432,"cost":0.011}}}`+"\n\n")
 		}),
 	)
 

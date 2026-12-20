@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"maps"
 	"math"
 	"reflect"
 	"slices"
@@ -53,6 +54,14 @@ type panelRuntime struct {
 	// earlier tree shape can never write their text into state.
 	editorOrder []string
 	passEditors []string
+
+	// env and envErr are the result of the last evaluation of the computed
+	// expressions; envState and envComputed are the state and expressions it
+	// was evaluated from. See computedEnv.
+	env         map[string]any
+	envErr      error
+	envState    map[string]any
+	envComputed map[string]string
 }
 
 func cloneSingleValue(v any) any {
@@ -95,6 +104,65 @@ func newPanelRuntime(initial map[string]any, computed map[string]string) *panelR
 	}
 }
 
+// computedEnv returns the panel's environment: its state plus the values of
+// the computed expressions. The expressions are evaluated again only when the
+// state or the expressions differ from those of the last evaluation, so an
+// idle panel costs no expression evaluation per frame.
+func (r *panelRuntime) computedEnv(computed map[string]string) (map[string]any, error) {
+	if r.env != nil && maps.Equal(r.envComputed, computed) && sameStateMap(r.envState, r.state) {
+		return r.env, r.envErr
+	}
+	r.env, r.envErr = hitl.EvalComputed(r.state, computed)
+	r.envState = hitl.CloneAnyMap(r.state)
+	r.envComputed = cloneStringMap(computed)
+	return r.env, r.envErr
+}
+
+// sameStateMap reports whether a and b hold the same panel state, treating
+// nil and empty slices and maps as equal.
+func sameStateMap(a, b map[string]any) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, av := range a {
+		bv, ok := b[k]
+		if !ok || !sameStateValue(av, bv) {
+			return false
+		}
+	}
+	return true
+}
+
+func sameStateValue(a, b any) bool {
+	switch x := a.(type) {
+	case map[string]any:
+		y, ok := b.(map[string]any)
+		return ok && sameStateMap(x, y)
+	case map[string]bool:
+		y, ok := b.(map[string]bool)
+		return ok && maps.Equal(x, y)
+	case []string:
+		y, ok := b.([]string)
+		return ok && slices.Equal(x, y)
+	case []float64:
+		y, ok := b.([]float64)
+		return ok && slices.Equal(x, y)
+	case []any:
+		y, ok := b.([]any)
+		if !ok || len(x) != len(y) {
+			return false
+		}
+		for i := range x {
+			if !sameStateValue(x[i], y[i]) {
+				return false
+			}
+		}
+		return true
+	default:
+		return reflect.DeepEqual(a, b)
+	}
+}
+
 func (r *panelRuntime) notifyStateChanged(gtx layout.Context, env map[string]any) {
 	fresh, _ := hitl.EvalComputed(r.state, r.computed)
 	for k := range env {
@@ -103,6 +171,9 @@ func (r *panelRuntime) notifyStateChanged(gtx layout.Context, env map[string]any
 	for k, v := range fresh {
 		env[k] = v
 	}
+	// env is the environment that computedEnv cached for the previous state,
+	// rewritten in place; drop it so the next frame evaluates afresh.
+	r.env = nil
 	gtx.Execute(op.InvalidateCmd{})
 }
 
@@ -295,13 +366,13 @@ func (a *App) runtimeForPanel(scopeKey string, panel hitl.VisualPanel) *panelRun
 }
 
 // layoutVisualPanel walks a declarative hitl.VisualPanel directly in Gio's
-// immediate-mode frame loop, evaluating computed expressions at 60 FPS.
-// embeddedInDecision distinguishes blocking decision-bound visuals (whose live
-// state is sent automatically on Submit) from standalone exploratory visuals
-// (which stay local to the UI).
+// immediate-mode frame loop, re-evaluating computed expressions whenever the
+// panel's state changes. embeddedInDecision distinguishes blocking
+// decision-bound visuals (whose live state is sent automatically on Submit)
+// from standalone exploratory visuals (which stay local to the UI).
 func (a *App) layoutVisualPanel(gtx layout.Context, scopeKey string, panel hitl.VisualPanel, embeddedInDecision bool) layout.Dimensions {
 	rt := a.runtimeForPanel(scopeKey, panel)
-	env, computeErr := hitl.EvalComputed(rt.state, panel.Computed)
+	env, computeErr := rt.computedEnv(panel.Computed)
 
 	badgeText, badgeFg, badgeBg := "EXPLORATORY • LOCAL ONLY", uiPalette.TextMuted, uiPalette.CardAlt
 	hintText := "Controls update this view locally; mention chosen values in your prompt to send them to ace."
