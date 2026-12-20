@@ -1,2 +1,4 @@
 * text=auto eol=lf
 *.ttf binary
+*.png binary
+*.syso binary

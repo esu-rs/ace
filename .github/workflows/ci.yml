@@ -73,10 +73,12 @@ jobs:
             libvulkan-dev
 
       - name: Build binary
+        id: build_unix
         if: runner.os != 'Windows'
         run: go build -o "$RUNNER_TEMP/ace" ./cmd/ace
 
       - name: Build pure-Go Windows binary (CGO_ENABLED=0)
+        id: build_windows
         if: runner.os == 'Windows'
         shell: pwsh
         env:
@@ -126,3 +128,151 @@ jobs:
         env:
           CGO_ENABLED: "1"
         run: go test -race -count=1 ./...
+
+      # Smoke test: start the binary built above with a placeholder config and
+      # fail if it exits within 60 s. ace sends no request until a prompt is
+      # submitted, and when Gio can't set up the GPU or render a frame, it
+      # closes the window and ace exits 1, so this catches startup failures,
+      # not rendering bugs. These steps run whenever the binary built, so their
+      # result is reported even if tests or lint failed.
+      - name: Install Linux smoke-test display
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.build_unix.outcome == 'success' }}
+        run: |
+          sudo apt-get install -y --no-install-recommends \
+            xvfb \
+            libegl-mesa0 \
+            libgl1-mesa-dri
+
+      - name: Smoke test (ace keeps running for 60 s)
+        if: ${{ !cancelled() && steps.build_unix.outcome == 'success' }}
+        shell: bash
+        run: |
+          ace="$RUNNER_TEMP/ace"
+          log="$RUNNER_TEMP/ace-smoke.log"
+          workspace="$RUNNER_TEMP/ace-smoke-workspace"
+          # Keep the harness directory out of the runner's real home.
+          export HOME="$RUNNER_TEMP/ace-smoke-home"
+          mkdir -p "$HOME" "$workspace"
+          cd "$workspace"
+          args=(--model ci/smoke-main --effort low --reviewer-model ci/smoke-reviewer --reviewer-effort low)
+
+          # Without a config file, ace creates ~/.ace_harness with owner-only
+          # permissions and exits 1, asking for config.json.
+          status=0
+          "$ace" "${args[@]}" > "$log" 2>&1 || status=$?
+          if [ "$status" -ne 1 ] || ! grep -q 'missing config file' "$log"; then
+            cat "$log"
+            echo "::error::ace's first run exited with status $status instead of asking for config.json"
+            exit 1
+          fi
+          # A placeholder key; ace sends no request until a prompt is submitted.
+          (umask 077 && printf '{"api_key": "ci-smoke-placeholder", "base_url": "https://openrouter.ai/api/v1"}\n' > "$HOME/.ace_harness/config.json")
+
+          if [ "$RUNNER_OS" = Linux ]; then
+            Xvfb :99 -screen 0 1920x1080x24 -nolisten tcp > "$RUNNER_TEMP/xvfb.log" 2>&1 &
+            xvfb=$!
+            trap 'kill "$xvfb" 2>/dev/null || true' EXIT
+            for _ in $(seq 100); do
+              [ -S /tmp/.X11-unix/X99 ] && break
+              sleep 0.1
+            done
+            if [ ! -S /tmp/.X11-unix/X99 ]; then
+              cat "$RUNNER_TEMP/xvfb.log"
+              echo "::error::Xvfb did not start"
+              exit 1
+            fi
+            export DISPLAY=:99
+            unset WAYLAND_DISPLAY
+          fi
+
+          # Uses ps rather than kill -0, which also succeeds for a child that
+          # has exited but hasn't been reaped yet.
+          running() {
+            case $(ps -o stat= -p "$1" 2>/dev/null | tr -d ' ') in
+              '' | Z*) return 1 ;;
+            esac
+          }
+
+          "$ace" "${args[@]}" > "$log" 2>&1 &
+          pid=$!
+          for _ in $(seq 60); do
+            running "$pid" || break
+            sleep 1
+          done
+          if ! running "$pid"; then
+            status=0
+            wait "$pid" || status=$?
+            cat "$log"
+            echo "::error::ace exited with status $status within 60 s of starting"
+            exit 1
+          fi
+
+          # On SIGTERM, ace cancels active work, flushes its logs, and exits 143.
+          kill -TERM "$pid" || true
+          for _ in $(seq 15); do
+            running "$pid" || break
+            sleep 1
+          done
+          if running "$pid"; then
+            kill -KILL "$pid" || true
+          fi
+          status=0
+          wait "$pid" || status=$?
+          echo "::group::ace output"
+          cat "$log"
+          echo "::endgroup::"
+          if [ "$status" -ne 143 ]; then
+            echo "::error::ace exited with status $status after SIGTERM instead of 143"
+            exit 1
+          fi
+
+      - name: Smoke test (ace keeps running for 60 s)
+        if: ${{ !cancelled() && steps.build_windows.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stdout = Join-Path $env:RUNNER_TEMP 'ace-smoke.out.log'
+          $stderr = Join-Path $env:RUNNER_TEMP 'ace-smoke.err.log'
+          $workspace = Join-Path $env:RUNNER_TEMP 'ace-smoke-workspace'
+          # Keep the harness directory out of the runner's real profile.
+          $env:USERPROFILE = Join-Path $env:RUNNER_TEMP 'ace-smoke-home'
+          New-Item -ItemType Directory -Force -Path $env:USERPROFILE, $workspace | Out-Null
+          $start = @{
+            FilePath               = Join-Path $env:RUNNER_TEMP 'ace.exe'
+            ArgumentList           = @('--model', 'ci/smoke-main', '--effort', 'low', '--reviewer-model', 'ci/smoke-reviewer', '--reviewer-effort', 'low')
+            WorkingDirectory       = $workspace
+            NoNewWindow            = $true
+            PassThru               = $true
+            RedirectStandardOutput = $stdout
+            RedirectStandardError  = $stderr
+          }
+
+          # Without a config file, ace creates ~/.ace_harness with an owner-only
+          # access list and exits 1, asking for config.json.
+          $p = Start-Process @start -Wait
+          $log = (Get-Content -Raw $stdout, $stderr) -join ''
+          if ($p.ExitCode -ne 1 -or $log -notmatch 'missing config file') {
+            $log
+            "::error::ace's first run exited with code $($p.ExitCode) instead of asking for config.json"
+            exit 1
+          }
+          Remove-Item $stdout, $stderr
+          # A placeholder key; ace sends no request until a prompt is submitted.
+          # config.json inherits the harness directory's owner-only access list.
+          $config = Join-Path $env:USERPROFILE '.ace_harness\config.json'
+          [IO.File]::WriteAllText($config, '{"api_key": "ci-smoke-placeholder", "base_url": "https://openrouter.ai/api/v1"}')
+
+          $p = Start-Process @start
+          $null = $p.Handle # Keeps ExitCode available after the process exits.
+          if ($p.WaitForExit(60000)) {
+            Get-Content $stdout, $stderr
+            "::error::ace exited with code $($p.ExitCode) within 60 s of starting"
+            exit 1
+          }
+          # Start-Process can't put ace in its own console process group, so a
+          # Ctrl+C or Ctrl+Break event can't target it alone; stop it outright.
+          Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+          $p.WaitForExit()
+          '::group::ace output'
+          Get-Content $stdout, $stderr
+          '::endgroup::'

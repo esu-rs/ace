@@ -457,6 +457,7 @@ func (a *App) Run(w *app.Window) error {
 	a.redraw = w.Invalidate
 	a.mu.Unlock()
 	a.picker = newFilePicker()
+	icon := newWindowIcon(w)
 
 	w.Option(
 		app.Title("ace — Human-in-the-Loop Coding Harness"),
@@ -511,6 +512,7 @@ func (a *App) Run(w *app.Window) error {
 	for {
 		evt := w.Event()
 		a.picker.listenEvents(evt)
+		icon.listenEvents(evt)
 		switch e := evt.(type) {
 		case app.DestroyEvent:
 			// Close a portal file chooser that is still open for this window.
