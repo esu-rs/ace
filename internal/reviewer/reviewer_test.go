@@ -3,6 +3,7 @@ package reviewer
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -104,6 +105,29 @@ func TestReviewerPrefixIncludesTopLevelTranscriptAndVerdicts(t *testing.T) {
 	}
 	if fp.lastReq.JSONSchema == nil || !fp.lastReq.JSONSchema.Strict {
 		t.Fatal("expected strict JSON schema on reviewer call")
+	}
+}
+
+// The reviewer once told the agent to use a file-read tool ace doesn't have,
+// treated the agent's own promise as the human's constraint, and rejected calls
+// it thought conflicted with the human's instructions instead of asking the
+// human. The rubric must rule each of those out.
+func TestReviewerRubricDescribesAgentToolsAndLeavesIntentToHuman(t *testing.T) {
+	sys := buildStaticSystemPrompt("/repo", "/home/me/.ace_harness", shell.EnvInfo{OS: "linux", Arch: "amd64", ShellName: "bash", ShellPath: "/bin/bash"})
+	if strings.Contains(sys, "%!") {
+		t.Fatalf("rubric has a format verb without a matching argument:\n%s", sys)
+	}
+	for _, want := range []string{
+		"ace has no separate file-read, search, or edit tool",
+		"Reading or searching files through the shell",
+		"Only the human's own words set or lift constraints",
+		"Later human instructions and decisions take precedence",
+		"Never reject because a call might conflict with the human's instructions or intent",
+		fmt.Sprintf("once %d have done so", MaxAutoRejects-1),
+	} {
+		if !strings.Contains(sys, want) {
+			t.Errorf("rubric missing %q", want)
+		}
 	}
 }
 

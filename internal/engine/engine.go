@@ -229,10 +229,14 @@ type Engine struct {
 	lastClarify     *clarifyBookmark
 
 	// Wall-clock accounting excluding human-blocked intervals.
-	wallAccum      time.Duration
-	wallSegmentOn  bool
-	wallSegmentAt  time.Time
-	consecutiveRej int
+	wallAccum     time.Duration
+	wallSegmentOn bool
+	wallSegmentAt time.Time
+
+	// autoRejects counts the reviewer rejects sent back to the model since
+	// the turn began or the human last answered an approval prompt (see
+	// reviewer.MaxAutoRejects).
+	autoRejects int
 
 	// Rolling 1,000-token main-model generation throughput (TPS) tracker.
 	tpsWindow      []tpsSample
@@ -628,7 +632,7 @@ func (e *Engine) launchReservedTurn(ctx context.Context, cancel context.CancelFu
 
 	e.mu.Lock()
 	e.turnCounter = turnID
-	e.consecutiveRej = 0
+	e.autoRejects = 0
 	e.lastClarify = nil
 	e.telemetry.Busy = true
 	e.telemetry.Phase = "thinking"
@@ -2124,21 +2128,19 @@ func (e *Engine) gateWithReviewer(ctx context.Context, turnID int, prop reviewer
 		break
 	}
 
-	// The MaxConsecutiveAutoRejects-th reject in a row goes to the human
-	// instead of back to the model.
+	// The MaxAutoRejects-th reject since the turn began or the human last
+	// answered an approval prompt goes to the human instead of back to the
+	// model. Allowed calls don't reset the count, so a reviewer that keeps
+	// rejecting reaches the human even when allowed calls come in between.
 	effectiveVerdict := dec.Verdict
-	if dec.Verdict == reviewer.VerdictAllow {
+	if dec.Verdict == reviewer.VerdictReject {
 		e.mu.Lock()
-		e.consecutiveRej = 0
+		e.autoRejects++
+		n := e.autoRejects
 		e.mu.Unlock()
-	} else if dec.Verdict == reviewer.VerdictReject {
-		e.mu.Lock()
-		e.consecutiveRej++
-		n := e.consecutiveRej
-		e.mu.Unlock()
-		if n >= reviewer.MaxConsecutiveAutoRejects {
+		if n >= reviewer.MaxAutoRejects {
 			effectiveVerdict = reviewer.VerdictAskHuman
-			dec.Reason = fmt.Sprintf("Escalated to you because the reviewer has rejected %d calls in a row. Reviewer's reason: %s", n, dec.Reason)
+			dec.Reason = fmt.Sprintf("Escalated to you because the reviewer has rejected %d calls since this turn began or you last answered an approval prompt. Reviewer's reason: %s", n, dec.Reason)
 		}
 	}
 
@@ -2167,7 +2169,7 @@ func (e *Engine) gateWithReviewer(ctx context.Context, turnID int, prop reviewer
 
 	case reviewer.VerdictReject:
 		e.updateToolCard(prop.CallID, func(c *hitl.ToolCard) { c.Status = "rejected" })
-		msg := fmt.Sprintf("The reviewer rejected this %s call: %s", prop.ToolName, dec.Reason)
+		msg := fmt.Sprintf("The automated reviewer (not the user) rejected this %s call: %s", prop.ToolName, dec.Reason)
 		if dec.SuggestedFix != "" {
 			msg += "\nSuggested fix: " + dec.SuggestedFix
 		}
@@ -2198,9 +2200,9 @@ func (e *Engine) gateWithReviewer(ctx context.Context, turnID int, prop reviewer
 		if !ok {
 			return gateResult{canceled: true}
 		}
-		// Any human judgment (allow or deny) resets the consecutive-reject count.
+		// Any human judgment (allow or deny) resets the reject count.
 		e.mu.Lock()
-		e.consecutiveRej = 0
+		e.autoRejects = 0
 		e.mu.Unlock()
 
 		auditDetail, _ := json.Marshal(map[string]any{"allow": reply.Allow, "feedback": reply.Feedback})

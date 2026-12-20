@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
 	"image"
 	"image/color"
 	"image/gif"
@@ -270,7 +269,7 @@ func TestEngineFullHITLPreDecisionQAAndWallClockExclusion(t *testing.T) {
 	}
 }
 
-func TestEngineReviewerRejectCapEscalatesAndHarnessDirBlocked(t *testing.T) {
+func TestEngineReviewerRejectCapCountsAcrossAllowsAndResetsOnHumanAnswer(t *testing.T) {
 	harnessDir := t.TempDir()
 	workDir := t.TempDir()
 	store, err := session.Create(harnessDir, "sess-rev-cap")
@@ -278,17 +277,30 @@ func TestEngineReviewerRejectCapEscalatesAndHarnessDirBlocked(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	badShell, _ := json.Marshal(map[string]any{"command": "echo bad"})
+	echoShell, _ := json.Marshal(map[string]any{"command": "echo ok"})
+	allow := `{"verdict":"allow","reason":"read-only","suggested_fix":""}`
+	shellStep := func(id string) []session.Item {
+		return []session.Item{{Kind: session.KindToolCall, CallID: id, ToolName: "shell", Arguments: string(echoShell)}}
+	}
+	// Rejects alternate with allowed calls, which must not reset the count:
+	// the third reject (c5) goes to the human. The human's answer resets the
+	// count, so the next reject (c6) goes back to the model.
 	mp := &mockEngineProvider{
 		revDecisions: []string{
 			`{"verdict":"reject","reason":"bad syntax 1","suggested_fix":"fix 1"}`,
+			allow,
 			`{"verdict":"reject","reason":"bad syntax 2","suggested_fix":"fix 2"}`,
+			allow,
 			`{"verdict":"reject","reason":"bad syntax 3","suggested_fix":"fix 3"}`,
+			`{"verdict":"reject","reason":"bad syntax 4","suggested_fix":"fix 4"}`,
 		},
 		mainSteps: [][]session.Item{
-			{{Kind: session.KindToolCall, CallID: "c1", ToolName: "shell", Arguments: string(badShell)}},
-			{{Kind: session.KindToolCall, CallID: "c2", ToolName: "shell", Arguments: string(badShell)}},
-			{{Kind: session.KindToolCall, CallID: "c3", ToolName: "shell", Arguments: string(badShell)}},
+			shellStep("c1"),
+			shellStep("c2"),
+			shellStep("c3"),
+			shellStep("c4"),
+			shellStep("c5"),
+			shellStep("c6"),
 			{{Kind: session.KindMessage, Role: session.RoleAssistant, Parts: []session.ContentPart{{Kind: session.PartText, Text: "Stopping after denial."}}}},
 		},
 	}
@@ -312,15 +324,18 @@ func TestEngineReviewerRejectCapEscalatesAndHarnessDirBlocked(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	var approvals []string
 	escalated := false
 	done := false
-	timeout := time.After(10 * time.Second)
+	// Generous, because c2 and c4 start real shells.
+	timeout := time.After(30 * time.Second)
 	for !done {
 		select {
 		case ev := <-events:
 			switch ev.Kind {
 			case EventApprovalRequested:
-				if ev.Approval.CallID == "c3" && strings.Contains(ev.Approval.Reason, "rejected 3 calls in a row") && strings.Contains(ev.Approval.Reason, "bad syntax 3") {
+				approvals = append(approvals, ev.Approval.CallID)
+				if ev.Approval.CallID == "c5" && strings.Contains(ev.Approval.Reason, "rejected 3 calls since this turn began") && strings.Contains(ev.Approval.Reason, "bad syntax 3") {
 					escalated = true
 				}
 				eng.ResolveApproval(ev.Approval.CallID, false, "Stop retrying")
@@ -333,28 +348,34 @@ func TestEngineReviewerRejectCapEscalatesAndHarnessDirBlocked(t *testing.T) {
 			t.Fatal("timed out waiting for escalation")
 		}
 	}
-	if !escalated {
-		t.Fatal("expected 3rd consecutive reviewer reject to escalate to ask_human")
+	if !escalated || len(approvals) != 1 {
+		t.Fatalf("expected only the 3rd reviewer reject (c5) to escalate to ask_human, got approvals for %v", approvals)
 	}
 
-	// c1 and c2 were auto-rejected back to the model; c3 went to the human,
-	// whose denial and feedback reach the model and the reviewer transcript.
+	// c1, c3, and c6 were auto-rejected back to the model, and c2 and c4 ran;
+	// c5 went to the human, whose denial and feedback reach the model and the
+	// reviewer transcript.
 	results := make(map[string]session.Item)
 	for _, r := range store.Records() {
 		if r.Kind == session.RecordItem && r.Item != nil && r.Item.Kind == session.KindToolResult {
 			results[r.Item.CallID] = *r.Item
 		}
 	}
-	for i, id := range []string{"c1", "c2"} {
+	for id, fix := range map[string]string{"c1": "fix 1", "c3": "fix 2", "c6": "fix 4"} {
 		res := results[id]
-		if !res.IsError || !strings.Contains(res.OutputText, "reviewer rejected") || !strings.Contains(res.OutputText, fmt.Sprintf("fix %d", i+1)) || res.HumanText != "" {
-			t.Fatalf("expected %s auto-rejected with suggested fix and no human input, got %+v", id, res)
+		if !res.IsError || !strings.Contains(res.OutputText, "automated reviewer (not the user) rejected") || !strings.Contains(res.OutputText, fix) || res.HumanText != "" {
+			t.Fatalf("expected %s auto-rejected with %q and no human input, got %+v", id, fix, res)
 		}
 	}
-	c3 := results["c3"]
-	if !c3.IsError || !strings.Contains(c3.OutputText, "denied") || !strings.Contains(c3.OutputText, "Stop retrying") ||
-		!strings.Contains(c3.HumanText, "Denied") || !strings.Contains(c3.HumanText, "Stop retrying") {
-		t.Fatalf("expected c3 denied by the human with feedback, got %+v", c3)
+	for _, id := range []string{"c2", "c4"} {
+		if res := results[id]; res.IsError || !strings.HasPrefix(res.OutputText, "exit_code: 0") {
+			t.Fatalf("expected allowed call %s to run, got %+v", id, res)
+		}
+	}
+	c5 := results["c5"]
+	if !c5.IsError || !strings.Contains(c5.OutputText, "denied") || !strings.Contains(c5.OutputText, "Stop retrying") ||
+		!strings.Contains(c5.HumanText, "Denied") || !strings.Contains(c5.HumanText, "Stop retrying") {
+		t.Fatalf("expected c5 denied by the human with feedback, got %+v", c5)
 	}
 	sawDenial := false
 	for _, entry := range store.TopLevelTranscript() {
