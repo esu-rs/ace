@@ -45,6 +45,7 @@ internal/reviewer/     Structured 3-way automated safety and shell-correctness r
 internal/compaction/   400k/100k agent-editable compaction, exact probe verification, Tier 2 fallback
 internal/hitl/         Board state + step snapshots, visual/decision schema, expr engine, DAG layout
 internal/engine/       Core turn-loop actor (commands in, typed events out), timing, tool registry
+internal/appicon/      Application icon artwork, deterministic per-size renders, Windows icon resource generator
 internal/ui/           Standard Gio 4-panel interface, native Markdown & GPU vector renderers, embedded IBM Plex fonts
 ```
 
