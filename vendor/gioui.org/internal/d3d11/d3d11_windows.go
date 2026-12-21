@@ -507,6 +507,36 @@ type IDXGIFactory struct {
 	}
 }
 
+// ace patch: IDXGIFactory6 exposes EnumAdapterByGpuPreference, used to pick
+// the integrated GPU by default. The vtable slots before it are IDXGIObject,
+// IDXGIFactory through IDXGIFactory5 (3 IUnknown + 26) and are not called
+// here, so they are unnamed.
+type IDXGIFactory6 struct {
+	Vtbl *struct {
+		_IUnknownVTbl
+		_                          [26]uintptr
+		EnumAdapterByGpuPreference uintptr
+	}
+}
+
+func (f *IDXGIFactory6) EnumAdapterByGpuPreference(index uint32, preference uint32) (*IDXGIAdapter, error) {
+	var adapter *IDXGIAdapter
+	r, _, _ := syscall.Syscall6(
+		f.Vtbl.EnumAdapterByGpuPreference,
+		5,
+		uintptr(unsafe.Pointer(f)),
+		uintptr(index),
+		uintptr(preference),
+		uintptr(unsafe.Pointer(&IID_IDXGIAdapter)),
+		uintptr(unsafe.Pointer(&adapter)),
+		0,
+	)
+	if r != 0 {
+		return nil, ErrorCode{Name: "IDXGIFactory6EnumAdapterByGpuPreference", Code: uint32(r)}
+	}
+	return adapter, nil
+}
+
 type IDXGIDebug struct {
 	Vtbl *struct {
 		_IUnknownVTbl
@@ -611,11 +641,14 @@ type RASTERIZER_DESC struct {
 }
 
 var (
-	IID_Texture2D    = GUID{0x6f15aaf2, 0xd208, 0x4e89, 0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c}
-	IID_IDXGIDebug   = GUID{0x119E7452, 0xDE9E, 0x40fe, 0x88, 0x06, 0x88, 0xF9, 0x0C, 0x12, 0xB4, 0x41}
-	IID_IDXGIDevice  = GUID{0x54ec77fa, 0x1377, 0x44e6, 0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c}
-	IID_IDXGIFactory = GUID{0x7b7166ec, 0x21c7, 0x44ae, 0xb2, 0x1a, 0xc9, 0xae, 0x32, 0x1a, 0xe3, 0x69}
-	IID_ID3D11Debug  = GUID{0x79cf2233, 0x7536, 0x4948, 0x9d, 0x36, 0x1e, 0x46, 0x92, 0xdc, 0x57, 0x60}
+	IID_Texture2D     = GUID{0x6f15aaf2, 0xd208, 0x4e89, 0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c}
+	IID_IDXGIDebug    = GUID{0x119E7452, 0xDE9E, 0x40fe, 0x88, 0x06, 0x88, 0xF9, 0x0C, 0x12, 0xB4, 0x41}
+	IID_IDXGIDevice   = GUID{0x54ec77fa, 0x1377, 0x44e6, 0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c}
+	IID_IDXGIFactory  = GUID{0x7b7166ec, 0x21c7, 0x44ae, 0xb2, 0x1a, 0xc9, 0xae, 0x32, 0x1a, 0xe3, 0x69}
+	IID_IDXGIFactory1 = GUID{0x770aae78, 0xf26f, 0x4dba, 0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87}
+	IID_IDXGIFactory6 = GUID{0xc1b6694f, 0xff09, 0x44a9, 0xb0, 0x3c, 0x77, 0x90, 0x0a, 0x0a, 0x1d, 0x17}
+	IID_IDXGIAdapter  = GUID{0x2411e7e1, 0x12ac, 0x4ccf, 0xbd, 0x14, 0x97, 0x98, 0xe8, 0x53, 0x4d, 0xc0}
+	IID_ID3D11Debug   = GUID{0x79cf2233, 0x7536, 0x4948, 0x9d, 0x36, 0x1e, 0x46, 0x92, 0xdc, 0x57, 0x60}
 
 	DXGI_DEBUG_ALL = GUID{0xe48ae283, 0xda80, 0x490b, 0x87, 0xe6, 0x43, 0xe9, 0xa9, 0xcf, 0xda, 0x8}
 )
@@ -629,11 +662,18 @@ var (
 	dxgi = windows.NewLazySystemDLL("dxgi.dll")
 
 	_DXGIGetDebugInterface1 = dxgi.NewProc("DXGIGetDebugInterface1")
+	_DXGICreateFactory1     = dxgi.NewProc("CreateDXGIFactory1")
 )
 
 const (
 	SDK_VERSION          = 7
 	DRIVER_TYPE_HARDWARE = 1
+	DRIVER_TYPE_UNKNOWN  = 0
+
+	// ace patch: prefer the integrated GPU (DXGI_GPU_PREFERENCE_MINIMUM_POWER)
+	// for Gio's UI rendering by default, to keep hybrid laptops' discrete GPU
+	// asleep. See IDXGIFactory6::EnumAdapterByGpuPreference.
+	DXGI_GPU_PREFERENCE_MINIMUM_POWER = 1
 
 	DXGI_FORMAT_UNKNOWN             = 0
 	DXGI_FORMAT_R16_FLOAT           = 54
@@ -739,14 +779,57 @@ const (
 	RLDO_IGNORE_INTERNAL = 4
 )
 
+// ace patch: gpu-default-igpu
+// preferredAdapter returns the DXGI adapter for the given GPU
+// preference via IDXGIFactory6::EnumAdapterByGpuPreference, or nil when the
+// OS or DXGI version cannot supply one (pre-Windows 10 1803, single-GPU with
+// a failure, etc.). Callers fall back to the default adapter in that case.
+func preferredAdapter(preference uint32) *IDXGIAdapter {
+	var factory1 *IUnknown
+	r, _, _ := _DXGICreateFactory1.Call(
+		uintptr(unsafe.Pointer(&IID_IDXGIFactory1)),
+		uintptr(unsafe.Pointer(&factory1)),
+	)
+	if r != 0 || factory1 == nil {
+		return nil
+	}
+	defer IUnknownRelease(unsafe.Pointer(factory1), factory1.Vtbl.Release)
+	factory6, err := IUnknownQueryInterface(unsafe.Pointer(factory1), factory1.Vtbl.QueryInterface, &IID_IDXGIFactory6)
+	if err != nil {
+		return nil
+	}
+	defer IUnknownRelease(unsafe.Pointer(factory6), factory6.Vtbl.Release)
+	adapter, err := (*IDXGIFactory6)(unsafe.Pointer(factory6)).EnumAdapterByGpuPreference(0, preference)
+	if err != nil {
+		return nil
+	}
+	return adapter
+}
+
+// ace patch: CreateDevice first tries the integrated (minimum power) adapter
+// so ace's 2D UI does not wake, power-throttle, or starve the CPU for a
+// hybrid laptop's discrete GPU. If that adapter cannot supply a device (or
+// EnumAdapterByGpuPreference is unavailable, as on pre-1803 Windows), it falls
+// back to the OS default adapter, matching upstream Gio.
 func CreateDevice(driverType uint32, flags uint32) (*Device, *DeviceContext, uint32, error) {
+	if adapter := preferredAdapter(DXGI_GPU_PREFERENCE_MINIMUM_POWER); adapter != nil {
+		dev, ctx, featLvl, err := createDevice(unsafe.Pointer(adapter), DRIVER_TYPE_UNKNOWN /* required with an adapter */, flags)
+		IUnknownRelease(unsafe.Pointer(adapter), adapter.Vtbl.Release)
+		if err == nil {
+			return dev, ctx, featLvl, nil
+		}
+	}
+	return createDevice(nil, driverType, flags)
+}
+
+func createDevice(pAdapter unsafe.Pointer, driverType uint32, flags uint32) (*Device, *DeviceContext, uint32, error) {
 	var (
 		dev     *Device
 		ctx     *DeviceContext
 		featLvl uint32
 	)
 	r, _, _ := _D3D11CreateDevice.Call(
-		0,                                 // pAdapter
+		uintptr(pAdapter),                 // pAdapter
 		uintptr(driverType),               // driverType
 		0,                                 // Software
 		uintptr(flags),                    // Flags
