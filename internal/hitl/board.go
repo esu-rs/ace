@@ -35,6 +35,7 @@ const (
 	ThoughtLead       ThoughtKind = "lead"
 	ThoughtIdea       ThoughtKind = "idea"
 	ThoughtRisk       ThoughtKind = "risk"
+	ThoughtFinding    ThoughtKind = "finding"
 )
 
 // ThoughtStatus tracks the lifecycle of a carried thought.
@@ -81,6 +82,8 @@ type ToolCard struct {
 	ReviewerSuggestedFix string `json:"reviewer_suggested_fix,omitempty"`
 	FailClosed           bool   `json:"fail_closed,omitempty"`
 	ExitCode             int    `json:"exit_code,omitempty"`
+	DurationMillis       int64  `json:"duration_ms,omitempty"`
+	Executed             bool   `json:"executed,omitempty"`
 	Truncated            bool   `json:"truncated,omitempty"`
 	HasSpill             bool   `json:"has_spill,omitempty"`
 	ServerSide           bool   `json:"server_side,omitempty"` // an OpenRouter server tool, run during the response without the reviewer
@@ -505,9 +508,9 @@ func validateBoardUpdate(tb *TurnBoard, upd BoardUpdate) (validatedBoardUpdate, 
 			return out, fmt.Errorf("upsert_thoughts[%d] requires non-empty id and text", i)
 		}
 		switch th.Kind {
-		case "", ThoughtQuestion, ThoughtAssumption, ThoughtLead, ThoughtIdea, ThoughtRisk:
+		case "", ThoughtQuestion, ThoughtAssumption, ThoughtLead, ThoughtIdea, ThoughtRisk, ThoughtFinding:
 		default:
-			return out, fmt.Errorf("upsert_thoughts[%d] (%q) has invalid kind %q (expected question, assumption, lead, idea, or risk)", i, id, th.Kind)
+			return out, fmt.Errorf("upsert_thoughts[%d] (%q) has invalid kind %q (expected question, assumption, lead, idea, risk, or finding)", i, id, th.Kind)
 		}
 		switch th.Status {
 		case "", ThoughtOpen, ThoughtResolved, ThoughtDropped:

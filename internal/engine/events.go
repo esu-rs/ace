@@ -3,6 +3,7 @@ package engine
 import (
 	"time"
 
+	"github.com/esu-rs/ace/internal/compaction"
 	"github.com/esu-rs/ace/internal/hitl"
 	"github.com/esu-rs/ace/internal/provider"
 )
@@ -30,6 +31,7 @@ type Telemetry struct {
 	WaitingForHuman      bool               `json:"waiting_for_human"`
 	Phase                string             `json:"phase"`
 	SteeringQueued       int                `json:"steering_queued"`
+	CompactionProgress   *compaction.Progress `json:"compaction_progress,omitempty"`
 	// ShellWarning is the shell detection warning (for example, a failed
 	// process-containment self-test), empty when there is none.
 	ShellWarning string `json:"shell_warning,omitempty"`

@@ -71,7 +71,7 @@ func newAceTheme() *material.Theme {
 	th := material.NewTheme()
 	th.Shaper = text.NewShaper(text.WithCollection(fonts.Collection()))
 	th.Face = fonts.SansTypeface
-	th.TextSize = unit.Sp(18)
+	th.TextSize = unit.Sp(19)
 	th.Palette = material.Palette{
 		Bg:         uiPalette.Bg,
 		Fg:         uiPalette.Text,
@@ -89,6 +89,8 @@ func toneColors(tone string) (fg, bg color.NRGBA) {
 		return uiPalette.Warn, uiPalette.WarnBg
 	case "danger", "error", "reject", "denied", "risk":
 		return uiPalette.Danger, uiPalette.DangerBg
+	case "finding":
+		return uiPalette.Good, uiPalette.GoodBg
 	case "violet", "idea", "reasoning":
 		return uiPalette.Violet, uiPalette.VioletBg
 	case "info", "lead", "active", "running":
@@ -147,6 +149,35 @@ func fillRoundedCard(gtx layout.Context, bg, border color.NRGBA, radius unit.Dp,
 	)
 }
 
+func fillStickyCard(gtx layout.Context, bg, border color.NRGBA, pad unit.Dp, w layout.Widget) layout.Dimensions {
+	outerMinX := gtx.Constraints.Min.X
+	return layout.Stack{}.Layout(gtx,
+		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
+			size := gtx.Constraints.Min
+			if size.X <= 0 || size.Y <= 0 {
+				return layout.Dimensions{Size: size}
+			}
+			for i, alpha := range []uint8{34, 22, 12} {
+				off := op.Offset(image.Pt(0, size.Y+i)).Push(gtx.Ops)
+				fillRect(gtx, image.Pt(size.X, 1), color.NRGBA{R: 30, G: 35, B: 40, A: alpha})
+				off.Pop()
+			}
+			rr := clip.UniformRRect(image.Rect(0, 0, size.X, size.Y), 0)
+			fillRect(gtx, size, bg)
+			if border.A > 0 {
+				paint.FillShape(gtx.Ops, border, clip.Stroke{Path: rr.Path(gtx.Ops), Width: 1}.Op())
+			}
+			return layout.Dimensions{Size: size}
+		}),
+		layout.Stacked(func(gtx layout.Context) layout.Dimensions {
+			if outerMinX > gtx.Constraints.Min.X {
+				gtx.Constraints.Min.X = min(outerMinX, gtx.Constraints.Max.X)
+			}
+			return layout.UniformInset(pad).Layout(gtx, w)
+		}),
+	)
+}
+
 func drawPill(gtx layout.Context, th *material.Theme, label string, fg, bg color.NRGBA) layout.Dimensions {
 	gtx.Constraints.Min = image.Point{}
 	return layout.Stack{}.Layout(gtx,
@@ -157,6 +188,31 @@ func drawPill(gtx layout.Context, th *material.Theme, label string, fg, bg color
 			r := gtx.Dp(unit.Dp(5))
 			rect := image.Rect(0, 0, gtx.Constraints.Min.X, gtx.Constraints.Min.Y)
 			paint.FillShape(gtx.Ops, bg, clip.UniformRRect(rect, r).Op(gtx.Ops))
+			return layout.Dimensions{Size: gtx.Constraints.Min}
+		}),
+		layout.Stacked(func(gtx layout.Context) layout.Dimensions {
+			return layout.Inset{Top: unit.Dp(3), Bottom: unit.Dp(3), Left: unit.Dp(7), Right: unit.Dp(7)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				lbl := material.Caption(th, label)
+				lbl.Color = fg
+				lbl.Font.Weight = font.SemiBold
+				lbl.TextSize = unit.Sp(12.5)
+				return lbl.Layout(gtx)
+			})
+		}),
+	)
+}
+
+func drawOutlinedPill(gtx layout.Context, th *material.Theme, label string, fg, bg, border color.NRGBA) layout.Dimensions {
+	gtx.Constraints.Min = image.Point{}
+	return layout.Stack{}.Layout(gtx,
+		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
+			if gtx.Constraints.Min.X <= 0 || gtx.Constraints.Min.Y <= 0 {
+				return layout.Dimensions{Size: gtx.Constraints.Min}
+			}
+			r := gtx.Dp(unit.Dp(5))
+			rr := clip.UniformRRect(image.Rect(0, 0, gtx.Constraints.Min.X, gtx.Constraints.Min.Y), r)
+			paint.FillShape(gtx.Ops, bg, rr.Op(gtx.Ops))
+			paint.FillShape(gtx.Ops, border, clip.Stroke{Path: rr.Path(gtx.Ops), Width: 1}.Op())
 			return layout.Dimensions{Size: gtx.Constraints.Min}
 		}),
 		layout.Stacked(func(gtx layout.Context) layout.Dimensions {

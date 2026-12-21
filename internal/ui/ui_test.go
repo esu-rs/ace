@@ -1240,11 +1240,11 @@ func TestBottomBarRollingTPSAndFileDropURIValidation(t *testing.T) {
 		router.Frame(gtx.Ops)
 		stats := ""
 		for _, l := range renderedLabels(&router) {
-			if strings.Contains(l, "Ctx 24.5k / 400k") {
+			if strings.Contains(l, "ctx 24.5k / 400k") {
 				stats = l
 			}
 		}
-		if !strings.HasPrefix(stats, tc.want+"  •  Ctx 24.5k / 400k") {
+		if !strings.HasPrefix(stats, tc.want+"  •  ctx 24.5k / 400k") {
 			t.Fatalf("tps=%v: expected bottom bar stats to start with %q, got %q", tc.tps, tc.want, stats)
 		}
 	}

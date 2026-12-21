@@ -47,6 +47,27 @@ type Options struct {
 	TurnID       int
 	StepID       string
 	OnUsage      func(provider.Usage)
+	OnProgress   func(Progress)
+}
+
+// Progress is a truthful compaction-pipeline update. Token measurements are
+// present only after an exact provider probe; no percentage is inferred.
+type Progress struct {
+	Stage          string `json:"stage"`
+	Detail         string `json:"detail"`
+	Attempt        int    `json:"attempt,omitempty"`
+	Attempts       int    `json:"attempts,omitempty"`
+	ModelAuthored  bool   `json:"model_authored,omitempty"`
+	Fallback       bool   `json:"fallback,omitempty"`
+	MeasuredTokens int    `json:"measured_tokens,omitempty"`
+	HasMeasurement bool   `json:"has_measurement,omitempty"`
+	FitsTarget     bool   `json:"fits_target,omitempty"`
+}
+
+func reportProgress(opts Options, progress Progress) {
+	if opts.OnProgress != nil {
+		opts.OnProgress(progress)
+	}
 }
 
 // Outcome describes a committed compaction checkpoint.
@@ -731,24 +752,31 @@ func VerifyAndCommitAgentPlan(
 	if err := ctx.Err(); err != nil {
 		return false, 0, provider.Usage{}, session.CompactionCheckpoint{}, err
 	}
+	reportProgress(opts, Progress{Stage: "materializing", Detail: "Preparing the model-authored candidate", ModelAuthored: true})
 	materialized, upToSeq, err := MaterializePlan(store, plan)
 	if err != nil {
 		return false, 0, provider.Usage{}, session.CompactionCheckpoint{}, err
 	}
 	candidate := buildCandidateContext(store, opts.SystemPrompt, materialized, upToSeq)
 
+	reportProgress(opts, Progress{Stage: "token_probe", Detail: "Probing the candidate with the model's exact token counter", ModelAuthored: true})
 	afterTokens, probeUsage, err = probeCandidate(ctx, client, opts, candidate)
 	if opts.OnUsage != nil && probeUsage != (provider.Usage{}) {
 		opts.OnUsage(probeUsage)
 	}
 	if err != nil {
 		if provider.IsContextLengthError(err) && !isFatalCompactionErr(ctx, err) {
+			reportProgress(opts, Progress{Stage: "probe_over_window", Detail: "The probe exceeded the model context window; no exact token count is available", ModelAuthored: true})
 			// Still larger than the context window: signal over-window without
 			// fabricating a token count.
 			return false, -1, probeUsage, session.CompactionCheckpoint{}, nil
 		}
 		return false, 0, probeUsage, session.CompactionCheckpoint{}, err
 	}
+	reportProgress(opts, Progress{
+		Stage: "measured", Detail: "Exact token probe completed", ModelAuthored: true,
+		MeasuredTokens: afterTokens, HasMeasurement: true, FitsTarget: afterTokens <= TargetMaxTokens,
+	})
 	if afterTokens > TargetMaxTokens {
 		return false, afterTokens, probeUsage, session.CompactionCheckpoint{}, nil
 	}
@@ -766,6 +794,7 @@ func VerifyAndCommitAgentPlan(
 		Ops:               append([]session.CompactionOp(nil), plan.Ops...),
 		MaterializedItems: materialized,
 	}.Clone()
+	reportProgress(opts, Progress{Stage: "committing", Detail: "Writing the verified compaction checkpoint", ModelAuthored: true})
 	if _, err := store.AppendCompaction(opts.TurnID, opts.StepID, cp); err != nil {
 		return false, afterTokens, probeUsage, session.CompactionCheckpoint{}, err
 	}
@@ -794,6 +823,10 @@ func RunAutoOrManual(
 	if len(manifest) == 0 {
 		return Outcome{}, errors.New("nothing to compact")
 	}
+	reportProgress(opts, Progress{
+		Stage: "planning", Detail: "Starting a model-authored compaction plan",
+		Attempt: 1, Attempts: MaxTrimRetries + 1, ModelAuthored: true,
+	})
 
 	// Ride the warm active prefix cache!
 	prevCP, _ := store.LastCompaction()
@@ -825,6 +858,10 @@ func RunAutoOrManual(
 	skipTailProtectedFallback := false
 	for attempt := 0; attempt <= MaxTrimRetries; attempt++ {
 		attempts = attempt + 1
+		reportProgress(opts, Progress{
+			Stage: "planning", Detail: "Requesting or revising the compaction plan",
+			Attempt: attempts, Attempts: MaxTrimRetries + 1, ModelAuthored: true,
+		})
 		planText, u, err := callStructuredCompaction(ctx, client, opts.Model, opts.Effort, compThread, opts.Tools, opts.ServerTools, &provider.JSONSchemaFormat{
 			Name:        "ace_compaction_plan",
 			Description: "Declarative keep/drop/summarize compaction plan",
@@ -847,6 +884,10 @@ func RunAutoOrManual(
 			cause = fmt.Sprintf("the planning call failed: %v", err)
 			break // Fall through to automatic Tier 2 full summary fallback.
 		}
+		reportProgress(opts, Progress{
+			Stage: "plan_ready", Detail: "Model-authored plan received; preparing its candidate",
+			Attempt: attempts, Attempts: MaxTrimRetries + 1, ModelAuthored: true,
+		})
 
 		// Append assistant plan reply to keep warm prefix cache on any trim retry.
 		compThread = append(compThread, session.Item{
@@ -901,11 +942,21 @@ func RunAutoOrManual(
 			defaultMode == "drop" && (prevCP == nil || droppingPrev)
 
 		candidate := buildCandidateContext(store, opts.SystemPrompt, materialized, upToSeq)
+		reportProgress(opts, Progress{
+			Stage: "token_probe", Detail: "Probing this plan with the model's exact token counter",
+			Attempt: attempts, Attempts: MaxTrimRetries + 1, ModelAuthored: true,
+		})
 		tokens, probeUsage, err := probeCandidate(ctx, client, opts, candidate)
 		addUsage(probeUsage)
 		if err != nil {
 			if isFatalCompactionErr(ctx, err) {
 				return Outcome{TotalUsage: totalUsage}, err
+			}
+			if provider.IsContextLengthError(err) {
+				reportProgress(opts, Progress{
+					Stage: "probe_over_window", Detail: "The exact probe exceeded the model context window; no token count is available",
+					Attempt: attempts, Attempts: MaxTrimRetries + 1, ModelAuthored: true,
+				})
 			}
 			if !provider.IsContextLengthError(err) {
 				cause = fmt.Sprintf("the token probe failed: %v", err)
@@ -925,6 +976,11 @@ func RunAutoOrManual(
 			}
 			continue
 		}
+		reportProgress(opts, Progress{
+			Stage: "measured", Detail: "Exact token probe completed",
+			Attempt: attempts, Attempts: MaxTrimRetries + 1, ModelAuthored: true,
+			MeasuredTokens: tokens, HasMeasurement: true, FitsTarget: tokens <= TargetMaxTokens,
+		})
 
 		if tokens <= TargetMaxTokens {
 			tier := plan.Preset
@@ -941,6 +997,10 @@ func RunAutoOrManual(
 				Ops:               append([]session.CompactionOp(nil), plan.Ops...),
 				MaterializedItems: materialized,
 			}.Clone()
+			reportProgress(opts, Progress{
+				Stage: "committing", Detail: "Writing the verified compaction checkpoint",
+				Attempt: attempts, Attempts: MaxTrimRetries + 1, ModelAuthored: true,
+			})
 			if _, err := store.AppendCompaction(opts.TurnID, opts.StepID, cp); err != nil {
 				return Outcome{TotalUsage: totalUsage}, err
 			}
@@ -985,6 +1045,10 @@ func runFullSummaryFallback(
 	cause string,
 	skipTailProtected bool,
 ) (Outcome, error) {
+	reportProgress(opts, Progress{
+		Stage: "fallback_summary", Detail: "Switching to the model-authored full-summary fallback",
+		ModelAuthored: true, Fallback: true,
+	})
 	if cause == "" {
 		cause = "the compaction plan failed"
 	}
@@ -999,7 +1063,7 @@ func runFullSummaryFallback(
 	if skipTailProtected {
 		tailModes = []bool{false}
 	}
-	for _, protectTail := range tailModes {
+	for summaryAttempt, protectTail := range tailModes {
 		_, upToSeq, err := computeCutoff(active, prevCP, Plan{Preset: "tier2_full", DefaultAction: "drop"}, prevCP != nil, protectTail)
 		if err != nil {
 			if protectTail {
@@ -1041,6 +1105,10 @@ func runFullSummaryFallback(
 			}},
 		})
 
+		reportProgress(opts, Progress{
+			Stage: "fallback_summary", Detail: "Asking the model to write a full-session handoff summary",
+			Attempt: summaryAttempt + 1, Attempts: len(tailModes), ModelAuthored: true, Fallback: true,
+		})
 		summaryText, u, err := callStructuredCompaction(ctx, client, opts.Model, opts.Effort, fallbackThread, opts.Tools, opts.ServerTools, nil)
 		addUsage(u)
 		if err != nil {
@@ -1068,6 +1136,10 @@ func runFullSummaryFallback(
 		}
 
 		candidate := buildCandidateContext(store, opts.SystemPrompt, materialized, upToSeq)
+		reportProgress(opts, Progress{
+			Stage: "token_probe", Detail: "Probing the full-summary candidate with the exact token counter",
+			Attempt: summaryAttempt + 1, Attempts: len(tailModes), ModelAuthored: true, Fallback: true,
+		})
 		tokens, probeU, probeErr := probeCandidate(ctx, client, opts, candidate)
 		addUsage(probeU)
 		if probeErr != nil {
@@ -1075,6 +1147,10 @@ func runFullSummaryFallback(
 				return Outcome{TotalUsage: *totalUsage}, probeErr
 			}
 			if provider.IsContextLengthError(probeErr) {
+				reportProgress(opts, Progress{
+					Stage: "probe_over_window", Detail: "The summary probe exceeded the model context window; no token count is available",
+					Attempt: summaryAttempt + 1, Attempts: len(tailModes), ModelAuthored: true, Fallback: true,
+				})
 				if protectTail && upToSeq < lastSeq {
 					// The protected tail alone exceeded the context window; retry
 					// full summary across the entire session including the tail.
@@ -1085,6 +1161,11 @@ func runFullSummaryFallback(
 			}
 			return Outcome{TotalUsage: *totalUsage}, fmt.Errorf("verify full-summary compaction token budget: %w", probeErr)
 		}
+		reportProgress(opts, Progress{
+			Stage: "measured", Detail: "Exact token probe completed",
+			Attempt: summaryAttempt + 1, Attempts: len(tailModes), ModelAuthored: true, Fallback: true,
+			MeasuredTokens: tokens, HasMeasurement: true, FitsTarget: tokens <= TargetMaxTokens,
+		})
 		if tokens > TargetMaxTokens {
 			if protectTail && upToSeq < lastSeq {
 				// The protected tail alone kept the compacted context over 100k;
@@ -1104,6 +1185,10 @@ func runFullSummaryFallback(
 			Retries:           retries,
 			MaterializedItems: materialized,
 		}.Clone()
+		reportProgress(opts, Progress{
+			Stage: "committing", Detail: "Writing the verified full-summary checkpoint",
+			Attempt: summaryAttempt + 1, Attempts: len(tailModes), ModelAuthored: true, Fallback: true,
+		})
 		if _, err := store.AppendCompaction(opts.TurnID, opts.StepID, cp); err != nil {
 			return Outcome{TotalUsage: *totalUsage}, err
 		}
@@ -1131,6 +1216,10 @@ func runModelFreeFallback(
 	retries int,
 	cause string,
 ) (Outcome, error) {
+	reportProgress(opts, Progress{
+		Stage: "fallback_model_free", Detail: "Starting model-free fallback candidates",
+		Fallback: true,
+	})
 	steps := []struct {
 		plan        Plan
 		protectTail bool
@@ -1141,13 +1230,21 @@ func runModelFreeFallback(
 		{Plan{Preset: "tier2_full", DefaultAction: "drop"}, false, "dropping all context, including the newest response"},
 	}
 	var failures []string
-	for _, st := range steps {
+	for fallbackAttempt, st := range steps {
+		reportProgress(opts, Progress{
+			Stage: "fallback_model_free", Detail: "Preparing and probing candidate: " + st.desc,
+			Attempt: fallbackAttempt + 1, Attempts: len(steps), Fallback: true,
+		})
 		materialized, upToSeq, err := materializePlan(store, st.plan, st.protectTail)
 		if err != nil {
 			failures = append(failures, fmt.Sprintf("%s: %v", st.desc, err))
 			continue
 		}
 		candidate := buildCandidateContext(store, opts.SystemPrompt, materialized, upToSeq)
+		reportProgress(opts, Progress{
+			Stage: "token_probe", Detail: "Exact token probe for model-free candidate: " + st.desc,
+			Attempt: fallbackAttempt + 1, Attempts: len(steps), Fallback: true,
+		})
 		tokens, u, err := probeCandidate(ctx, client, opts, candidate)
 		addUsage(u)
 		if err != nil {
@@ -1155,11 +1252,20 @@ func runModelFreeFallback(
 				return Outcome{TotalUsage: *totalUsage}, err
 			}
 			if provider.IsContextLengthError(err) {
+				reportProgress(opts, Progress{
+					Stage: "probe_over_window", Detail: "This candidate exceeded the model context window; no token count is available",
+					Attempt: fallbackAttempt + 1, Attempts: len(steps), Fallback: true,
+				})
 				failures = append(failures, st.desc+": still larger than the context window")
 				continue
 			}
 			return Outcome{TotalUsage: *totalUsage}, fmt.Errorf("verify model-free compaction token budget: %w", err)
 		}
+		reportProgress(opts, Progress{
+			Stage: "measured", Detail: "Exact token probe completed for " + st.desc,
+			Attempt: fallbackAttempt + 1, Attempts: len(steps), Fallback: true,
+			MeasuredTokens: tokens, HasMeasurement: true, FitsTarget: tokens <= TargetMaxTokens,
+		})
 		if tokens > TargetMaxTokens {
 			failures = append(failures, fmt.Sprintf("%s: %d tokens, over the %d-token target", st.desc, tokens, TargetMaxTokens))
 			continue
@@ -1173,6 +1279,10 @@ func runModelFreeFallback(
 			Retries:           retries,
 			MaterializedItems: materialized,
 		}.Clone()
+		reportProgress(opts, Progress{
+			Stage: "committing", Detail: "Writing the verified model-free checkpoint",
+			Attempt: fallbackAttempt + 1, Attempts: len(steps), Fallback: true,
+		})
 		if _, err := store.AppendCompaction(opts.TurnID, opts.StepID, cp); err != nil {
 			return Outcome{TotalUsage: *totalUsage}, err
 		}

@@ -111,6 +111,19 @@ func TestApplyUpdateTrimsRemoveThoughtIDs(t *testing.T) {
 	}
 }
 
+func TestApplyUpdateAcceptsFindingThoughts(t *testing.T) {
+	b := NewBoard()
+	b.StartTurn(1, "req")
+	if _, err := b.ApplyUpdate(BoardUpdate{UpsertThoughts: []CarriedThought{{
+		ID: "finding-1", Kind: ThoughtFinding, Text: "The test confirms the behavior.", Status: ThoughtOpen,
+	}}}); err != nil {
+		t.Fatalf("finding thought was rejected: %v", err)
+	}
+	if got := b.LiveThoughts; len(got) != 1 || got[0].Kind != ThoughtFinding {
+		t.Fatalf("finding thought not retained: %+v", got)
+	}
+}
+
 func TestLeavingFinishedReopensItAndDropsStaleSummary(t *testing.T) {
 	b := NewBoard()
 	b.StartTurn(1, "req")

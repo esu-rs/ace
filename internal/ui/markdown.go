@@ -6,6 +6,7 @@ import (
 	"image/color"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -136,7 +137,7 @@ type mdThemeOpts struct {
 
 func defaultMDTheme() mdThemeOpts {
 	return mdThemeOpts{
-		BaseSize:  unit.Sp(15.75),
+		BaseSize:  unit.Sp(16.75),
 		TextColor: uiPalette.Text,
 		MutedCol:  uiPalette.TextMuted,
 		CodeBg:    uiPalette.CardAlt,
@@ -281,7 +282,7 @@ func (a *App) layoutMarkdown(gtx layout.Context, cacheKey, src string, opts mdTh
 		return layout.Dimensions{}
 	}
 	if opts.BaseSize <= 0 {
-		opts.BaseSize = unit.Sp(15.75)
+		opts.BaseSize = unit.Sp(16.75)
 	}
 	if opts.TextColor.A == 0 {
 		opts.TextColor = uiPalette.Text
@@ -519,8 +520,8 @@ func (a *App) layoutMDCodeBlock(gtx layout.Context, blockKey string, b mdBlock, 
 		copyToClipboard(gtx, b.CodeText)
 	}
 	codeSize := opts.BaseSize * 0.86
-	if codeSize < unit.Sp(12.5) {
-		codeSize = unit.Sp(12.5)
+	if codeSize < unit.Sp(13.5) {
+		codeSize = unit.Sp(13.5)
 	}
 	return fillRoundedCard(gtx, uiPalette.Bg, uiPalette.Border, unit.Dp(6), unit.Dp(9), func(gtx layout.Context) layout.Dimensions {
 		var rows []layout.FlexChild
@@ -543,14 +544,34 @@ func (a *App) layoutMDCodeBlock(gtx layout.Context, blockKey string, b mdBlock, 
 				})
 			}))
 		}
-		rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			lbl := material.Caption(a.th, expandTabs(b.CodeText, mdTabWidth))
-			lbl.State = a.selectable("mdcode:" + blockKey)
-			lbl.Font.Typeface = fonts.MonoTypeface
-			lbl.TextSize = codeSize
-			lbl.Color = uiPalette.Text
-			return layoutSelectableLabel(gtx, lbl)
-		}))
+		codeLines := strings.Split(expandTabs(b.CodeText, mdTabWidth), "\n")
+		digits := len(strconv.Itoa(len(codeLines)))
+		for i, sourceLine := range codeLines {
+			lineNo, line := i+1, sourceLine
+			rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Start}.Layout(gtx,
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						lbl := material.Caption(a.th, fmt.Sprintf("%*d", digits, lineNo))
+						lbl.Font.Typeface = fonts.MonoTypeface
+						lbl.TextSize = codeSize
+						lbl.Alignment = text.End
+						lbl.Color = opts.MutedCol
+						return layout.Inset{Right: unit.Dp(8)}.Layout(gtx, lbl.Layout)
+					}),
+					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+						if line == "" {
+							line = " "
+						}
+						lbl := material.Caption(a.th, line)
+						lbl.State = a.selectable(fmt.Sprintf("mdcode:%s:line:%d", blockKey, lineNo))
+						lbl.Font.Typeface = fonts.MonoTypeface
+						lbl.TextSize = codeSize
+						lbl.Color = uiPalette.Text
+						return layoutSelectableLabel(gtx, lbl)
+					}),
+				)
+			}))
+		}
 		if b.CodeLang == "" {
 			rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				return layout.Inset{Top: unit.Dp(4)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {

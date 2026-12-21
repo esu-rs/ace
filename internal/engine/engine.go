@@ -233,11 +233,6 @@ type Engine struct {
 	wallSegmentOn bool
 	wallSegmentAt time.Time
 
-	// autoRejects counts the reviewer rejects sent back to the model since
-	// the turn began or the human last answered an approval prompt (see
-	// reviewer.MaxAutoRejects).
-	autoRejects int
-
 	// Rolling 1,000-token main-model generation throughput (TPS) tracker.
 	tpsWindow      []tpsSample
 	inFlightActive bool
@@ -608,6 +603,7 @@ func (e *Engine) launchReservedTurn(ctx context.Context, cancel context.CancelFu
 		e.turnCancel = nil
 		e.telemetry.Busy = false
 		e.telemetry.Phase = "idle"
+		e.telemetry.CompactionProgress = nil
 		dropped := len(e.steering)
 		e.steering = nil
 		e.telemetry.SteeringQueued = 0
@@ -632,10 +628,10 @@ func (e *Engine) launchReservedTurn(ctx context.Context, cancel context.CancelFu
 
 	e.mu.Lock()
 	e.turnCounter = turnID
-	e.autoRejects = 0
 	e.lastClarify = nil
 	e.telemetry.Busy = true
 	e.telemetry.Phase = "thinking"
+	e.telemetry.CompactionProgress = nil
 	e.board.StartTurn(turnID, displayReq)
 	e.startWallLocked()
 	stepID := e.board.ActiveStepID
@@ -735,6 +731,7 @@ func (e *Engine) RequestManualCompact(focusHint string) error {
 	e.idleDone = make(chan struct{})
 	e.telemetry.Busy = true
 	e.telemetry.Phase = "compacting"
+	e.telemetry.CompactionProgress = nil
 	turnID := e.turnCounter
 	stepID := e.board.ActiveStepID
 	curTokens := e.knownInputTokensLocked()
@@ -763,6 +760,7 @@ func (e *Engine) RequestManualCompact(focusHint string) error {
 			TurnID:       turnID,
 			StepID:       stepID,
 			OnUsage:      e.recordMainUsage,
+			OnProgress:   e.recordCompactionProgress,
 		})
 		if err != nil {
 			if ctx.Err() != nil {
@@ -1132,6 +1130,7 @@ func (e *Engine) compactInTurn(ctx context.Context, turnID int, curIn int, label
 		TurnID:       turnID,
 		StepID:       e.activeStepID(),
 		OnUsage:      e.recordMainUsage,
+		OnProgress:   e.recordCompactionProgress,
 	})
 	if err != nil {
 		return err
@@ -1707,8 +1706,12 @@ func (e *Engine) runReviewedShell(ctx context.Context, turnID int, call pendingC
 	}
 
 	e.setPhase("running shell")
-	e.updateToolCard(tc.CallID, func(c *hitl.ToolCard) { c.Status = "running" })
+	e.updateToolCard(tc.CallID, func(c *hitl.ToolCard) {
+		c.Status = "running"
+		c.Executed = true
+	})
 
+	started := time.Now()
 	res := e.cfg.Runner.Run(ctx, shell.Request{
 		CallID:  tc.CallID,
 		CallSeq: call.seq,
@@ -1737,6 +1740,7 @@ func (e *Engine) runReviewedShell(ctx context.Context, turnID int, call pendingC
 	e.updateToolCard(tc.CallID, func(c *hitl.ToolCard) {
 		c.Status = status
 		c.ExitCode = res.ExitCode
+		c.DurationMillis = time.Since(started).Milliseconds()
 		c.Truncated = res.Truncated
 		c.HasSpill = res.SpillPath != ""
 		c.Output = output
@@ -2128,24 +2132,9 @@ func (e *Engine) gateWithReviewer(ctx context.Context, turnID int, prop reviewer
 		break
 	}
 
-	// The MaxAutoRejects-th reject since the turn began or the human last
-	// answered an approval prompt goes to the human instead of back to the
-	// model. Allowed calls don't reset the count, so a reviewer that keeps
-	// rejecting reaches the human even when allowed calls come in between.
 	effectiveVerdict := dec.Verdict
-	if dec.Verdict == reviewer.VerdictReject {
-		e.mu.Lock()
-		e.autoRejects++
-		n := e.autoRejects
-		e.mu.Unlock()
-		if n >= reviewer.MaxAutoRejects {
-			effectiveVerdict = reviewer.VerdictAskHuman
-			dec.Reason = fmt.Sprintf("Escalated to you because the reviewer has rejected %d calls since this turn began or you last answered an approval prompt. Reviewer's reason: %s", n, dec.Reason)
-		}
-	}
 
-	// Audit the effective verdict, so an escalated verdict matches what was
-	// enforced and shown to the human.
+	// Audit the verdict that was enforced and shown to the human.
 	loggedDec := dec
 	loggedDec.Verdict = effectiveVerdict
 	detailRaw, _ := json.Marshal(loggedDec)
@@ -2200,10 +2189,6 @@ func (e *Engine) gateWithReviewer(ctx context.Context, turnID int, prop reviewer
 		if !ok {
 			return gateResult{canceled: true}
 		}
-		// Any human judgment (allow or deny) resets the reject count.
-		e.mu.Lock()
-		e.autoRejects = 0
-		e.mu.Unlock()
 
 		auditDetail, _ := json.Marshal(map[string]any{"allow": reply.Allow, "feedback": reply.Feedback})
 		_, _ = e.cfg.Store.AppendAudit(turnID, e.activeStepID(), session.AuditRecord{
@@ -2291,6 +2276,7 @@ func (e *Engine) runAgentCompact(ctx context.Context, turnID int, tc session.Ite
 			TurnID:       turnID,
 			StepID:       e.activeStepID(),
 			OnUsage:      e.recordMainUsage,
+			OnProgress:   e.recordCompactionProgress,
 		}, plan)
 		e.addMainTime(time.Since(t0))
 
@@ -2875,6 +2861,9 @@ func (e *Engine) awaitTLSApproval(ctx context.Context, tlsErr *provider.TLSDowng
 }
 
 func (e *Engine) runCompactionWithTLS(ctx context.Context, opts compaction.Options) (compaction.Outcome, error) {
+	if opts.OnProgress == nil {
+		opts.OnProgress = e.recordCompactionProgress
+	}
 	for {
 		t0 := time.Now()
 		out, err := compaction.RunAutoOrManual(ctx, e.cfg.Client, e.cfg.Store, opts)
@@ -2961,6 +2950,10 @@ func computeWindowTPS(samples []tpsSample) float64 {
 
 func (e *Engine) snapshotTelemetryLocked() Telemetry {
 	tel := e.telemetry
+	if e.telemetry.CompactionProgress != nil {
+		progress := *e.telemetry.CompactionProgress
+		tel.CompactionProgress = &progress
+	}
 	if st := e.cfg.Client.LastTLSStatus(); (st.Version != 0 || st.VersionName != "") && !e.tlsManualSet {
 		tel.TLSStatus = st
 	}
@@ -3081,6 +3074,7 @@ func (e *Engine) finishTurnState(ctx context.Context, op opKind, canceled bool, 
 	e.telemetry.Busy = false
 	e.telemetry.WaitingForHuman = false
 	e.telemetry.Phase = "idle"
+	e.telemetry.CompactionProgress = nil
 	shuttingDown := e.shuttingDown
 	e.mu.Unlock()
 
@@ -3205,6 +3199,17 @@ func (e *Engine) addMainTime(d time.Duration) {
 func (e *Engine) setPhase(phase string) {
 	e.mu.Lock()
 	e.telemetry.Phase = phase
+	if phase != "compacting" {
+		e.telemetry.CompactionProgress = nil
+	}
+	e.mu.Unlock()
+	e.emitTelemetry()
+}
+
+func (e *Engine) recordCompactionProgress(progress compaction.Progress) {
+	cp := progress
+	e.mu.Lock()
+	e.telemetry.CompactionProgress = &cp
 	e.mu.Unlock()
 	e.emitTelemetry()
 }
@@ -3571,6 +3576,10 @@ func cloneEventForSubscriber(ev Event) Event {
 	}
 	if ev.Telemetry != nil {
 		t := *ev.Telemetry
+		if ev.Telemetry.CompactionProgress != nil {
+			progress := *ev.Telemetry.CompactionProgress
+			t.CompactionProgress = &progress
+		}
 		cp.Telemetry = &t
 	}
 	if ev.Approval != nil {

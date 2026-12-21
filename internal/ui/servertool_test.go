@@ -105,9 +105,9 @@ func TestBottomBarMarksAnUpperBoundContextSize(t *testing.T) {
 		}
 		a.layoutRoot(gtx)
 		router.Frame(gtx.Ops)
-		want := "Ctx 24.5k / 400k"
+		want := "ctx 24.5k / 400k"
 		if upper {
-			want = "Ctx ≤24.5k / 400k"
+			want = "ctx ≤24.5k / 400k"
 		}
 		if _, ok := labelContaining(renderedLabels(&router), want); !ok {
 			t.Errorf("upper bound %v: expected %q in the bottom bar, labels=%q", upper, want, renderedLabels(&router))

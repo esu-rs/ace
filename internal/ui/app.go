@@ -249,7 +249,7 @@ type App struct {
 	linkErr              string
 	lastErr              string
 
-	// Live-follow vs. time-travel snapshot navigation & Middle-pane smooth auto-scroll.
+	// Live-follow vs. time-travel snapshot navigation & per-pane smooth scrolling.
 	followLive         bool
 	selectedTurnID     int
 	selectedStepID     string
@@ -257,9 +257,17 @@ type App struct {
 	lastRenderedStepID string
 	collapsedTurns     map[int]bool
 	middlePinnedBottom bool
+	leftPinnedBottom   bool
+	rightPinnedBottom  bool
 	middleWheelTag     struct{}
+	leftWheelTag       struct{}
+	rightWheelTag      struct{}
 	middleWheelRemPx   float64
+	leftWheelRemPx     float64
+	rightWheelRemPx    float64
 	lastMiddleScrollAt time.Time
+	lastLeftScrollAt   time.Time
+	lastRightScrollAt  time.Time
 	scrollBottomBtn    widget.Clickable
 	// middleHeights caches the measured height of each Middle-pane block, by
 	// index, at list width middleHeightsW (0 means not measured yet); the
@@ -366,6 +374,8 @@ func NewApp(eng *engine.Engine) *App {
 		pendingTLS:         tlsP,
 		followLive:         true,
 		middlePinnedBottom: true,
+		leftPinnedBottom:   true,
+		rightPinnedBottom:  true,
 		collapsedTurns:     make(map[int]bool),
 		leftList:           widget.List{List: layout.List{Axis: layout.Vertical}},
 		middleList:         layout.List{Axis: layout.Vertical},
@@ -460,7 +470,7 @@ func (a *App) Run(w *app.Window) error {
 	icon := newWindowIcon(w)
 
 	w.Option(
-		app.Title("ace — Human-in-the-Loop Coding Harness"),
+		app.Title("ace"),
 		app.Size(unit.Dp(1380), unit.Dp(860)),
 	)
 
@@ -764,6 +774,9 @@ func (a *App) selectStep(turnID int, stepID string, followLive bool) {
 		if a.lastRenderedStepID != "" {
 			a.middleList.Position = layout.Position{}
 			a.rightList.Position = layout.Position{}
+			a.rightPinnedBottom = true
+			a.rightWheelRemPx = 0
+			a.lastRightScrollAt = time.Time{}
 			a.middleWheelRemPx = 0
 			a.lastMiddleScrollAt = time.Time{}
 			a.middlePinnedBottom = followLive
@@ -774,6 +787,147 @@ func (a *App) selectStep(turnID int, stepID string, followLive bool) {
 		a.lastRenderedTurnID = a.selectedTurnID
 		a.lastRenderedStepID = a.selectedStepID
 	}
+}
+
+// layoutSmoothAuxList gives the side panes pixel-based smooth wheel scrolling
+// and keeps their latest content visible while the reader remains attached.
+func (a *App) layoutSmoothAuxList(
+	gtx layout.Context,
+	list *widget.List,
+	wheelTag *struct{},
+	remainder *float64,
+	lastScrollAt *time.Time,
+	pinned *bool,
+	count int,
+	item func(layout.Context, int) layout.Dimensions,
+) layout.Dimensions {
+	scrollingDown := false
+	for {
+		ev, ok := gtx.Event(pointer.Filter{
+			Target:  wheelTag,
+			Kinds:   pointer.Scroll,
+			ScrollY: pointer.ScrollRange{Min: -10_000, Max: 10_000},
+		})
+		if !ok {
+			break
+		}
+		pe, ok := ev.(pointer.Event)
+		if !ok || pe.Kind != pointer.Scroll || pe.Scroll.Y == 0 {
+			continue
+		}
+		if pe.Scroll.Y < 0 {
+			*pinned = false
+			if *remainder > 0 {
+				*remainder = 0
+			}
+		} else {
+			scrollingDown = true
+			if *remainder < 0 {
+				*remainder = 0
+			}
+		}
+		*remainder += float64(pe.Scroll.Y)
+	}
+
+	pos := list.Position
+	if *pinned && count > 0 && pos.Count > 0 {
+		first := max(0, count-pos.Count)
+		if pos.First != first {
+			pos.First = first
+			pos.Offset = 0
+			list.Position = pos
+		}
+	}
+	now := gtx.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if math.Abs(*remainder) >= 0.5 {
+		dt := 1.0 / 60.0
+		if !lastScrollAt.IsZero() {
+			if elapsed := now.Sub(*lastScrollAt).Seconds(); elapsed > 0 {
+				dt = min(elapsed, maxScrollFrameDt)
+			}
+		}
+		*lastScrollAt = now
+		step := int(math.Round(*remainder * (1 - math.Exp(-24*dt))))
+		if step == 0 {
+			if *remainder > 0 {
+				step = 1
+			} else {
+				step = -1
+			}
+		}
+		if step > 0 && pos.Count > 0 && pos.First+pos.Count >= count {
+			maxDown := -pos.OffsetLast
+			if maxDown <= 0 {
+				step = 0
+				*remainder = 0
+			} else if step > maxDown {
+				step = maxDown
+				*remainder = 0
+			}
+		}
+		list.Position.Offset += step
+		*remainder -= float64(step)
+		pos = list.Position
+		if pos.First == 0 && pos.Offset <= 0 && *remainder < 0 {
+			list.Position.Offset = 0
+			*remainder = 0
+		}
+		if !pos.BeforeEnd && *remainder > 0 {
+			*remainder = 0
+		}
+		if math.Abs(*remainder) >= 0.5 {
+			gtx.Execute(op.InvalidateCmd{})
+		} else {
+			*remainder = 0
+			*lastScrollAt = time.Time{}
+		}
+	} else {
+		*remainder = 0
+		*lastScrollAt = time.Time{}
+	}
+
+	measuredLastHeight := 0
+	dims := list.List.Layout(gtx, count, func(gtx layout.Context, idx int) layout.Dimensions {
+		m := op.Record(gtx.Ops)
+		itemDims := item(gtx, idx)
+		if idx == count-1 {
+			measuredLastHeight = itemDims.Size.Y
+		}
+		call := m.Stop()
+		if itemDims.Size.X > 0 && itemDims.Size.Y > 0 {
+			area := clip.Rect{Max: itemDims.Size}.Push(gtx.Ops)
+			pass := pointer.PassOp{}.Push(gtx.Ops)
+			event.Op(gtx.Ops, wheelTag)
+			pass.Pop()
+			area.Pop()
+		}
+		call.Add(gtx.Ops)
+		return itemDims
+	})
+	if *pinned && count > 0 && measuredLastHeight > 0 {
+		pos = list.Position
+		if pos.First == count-1 {
+			offset := max(0, measuredLastHeight-gtx.Constraints.Max.Y)
+			if pos.Offset != offset {
+				list.Position.Offset = offset
+				gtx.Execute(op.InvalidateCmd{})
+			}
+		} else if pos.BeforeEnd && pos.Count > 0 {
+			first := max(0, count-pos.Count)
+			if pos.First != first {
+				list.Position.First = first
+				list.Position.Offset = 0
+				gtx.Execute(op.InvalidateCmd{})
+			}
+		}
+	}
+	if scrollingDown && !list.Position.BeforeEnd && *remainder >= 0 {
+		*pinned = true
+	}
+	return dims
 }
 
 // --- LEFT PANE: Task Map / Timeline (grouped by request, always ending in Finished) ---
@@ -798,7 +952,7 @@ func (a *App) layoutLeftPane(gtx layout.Context, board *hitl.Board) layout.Dimen
 						lbl.Color = uiPalette.TextMuted
 						return layout.Inset{Left: unit.Dp(12), Right: unit.Dp(12)}.Layout(gtx, lbl.Layout)
 					}
-					return material.List(a.th, &a.leftList).Layout(gtx, len(board.Turns), func(gtx layout.Context, idx int) layout.Dimensions {
+					return a.layoutSmoothAuxList(gtx, &a.leftList, &a.leftWheelTag, &a.leftWheelRemPx, &a.lastLeftScrollAt, &a.leftPinnedBottom, len(board.Turns), func(gtx layout.Context, idx int) layout.Dimensions {
 						tb := board.Turns[idx]
 						bot := unit.Dp(6)
 						if idx == len(board.Turns)-1 {
@@ -876,7 +1030,7 @@ func (a *App) layoutTurnGroup(gtx layout.Context, board *hitl.Board, tb *hitl.Tu
 								}),
 								layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 									lbl := material.Body2(a.th, t.Title)
-									lbl.TextSize = unit.Sp(14)
+									lbl.TextSize = unit.Sp(15)
 									lbl.Color = uiPalette.Text
 									if t.Status == hitl.TaskPending && !isSelected {
 										lbl.Color = uiPalette.TextMuted
@@ -888,7 +1042,7 @@ func (a *App) layoutTurnGroup(gtx layout.Context, board *hitl.Board, tb *hitl.Tu
 									if !isLive {
 										return layout.Dimensions{}
 									}
-									return drawPill(gtx, a.th, "LIVE", uiPalette.Good, uiPalette.GoodBg)
+									return drawOutlinedPill(gtx, a.th, "LIVE", uiPalette.Good, uiPalette.GoodBg, color.NRGBA{R: 12, G: 60, B: 39, A: 255})
 								}),
 							)
 						})
@@ -1110,6 +1264,12 @@ func (a *App) layoutMiddlePane(
 					})
 				})
 			}
+			if progress := tel.CompactionProgress; progress != nil && !viewingSnapshot {
+				progressCopy := *progress
+				add(func(gtx layout.Context) layout.Dimensions {
+					return a.layoutCompactionCard(gtx, progressCopy)
+				})
+			}
 
 			return a.layoutSmoothMiddleList(gtx, blocks, viewingSnapshot)
 		}),
@@ -1177,7 +1337,7 @@ func (a *App) layoutUserRequest(gtx layout.Context, turnID int, req string) layo
 				// space); Copy still copies the original text.
 				lbl := material.Body1(a.th, expandTabs(req, mdTabWidth))
 				lbl.State = sel
-				lbl.TextSize = unit.Sp(15.75)
+				lbl.TextSize = unit.Sp(16.75)
 				lbl.Color = uiPalette.Text
 				if !rv.expanded {
 					lbl.MaxLines = requestPreviewLines
@@ -1812,7 +1972,7 @@ func (a *App) layoutMiddleSticky(gtx layout.Context, blocks []middleBlock, listW
 	}
 	m := op.Record(gtx.Ops)
 	dims := a.stickyBtn.Layout(cgtx, func(gtx layout.Context) layout.Dimensions {
-		return fillRoundedCard(gtx, sh.bg, sh.border, unit.Dp(6), unit.Dp(8), sh.row)
+		return fillStickyCard(gtx, sh.bg, sh.border, unit.Dp(8), sh.row)
 	})
 	call := m.Stop()
 
@@ -2126,7 +2286,7 @@ func (a *App) layoutNarrationBlock(gtx layout.Context, nk narrationKey, n hitl.N
 				return layout.Flex{Axis: layout.Vertical}.Layout(gtx, header)
 			}
 			th := a.mdTheme(mdThemeOpts{
-				BaseSize:  unit.Sp(14.5),
+				BaseSize:  unit.Sp(15.5),
 				TextColor: uiPalette.TextMuted,
 				MutedCol:  uiPalette.TextMuted,
 				CodeBg:    uiPalette.Card,
@@ -2237,12 +2397,65 @@ func (a *App) layoutToolCard(gtx layout.Context, key toolCardKey, tc hitl.ToolCa
 					})
 				}))
 			}
-			if tc.ReviewerReason != "" {
+			if tc.Arguments != "" {
 				rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 					return layout.Inset{Top: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-						lbl := material.Caption(a.th, "Reviewer: "+tc.ReviewerReason)
-						lbl.Color = uiPalette.TextMuted
-						return lbl.Layout(gtx)
+						return fillRoundedCard(gtx, uiPalette.CardAlt, uiPalette.Border, unit.Dp(5), unit.Dp(7), func(gtx layout.Context) layout.Dimensions {
+							return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									lbl := material.Caption(a.th, "ARGUMENTS")
+									lbl.Font.Weight = font.SemiBold
+									lbl.Color = uiPalette.TextMuted
+									return layout.Inset{Bottom: unit.Dp(4)}.Layout(gtx, lbl.Layout)
+								}),
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									lbl := material.Caption(a.th, escapeInvisibleRunes(tc.Arguments))
+									lbl.State = a.selectable("tool-arguments:" + key.String())
+									lbl.Font.Typeface = fonts.MonoTypeface
+									lbl.TextSize = unit.Sp(13.5)
+									lbl.Color = uiPalette.Text
+									return layoutSelectableLabel(gtx, lbl)
+								}),
+							)
+						})
+					})
+				}))
+			}
+			if tc.ReviewerVerdict != "" || tc.ReviewerReason != "" || tc.ReviewerSuggestedFix != "" {
+				rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return layout.Inset{Top: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+						return fillRoundedCard(gtx, uiPalette.CardAlt, uiPalette.Border, unit.Dp(5), unit.Dp(7), func(gtx layout.Context) layout.Dimensions {
+							var reviewerRows []layout.FlexChild
+							reviewerRows = append(reviewerRows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								title := "REVIEWER"
+								if tc.ReviewerVerdict != "" {
+									title += " • " + strings.ToUpper(tc.ReviewerVerdict)
+								}
+								lbl := material.Caption(a.th, title)
+								lbl.Font.Weight = font.SemiBold
+								lbl.Color = uiPalette.TextMuted
+								return layout.Inset{Bottom: unit.Dp(4)}.Layout(gtx, lbl.Layout)
+							}))
+							if tc.ReviewerReason != "" {
+								reason := tc.ReviewerReason
+								reviewerRows = append(reviewerRows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									lbl := material.Body2(a.th, escapeInvisibleRunes(reason))
+									lbl.Color = uiPalette.Text
+									return lbl.Layout(gtx)
+								}))
+							}
+							if tc.ReviewerSuggestedFix != "" {
+								fix := tc.ReviewerSuggestedFix
+								reviewerRows = append(reviewerRows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									return layout.Inset{Top: unit.Dp(4)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+										lbl := material.Body2(a.th, "Suggested fix: "+escapeInvisibleRunes(fix))
+										lbl.Color = uiPalette.Text
+										return lbl.Layout(gtx)
+									})
+								}))
+							}
+							return layout.Flex{Axis: layout.Vertical}.Layout(gtx, reviewerRows...)
+						})
 					})
 				}))
 			}
@@ -2255,10 +2468,44 @@ func (a *App) layoutToolCard(gtx layout.Context, key toolCardKey, tc hitl.ToolCa
 					})
 				}))
 			}
+			infoParts := []string{"status: " + tc.Status}
+			if tc.ToolName == "shell" && tc.Executed && tc.Status != "running" {
+				infoParts = append(infoParts, fmt.Sprintf("exit: %d", tc.ExitCode))
+				infoParts = append(infoParts, "duration: "+formatDur(time.Duration(tc.DurationMillis)*time.Millisecond))
+			}
+			if tc.Truncated || tc.HasSpill {
+				infoParts = append(infoParts, "output truncated")
+			}
+			rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return layout.Inset{Top: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					return fillRoundedCard(gtx, uiPalette.CardAlt, uiPalette.Border, unit.Dp(5), unit.Dp(7), func(gtx layout.Context) layout.Dimensions {
+						return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								lbl := material.Caption(a.th, "OUTPUT INFO")
+								lbl.Font.Weight = font.SemiBold
+								lbl.Color = uiPalette.TextMuted
+								return layout.Inset{Bottom: unit.Dp(4)}.Layout(gtx, lbl.Layout)
+							}),
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								lbl := material.Caption(a.th, strings.Join(infoParts, "  •  "))
+								lbl.Font.Typeface = fonts.MonoTypeface
+								lbl.Color = uiPalette.Text
+								return lbl.Layout(gtx)
+							}),
+						)
+					})
+				})
+			}))
 			// The text output is replaced by the image preview while it decodes
 			// or displays, and shown again if the preview fails.
 			showTextOutput := (tc.Output != "" || tc.HasSpill) && (preview == nil || preview.state == previewFailed)
 			if showTextOutput {
+				rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					lbl := material.Caption(a.th, "RAW OUTPUT")
+					lbl.Font.Weight = font.SemiBold
+					lbl.Color = uiPalette.TextMuted
+					return layout.Inset{Top: unit.Dp(7)}.Layout(gtx, lbl.Layout)
+				}))
 				rows = append(rows, a.toolOutputRow(gtx, key, tc))
 			}
 		}
@@ -2725,7 +2972,7 @@ func (a *App) layoutDecisionCard(gtx layout.Context, d *hitl.DecisionCard) layou
 			rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				return layout.Inset{Top: unit.Dp(6), Bottom: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 					return a.layoutMarkdown(gtx, "decctx:"+decKey, escapeInvisibleRunes(d.Spec.Context), a.mdTheme(mdThemeOpts{
-						BaseSize:  unit.Sp(15.25),
+						BaseSize:  unit.Sp(16.25),
 						TextColor: uiPalette.Text,
 						MutedCol:  uiPalette.TextMuted,
 						CodeBg:    uiPalette.Card,
@@ -2763,7 +3010,7 @@ func (a *App) layoutDecisionCard(gtx layout.Context, d *hitl.DecisionCard) layou
 								qaParts = append(qaParts, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 									return layout.Inset{Top: unit.Dp(4)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 										return a.layoutMarkdown(gtx, fmt.Sprintf("decqa:%s:%d", decKey, qIdx), escapeInvisibleRunes(pair.Answer), a.mdTheme(mdThemeOpts{
-											BaseSize:  unit.Sp(14),
+											BaseSize:  unit.Sp(15),
 											TextColor: uiPalette.TextMuted,
 											MutedCol:  uiPalette.TextMuted,
 											CodeBg:    uiPalette.CardAlt,
@@ -3313,7 +3560,7 @@ func (a *App) layoutFinishedSummary(gtx layout.Context, turnID int, summary stri
 			}),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				return a.layoutMarkdown(gtx, fmt.Sprintf("fin:%d", turnID), summary, a.mdTheme(mdThemeOpts{
-					BaseSize:  unit.Sp(15.75),
+					BaseSize:  unit.Sp(16.75),
 					TextColor: uiPalette.Text,
 					MutedCol:  uiPalette.TextMuted,
 					CodeBg:    uiPalette.Card,
@@ -3533,10 +3780,10 @@ func (a *App) layoutComposer(gtx layout.Context, tel engine.Telemetry) layout.Di
 	btnLabel := "Send"
 	btnBg := uiPalette.Accent
 	if tel.Busy {
-		hint = "Queue a mid-turn steering message... (Enter to send, Shift+Enter for newline)"
-		btnLabel = "Queue Steer"
+		hint = "Steer this turn... (Enter to send, Shift+Enter for newline)"
+		btnLabel = "Steer"
 		if tel.SteeringQueued > 0 {
-			btnLabel = fmt.Sprintf("Queue (%d)", tel.SteeringQueued)
+			btnLabel = fmt.Sprintf("Steer (%d)", tel.SteeringQueued)
 		}
 		btnBg = uiPalette.Warn
 	}
@@ -3582,7 +3829,7 @@ func (a *App) layoutComposer(gtx layout.Context, tel engine.Telemetry) layout.Di
 			}))
 		}
 		rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			return layout.Flex{Axis: layout.Horizontal, Alignment: layout.End}.Layout(gtx,
+			return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 					return drawActionButton(gtx, a.th, &a.attachBtn, attachLabel, uiPalette.Text, uiPalette.Card)
 				}),
@@ -3591,9 +3838,9 @@ func (a *App) layoutComposer(gtx layout.Context, tel engine.Telemetry) layout.Di
 					return fillRoundedCard(gtx, uiPalette.Card, uiPalette.Border, unit.Dp(8), unit.Dp(10), func(gtx layout.Context) layout.Dimensions {
 						c := gtx
 						c.Constraints.Max.Y = gtx.Dp(unit.Dp(128))
-						c.Constraints.Min.Y = gtx.Dp(unit.Dp(26))
+						c.Constraints.Min.Y = gtx.Dp(unit.Dp(30))
 						ed := material.Editor(a.th, &a.composer, hint)
-						ed.TextSize = unit.Sp(15.5)
+						ed.TextSize = unit.Sp(16.5)
 						ed.Color = uiPalette.Text
 						ed.HintColor = uiPalette.TextMuted
 						return ed.Layout(c)
@@ -4044,11 +4291,11 @@ func (a *App) layoutRightPane(gtx layout.Context, board *hitl.Board) layout.Dime
 				}),
 				layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 					if len(thoughts) == 0 {
-						lbl := material.Body2(a.th, "Questions, assumptions, leads, ideas, and risks tracked by the agent appear here.")
+						lbl := material.Body2(a.th, "Questions, assumptions, leads, ideas, risks, and findings tracked by the agent appear here.")
 						lbl.Color = uiPalette.TextMuted
 						return layout.Inset{Left: unit.Dp(12), Right: unit.Dp(12)}.Layout(gtx, lbl.Layout)
 					}
-					return material.List(a.th, &a.rightList).Layout(gtx, len(thoughts), func(gtx layout.Context, idx int) layout.Dimensions {
+					return a.layoutSmoothAuxList(gtx, &a.rightList, &a.rightWheelTag, &a.rightWheelRemPx, &a.lastRightScrollAt, &a.rightPinnedBottom, len(thoughts), func(gtx layout.Context, idx int) layout.Dimensions {
 						th := thoughts[idx]
 						fg, bg := toneColors(string(th.Kind))
 						bot := unit.Dp(8)
@@ -4056,13 +4303,15 @@ func (a *App) layoutRightPane(gtx layout.Context, board *hitl.Board) layout.Dime
 							bot = unit.Dp(14)
 						}
 						return layout.Inset{Left: unit.Dp(12), Right: unit.Dp(12), Bottom: bot}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							gtx.Constraints.Min.X = gtx.Constraints.Max.X
 							return fillRoundedCard(gtx, uiPalette.Card, uiPalette.Border, unit.Dp(6), unit.Dp(8), func(gtx layout.Context) layout.Dimensions {
 								return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-										return layout.Flex{Axis: layout.Horizontal, Spacing: layout.SpaceBetween, Alignment: layout.Middle}.Layout(gtx,
+										return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 											layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 												return drawPill(gtx, a.th, strings.ToUpper(string(th.Kind)), fg, bg)
 											}),
+											layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
 											layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 												sfg, sbg := toneColors(string(th.Status))
 												return drawPill(gtx, a.th, string(th.Status), sfg, sbg)
@@ -4070,21 +4319,24 @@ func (a *App) layoutRightPane(gtx layout.Context, board *hitl.Board) layout.Dime
 										)
 									}),
 									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-										lbl := material.Body2(a.th, th.Text)
-										lbl.TextSize = unit.Sp(14)
-										lbl.Color = uiPalette.Text
+										mdOpts := defaultMDTheme()
+										mdOpts.TextColor = uiPalette.Text
 										if th.Status != hitl.ThoughtOpen {
-											lbl.Color = uiPalette.TextMuted
+											mdOpts.TextColor = uiPalette.TextMuted
 										}
-										return layout.Inset{Top: unit.Dp(5)}.Layout(gtx, lbl.Layout)
+										return layout.Inset{Top: unit.Dp(5)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+											return a.layoutMarkdown(gtx, "thought:"+th.ID, th.Text, a.mdTheme(mdOpts))
+										})
 									}),
 									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 										if th.Note == "" {
 											return layout.Dimensions{}
 										}
-										lbl := material.Caption(a.th, th.Note)
-										lbl.Color = uiPalette.TextMuted
-										return layout.Inset{Top: unit.Dp(3)}.Layout(gtx, lbl.Layout)
+										mdOpts := defaultMDTheme()
+										mdOpts.TextColor = uiPalette.TextMuted
+										return layout.Inset{Top: unit.Dp(3)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+											return a.layoutMarkdown(gtx, "thought-note:"+th.ID, th.Note, a.mdTheme(mdOpts))
+										})
 									}),
 								)
 							})
@@ -4096,7 +4348,74 @@ func (a *App) layoutRightPane(gtx layout.Context, board *hitl.Board) layout.Dime
 	)
 }
 
-// --- BOTTOM FULL-WIDTH BAR: Models, Effort, Context, Cost, PQC Badge, Model Time, Wall Time ---
+func (a *App) layoutCompactionCard(gtx layout.Context, progress compaction.Progress) layout.Dimensions {
+	return fillRoundedCard(gtx, uiPalette.VioletBg, uiPalette.Violet, unit.Dp(9), unit.Dp(12), func(gtx layout.Context) layout.Dimensions {
+		var details []string
+		if progress.Attempt > 0 && progress.Attempts > 0 {
+			details = append(details, fmt.Sprintf("Attempt %d of %d", progress.Attempt, progress.Attempts))
+		}
+		if progress.ModelAuthored {
+			details = append(details, "Model-authored")
+		}
+		if progress.Fallback {
+			details = append(details, "Fallback")
+		}
+		if progress.HasMeasurement {
+			qualifier := "over target"
+			if progress.FitsTarget {
+				qualifier = "within target"
+			}
+			details = append(details, fmt.Sprintf("Exact probe: %d tokens (%s)", progress.MeasuredTokens, qualifier))
+		}
+		stage := strings.ToUpper(strings.ReplaceAll(progress.Stage, "_", " "))
+		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						sz := gtx.Dp(unit.Dp(10))
+						if sz < 8 {
+							sz = 8
+						}
+						paint.FillShape(gtx.Ops, uiPalette.Violet, clip.Ellipse{Max: image.Pt(sz, sz)}.Op(gtx.Ops))
+						return layout.Dimensions{Size: image.Pt(sz, sz)}
+					}),
+					layout.Rigid(layout.Spacer{Width: unit.Dp(7)}.Layout),
+					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+						lbl := material.Caption(a.th, "COMPACTION IN PROGRESS")
+						lbl.Font.Weight = font.Bold
+						lbl.Color = uiPalette.Violet
+						return lbl.Layout(gtx)
+					}),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return drawPill(gtx, a.th, "LIVE", uiPalette.Violet, uiPalette.Card)
+					}),
+				)
+			}),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				lbl := material.Body1(a.th, stage)
+				lbl.Font.Weight = font.SemiBold
+				lbl.Color = uiPalette.Text
+				return layout.Inset{Top: unit.Dp(6)}.Layout(gtx, lbl.Layout)
+			}),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				lbl := material.Body2(a.th, progress.Detail)
+				lbl.Color = uiPalette.TextMuted
+				return layout.Inset{Top: unit.Dp(3)}.Layout(gtx, lbl.Layout)
+			}),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				if len(details) == 0 {
+					return layout.Dimensions{}
+				}
+				lbl := material.Caption(a.th, strings.Join(details, "  •  "))
+				lbl.Font.Typeface = fonts.MonoTypeface
+				lbl.Color = uiPalette.TextMuted
+				return layout.Inset{Top: unit.Dp(7)}.Layout(gtx, lbl.Layout)
+			}),
+		)
+	})
+}
+
+// --- BOTTOM FULL-WIDTH BAR: Models, Effort, Context, Cost, PQC, Inference, Wall Time ---
 
 func (a *App) layoutBottomBar(gtx layout.Context, tel engine.Telemetry, hasHistory bool) layout.Dimensions {
 	if a.cancelBtn.Clicked(gtx) {
@@ -4134,10 +4453,10 @@ func (a *App) layoutBottomBar(gtx layout.Context, tel engine.Telemetry, hasHisto
 	if tel.InputTokensUpperBound {
 		ctxBound = "≤"
 	}
-	ctxText := fmt.Sprintf("Ctx %s%s / %s", ctxBound, formatDecimalK(tel.CurrentInputTokens), formatThresholdK(ctxLimit))
+	ctxText := fmt.Sprintf("ctx %s%s / %s", ctxBound, formatDecimalK(tel.CurrentInputTokens), formatThresholdK(ctxLimit))
 	costText := fmt.Sprintf("$%.4f", tel.TotalCostUSD)
-	modelTime := fmt.Sprintf("Model %s (rev %s)", formatDur(tel.MainModelTime+tel.ReviewerModelTime), formatDur(tel.ReviewerModelTime))
-	wallTime := fmt.Sprintf("Wall %s", formatDur(tel.WallClockTime))
+	modelTime := fmt.Sprintf("main inf %s / rev inf %s", formatDur(tel.MainModelTime), formatDur(tel.ReviewerModelTime))
+	wallTime := fmt.Sprintf("wall %s", formatDur(tel.WallClockTime))
 	modelsText := fmt.Sprintf("%s [%s]  |  rev: %s [%s]", tel.MainModel, tel.MainEffort, tel.ReviewerModel, tel.ReviewerEffort)
 
 	return layout.Stack{}.Layout(gtx,
@@ -4149,10 +4468,13 @@ func (a *App) layoutBottomBar(gtx layout.Context, tel engine.Telemetry, hasHisto
 			return layout.Inset{Top: unit.Dp(8), Bottom: unit.Dp(8), Left: unit.Dp(14), Right: unit.Dp(14)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return drawPill(gtx, a.th, "ZDR", uiPalette.Good, uiPalette.GoodBg)
+						return drawOutlinedPill(gtx, a.th, "ZDR", uiPalette.Good, uiPalette.GoodBg, color.NRGBA{R: 12, G: 60, B: 39, A: 255})
 					}),
 					layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						if pqcFg == uiPalette.Good {
+							return drawOutlinedPill(gtx, a.th, pqcLabel, pqcFg, pqcBg, color.NRGBA{R: 12, G: 60, B: 39, A: 255})
+						}
 						return drawPill(gtx, a.th, pqcLabel, pqcFg, pqcBg)
 					}),
 					layout.Rigid(layout.Spacer{Width: unit.Dp(12)}.Layout),
