@@ -92,6 +92,9 @@ The three server tools are always on. OpenRouter runs them in the middle of a mo
 - **macOS:** Xcode Command Line Tools (`xcode-select --install`) for Gio's Cocoa/Metal bindings (note: the native GUI file picker is not yet implemented on macOS; attach files via drag-and-drop).
 - **Linux:** `gcc`, `pkg-config`, and Wayland/X11/EGL/Vulkan development headers (per [Gio's Linux install guide](https://gioui.org/doc/install)).
 
+> [!NOTE]
+> Windows is the first-class supported platform; macOS and Linux are supported but secondary.
+
 ### Configuration
 
 Create `~/.ace_harness/config.json`, readable only by you (on Linux and macOS, `chmod 600 ~/.ace_harness/config.json`; on Windows, files in your profile are private by default). If the permissions are too broad, `ace` refuses to start and prints the exact commands to fix them.
