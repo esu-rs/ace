@@ -259,9 +259,9 @@ type App struct {
 	middlePinnedBottom bool
 	leftPinnedBottom   bool
 	rightPinnedBottom  bool
-	middleWheelTag     struct{}
-	leftWheelTag       struct{}
-	rightWheelTag      struct{}
+	middleWheelTag     byte
+	leftWheelTag       byte
+	rightWheelTag      byte
 	middleWheelRemPx   float64
 	leftWheelRemPx     float64
 	rightWheelRemPx    float64
@@ -794,7 +794,7 @@ func (a *App) selectStep(turnID int, stepID string, followLive bool) {
 func (a *App) layoutSmoothAuxList(
 	gtx layout.Context,
 	list *widget.List,
-	wheelTag *struct{},
+	wheelTag *byte,
 	remainder *float64,
 	lastScrollAt *time.Time,
 	pinned *bool,

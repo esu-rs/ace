@@ -10,27 +10,27 @@ import (
 
 // Telemetry holds live bottom-bar operational metrics.
 type Telemetry struct {
-	MainModel            string             `json:"main_model"`
-	MainEffort           string             `json:"main_effort"`
-	ReviewerModel        string             `json:"reviewer_model"`
-	ReviewerEffort       string             `json:"reviewer_effort"`
-	WorkspaceDir         string             `json:"workspace_dir"`
-	SessionID            string             `json:"session_id"`
-	CurrentInputTokens   int                `json:"current_input_tokens"`
-	AutoCompactThreshold int                `json:"auto_compact_threshold"`
-	CachedTokens         int                `json:"cached_tokens"`
-	TotalOutputTokens    int                `json:"total_output_tokens"`
-	TotalReasoningTokens int                `json:"total_reasoning_tokens"`
-	TokensPerSec         float64            `json:"tokens_per_sec"`
-	TotalCostUSD         float64            `json:"total_cost_usd"`
-	TLSStatus            provider.TLSStatus `json:"tls_status"`
-	MainModelTime        time.Duration      `json:"main_model_time"`
-	ReviewerModelTime    time.Duration      `json:"reviewer_model_time"`
-	WallClockTime        time.Duration      `json:"wall_clock_time"`
-	Busy                 bool               `json:"busy"`
-	WaitingForHuman      bool               `json:"waiting_for_human"`
-	Phase                string             `json:"phase"`
-	SteeringQueued       int                `json:"steering_queued"`
+	MainModel            string               `json:"main_model"`
+	MainEffort           string               `json:"main_effort"`
+	ReviewerModel        string               `json:"reviewer_model"`
+	ReviewerEffort       string               `json:"reviewer_effort"`
+	WorkspaceDir         string               `json:"workspace_dir"`
+	SessionID            string               `json:"session_id"`
+	CurrentInputTokens   int                  `json:"current_input_tokens"`
+	AutoCompactThreshold int                  `json:"auto_compact_threshold"`
+	CachedTokens         int                  `json:"cached_tokens"`
+	TotalOutputTokens    int                  `json:"total_output_tokens"`
+	TotalReasoningTokens int                  `json:"total_reasoning_tokens"`
+	TokensPerSec         float64              `json:"tokens_per_sec"`
+	TotalCostUSD         float64              `json:"total_cost_usd"`
+	TLSStatus            provider.TLSStatus   `json:"tls_status"`
+	MainModelTime        time.Duration        `json:"main_model_time"`
+	ReviewerModelTime    time.Duration        `json:"reviewer_model_time"`
+	WallClockTime        time.Duration        `json:"wall_clock_time"`
+	Busy                 bool                 `json:"busy"`
+	WaitingForHuman      bool                 `json:"waiting_for_human"`
+	Phase                string               `json:"phase"`
+	SteeringQueued       int                  `json:"steering_queued"`
 	CompactionProgress   *compaction.Progress `json:"compaction_progress,omitempty"`
 	// ShellWarning is the shell detection warning (for example, a failed
 	// process-containment self-test), empty when there is none.

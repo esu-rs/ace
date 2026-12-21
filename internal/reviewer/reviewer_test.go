@@ -3,7 +3,6 @@ package reviewer
 import (
 	"context"
 	"errors"
-	"fmt"
 	"strings"
 	"testing"
 
