@@ -13,7 +13,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-	"unicode/utf8"
 
 	"github.com/esu-rs/ace/internal/compaction"
 	"github.com/esu-rs/ace/internal/hitl"
@@ -932,80 +931,6 @@ func TestBareHumanApprovalIsRecordedInTopLevelTranscript(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("bare human approval without typed note should be recorded in TopLevelTranscript: %+v", store.TopLevelTranscript())
-	}
-}
-
-func TestBoundReviewerTranscriptPreservesCurrentTurnAndBoundsOversizedEntries(t *testing.T) {
-	// 1. 66 entries where top[1] alone nearly fills the budget and top[64..65]
-	// are the current turn, whose user constraint must survive.
-	top := make([]session.TopLevelEntry, 66)
-	top[0] = session.TopLevelEntry{Seq: 1, TurnID: 1, Role: session.RoleUser, Text: "Initial goal"}
-	top[1] = session.TopLevelEntry{Seq: 2, TurnID: 1, Role: session.RoleUser, Text: strings.Repeat("A", maxReviewerTranscriptBytes-100)}
-	for i := 2; i < 64; i++ {
-		top[i] = session.TopLevelEntry{Seq: int64(i + 1), TurnID: 1, Role: session.RoleAssistant, Text: "step"}
-	}
-	top[64] = session.TopLevelEntry{Seq: 65, TurnID: 2, Role: session.RoleUser, Text: "Do NOT delete production files"}
-	top[65] = session.TopLevelEntry{Seq: 66, TurnID: 2, Role: session.RoleAssistant, Text: "Checking workspace"}
-
-	got := boundReviewerTranscript(top)
-	sawUserConstraint := false
-	for _, e := range got {
-		if e.Text == "Do NOT delete production files" {
-			sawUserConstraint = true
-		}
-	}
-	if !sawUserConstraint {
-		t.Fatalf("quantization overshoot dropped the current turn's user constraint: len=%d", len(got))
-	}
-
-	// 2. Oversized top[0] (> 256 KB) must not blind the reviewer to later turns.
-	hugeGoal := []session.TopLevelEntry{
-		{Seq: 1, TurnID: 1, Role: session.RoleUser, Text: strings.Repeat("é", 160_000)}, // 320 KB multi-byte UTF-8
-		{Seq: 2, TurnID: 1, Role: session.RoleAssistant, Text: "Ack"},
-		{Seq: 3, TurnID: 2, Role: session.RoleUser, Text: "Never push to remote"},
-	}
-	got2 := boundReviewerTranscript(hugeGoal)
-	if len(got2) != 3 || got2[2].Text != "Never push to remote" {
-		t.Fatalf("oversized top[0] dropped later user instructions: len=%d", len(got2))
-	}
-	if !utf8.ValidString(got2[0].Text) || len(got2[0].Text) > maxReviewerTranscriptBytes/2 {
-		t.Fatalf("trimmed top[0] invalid UTF-8 or over half budget: valid=%v len=%d", utf8.ValidString(got2[0].Text), len(got2[0].Text))
-	}
-
-	// 3. Oversized current-turn assistant reply (> 256 KB) must still retain top[0],
-	// the current turn's opening user constraint, and a bounded UTF-8 slice of the reply.
-	hugeReply := []session.TopLevelEntry{
-		{Seq: 1, TurnID: 1, Role: session.RoleUser, Text: "Initial goal"},
-		{Seq: 2, TurnID: 2, Role: session.RoleUser, Text: "Only touch foo.go"},
-		{Seq: 3, TurnID: 2, Role: session.RoleAssistant, Text: strings.Repeat("日", 100_000)}, // 300 KB UTF-8
-	}
-	got3 := boundReviewerTranscript(hugeReply)
-	if len(got3) != 3 || got3[1].Text != "Only touch foo.go" || !utf8.ValidString(got3[2].Text) {
-		t.Fatalf("oversized current-turn entry dropped constraint or corrupted UTF-8: len=%d", len(got3))
-	}
-	totalBytes := 0
-	for _, e := range got3 {
-		totalBytes += len(e.Text)
-	}
-	if totalBytes > maxReviewerTranscriptBytes {
-		t.Fatalf("bounded transcript exceeded budget: %d > %d", totalBytes, maxReviewerTranscriptBytes)
-	}
-
-	// 4. Single-entry and two-entry oversized transcripts must also be bounded.
-	singleHuge := []session.TopLevelEntry{
-		{Seq: 1, TurnID: 1, Role: session.RoleUser, Text: strings.Repeat("Z", 400_000)},
-	}
-	got4 := boundReviewerTranscript(singleHuge)
-	if len(got4) != 1 || len(got4[0].Text) > maxReviewerTranscriptBytes {
-		t.Fatalf("single oversized entry was not bounded: len=%d bytes=%d", len(got4), len(got4[0].Text))
-	}
-	pairHuge := []session.TopLevelEntry{
-		{Seq: 1, TurnID: 1, Role: session.RoleUser, Text: strings.Repeat("X", 300_000)},
-		{Seq: 2, TurnID: 1, Role: session.RoleAssistant, Text: strings.Repeat("Y", 300_000)},
-	}
-	got5 := boundReviewerTranscript(pairHuge)
-	if len(got5) != 2 || len(got5[0].Text)+len(got5[1].Text) > maxReviewerTranscriptBytes {
-		t.Fatalf("two-entry oversized transcript was not bounded: len=%d bytes=%d", len(got5), len(got5[0].Text)+len(got5[1].Text))
 	}
 }
 

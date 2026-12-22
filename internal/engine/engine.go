@@ -15,7 +15,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
 	"github.com/esu-rs/ace/internal/compaction"
 	"github.com/esu-rs/ace/internal/config"
@@ -27,17 +26,11 @@ import (
 )
 
 const (
-	maxAttachmentBytes         = 20 * 1000 * 1000 // 20 MB
-	maxShellTimeoutSeconds     = 600
-	deltaBoardEmitMinGap       = 33 * time.Millisecond
-	subscriberSoftQueueCap     = 128
-	subscriberHardQueueCap     = 512
-	maxReviewerTranscriptBytes = 256_000
-	// reviewerTrimStep is the step in which what is left out of an over-long
-	// reviewer transcript grows, in bytes.
-	reviewerTrimStep = 32_000
-	// reviewerNoteBytes is room for the note on what was left out.
-	reviewerNoteBytes = 300
+	maxAttachmentBytes     = 20 * 1000 * 1000 // 20 MB
+	maxShellTimeoutSeconds = 600
+	deltaBoardEmitMinGap   = 33 * time.Millisecond
+	subscriberSoftQueueCap = 128
+	subscriberHardQueueCap = 512
 	// RollingTPSWindowTokens bounds the rolling main-model output TPS window to
 	// the most recent 1,000 generated tokens (with proportional trimming on the
 	// oldest sample so single bursts > 1,000 tokens preserve their exact rate).
@@ -2029,118 +2022,10 @@ func (e *Engine) runReviewedViewAttachment(ctx context.Context, turnID int, call
 	}, false
 }
 
-func trimReviewerEntry(entry session.TopLevelEntry, maxBytes int) session.TopLevelEntry {
-	if maxBytes <= 0 || len(entry.Text) <= maxBytes {
-		return entry
-	}
-	const marker = reviewer.TruncationMarker
-	if maxBytes <= len(marker)+16 {
-		end := maxBytes
-		for step := 0; end > 0 && step < utf8.UTFMax-1 && !utf8.RuneStart(entry.Text[end]); step++ {
-			end--
-		}
-		entry.Text = entry.Text[:end]
-		return entry
-	}
-	avail := maxBytes - len(marker)
-	headMax := avail / 2
-	tailMax := avail - headMax
-
-	headEnd := headMax
-	for step := 0; headEnd > 0 && step < utf8.UTFMax-1 && !utf8.RuneStart(entry.Text[headEnd]); step++ {
-		headEnd--
-	}
-	tailStart := len(entry.Text) - tailMax
-	for step := 0; tailStart < len(entry.Text) && step < utf8.UTFMax-1 && !utf8.RuneStart(entry.Text[tailStart]); step++ {
-		tailStart++
-	}
-	entry.Text = entry.Text[:headEnd] + marker + entry.Text[tailStart:]
-	return entry
-}
-
-// boundReviewerTranscript fits the transcript into maxReviewerTranscriptBytes.
-// It first cuts the middle out of very long entries. It then leaves out the
-// agent's oldest messages and, only if that is not enough, the human's oldest
-// ones, with a note on how many are missing. The first entry (the human's
-// initial request), the one that opens the current turn, and the newest one
-// always stay.
-//
-// What is left out grows in steps of reviewerTrimStep bytes, so the result
-// keeps the same beginning, and with it the reviewer's prompt cache, over many
-// calls.
-func boundReviewerTranscript(top []session.TopLevelEntry) []session.TopLevelEntry {
-	total := 0
-	for _, entry := range top {
-		total += len(entry.Text)
-	}
-	if total <= maxReviewerTranscriptBytes {
-		return top
-	}
-
-	const budget = maxReviewerTranscriptBytes - reviewerNoteBytes
-	kept := slices.Clone(top)
-	total = 0
-	for i := range kept {
-		// The three entries that always stay fit the budget together.
-		limit := budget / 4
-		if i == 0 {
-			limit = budget / 2
-		}
-		kept[i] = trimReviewerEntry(kept[i], limit)
-		total += len(kept[i].Text)
-	}
-	newest := len(kept) - 1
-	opening := newest
-	for opening > 0 && kept[opening-1].TurnID == kept[newest].TurnID {
-		opening--
-	}
-
-	over := total - budget
-	omitted := make(map[session.Role]int)
-	leaveOut := make([]bool, len(kept))
-	for _, role := range []session.Role{session.RoleAssistant, session.RoleUser} {
-		if over <= 0 {
-			break
-		}
-		goal := (over + reviewerTrimStep - 1) / reviewerTrimStep * reviewerTrimStep
-		for i, entry := range kept {
-			if goal <= 0 {
-				break
-			}
-			if i == 0 || i == opening || i == newest || entry.Role != role || entry.Via == session.ViaHarnessNote {
-				continue
-			}
-			leaveOut[i] = true
-			omitted[role]++
-			goal -= len(entry.Text)
-			over -= len(entry.Text)
-		}
-	}
-	if len(omitted) == 0 {
-		return kept
-	}
-	out := make([]session.TopLevelEntry, 0, len(kept)+1)
-	for i, entry := range kept {
-		if !leaveOut[i] {
-			out = append(out, entry)
-		}
-		if i == 0 {
-			out = append(out, session.TopLevelEntry{
-				Role: session.RoleUser,
-				Via:  session.ViaHarnessNote,
-				Text: fmt.Sprintf("To fit the review budget, %d of the agent's messages and %d of the human's messages were left out of the conversation that follows, oldest first.", omitted[session.RoleAssistant], omitted[session.RoleUser]),
-			})
-		}
-	}
-	return out
-}
-
 func (e *Engine) gateWithReviewer(ctx context.Context, turnID int, prop reviewer.Proposal) gateResult {
 	e.setPhase("reviewing " + prop.ToolName)
-	top := boundReviewerTranscript(e.cfg.Store.TopLevelTranscript())
-
 	revStart := time.Now()
-	dec, err := e.cfg.Reviewer.Review(ctx, top, prop)
+	dec, err := e.cfg.Reviewer.Review(ctx, e.cfg.Store.TopLevelTranscript(), prop)
 	if err != nil {
 		e.recordReviewerUsage(dec.Usage, time.Since(revStart))
 		if ctx.Err() != nil {
