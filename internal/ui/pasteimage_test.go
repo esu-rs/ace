@@ -115,3 +115,64 @@ func TestPasteIntoTheComposer(t *testing.T) {
 		a.mu.Unlock()
 	}
 }
+
+// A message sent right after pasting an image takes the image along, however
+// long that takes to load.
+func TestSendRightAfterPasteWaitsForTheImage(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		err        error // of reading the image
+		enterAgain bool  // before the image is loaded
+		sent       int   // messages
+		attached   int   // images in the message
+		text       string
+	}{
+		{name: "loaded", sent: 1, attached: 1},
+		{name: "failed", err: errors.New("no luck"), text: "look at this"},
+		{name: "sent anyway", enterAgain: true, sent: 1},
+	} {
+		a := newTestEnv(t, noopClient{}).app
+		var h paneHarness
+		frame := func() { h.render(image.Pt(1380, 860), a.layoutRoot) }
+		press := func(name key.Name, mods key.Modifiers) {
+			h.router.Queue(key.Event{Name: name, Modifiers: mods, State: key.Press}, key.Event{Name: name, Modifiers: mods, State: key.Release})
+			frame()
+		}
+		messages := make(chan []session.ContentPart, 2)
+		a.submitUserInput = func(_ string, parts []session.ContentPart) error {
+			messages <- parts
+			return nil
+		}
+		load := make(chan struct{})
+		a.clipboardImage = func(*app.Window) func() ([]byte, error) {
+			return func() ([]byte, error) { <-load; return testPNG(t), tc.err }
+		}
+		a.composer.SetText("look at this")
+		frame()
+		h.router.Source().Execute(key.FocusCmd{Tag: &a.composer})
+		frame()
+
+		press("V", key.ModShortcut)
+		press(key.NameReturn, 0)
+		if len(messages) != 0 || a.submitting {
+			t.Errorf("%s: sent before the image was loaded", tc.name)
+		}
+		if tc.enterAgain {
+			press(key.NameReturn, 0)
+			waitForUI(t, a, func() bool { return !a.submitting })
+		}
+		close(load)
+		waitForAttachments(t, a)
+		frame()
+		waitForUI(t, a, func() bool { return !a.submitting })
+
+		if len(messages) != tc.sent || a.composer.Text() != tc.text {
+			t.Fatalf("%s: sent %d messages and left %q in the composer", tc.name, len(messages), a.composer.Text())
+		}
+		if tc.sent > 0 {
+			if parts := <-messages; len(parts) != tc.attached {
+				t.Errorf("%s: sent %d images, want %d", tc.name, len(parts), tc.attached)
+			}
+		}
+	}
+}
