@@ -93,7 +93,7 @@ The three server tools are always on. OpenRouter runs them in the middle of a mo
 ### Prerequisites
 - **Go 1.26.12+** (Go 1.21 and later downloads it by itself if yours is older, unless `GOTOOLCHAIN=local` is set)
 - **Windows:** Pure Go (`CGO_ENABLED=0` works natively—no C compiler required).
-- **macOS:** Xcode Command Line Tools (`xcode-select --install`) for Gio's Cocoa/Metal bindings (note: the native GUI file picker is not yet implemented on macOS; attach images via drag-and-drop).
+- **macOS:** Xcode Command Line Tools (`xcode-select --install`) for Gio's Cocoa/Metal bindings.
 - **Linux:** `gcc`, `pkg-config`, and Wayland/X11/EGL/Vulkan development headers (per [Gio's Linux install guide](https://gioui.org/doc/install)).
 
 > [!NOTE]
