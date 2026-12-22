@@ -841,7 +841,7 @@ func RunAutoOrManual(
 		if u == (provider.Usage{}) {
 			return
 		}
-		totalUsage = addProviderUsage(totalUsage, u)
+		totalUsage = totalUsage.Add(u)
 		if opts.OnUsage != nil {
 			opts.OnUsage(u)
 		}
@@ -1283,18 +1283,6 @@ func runModelFreeFallback(
 	return Outcome{TotalUsage: *totalUsage}, fmt.Errorf("model-free compaction failed (%s): %s", cause, strings.Join(failures, "; "))
 }
 
-func addProviderUsage(a, b provider.Usage) provider.Usage {
-	return provider.Usage{
-		InputTokens:      a.InputTokens + b.InputTokens,
-		CachedTokens:     a.CachedTokens + b.CachedTokens,
-		CacheWriteTokens: a.CacheWriteTokens + b.CacheWriteTokens,
-		OutputTokens:     a.OutputTokens + b.OutputTokens,
-		ReasoningTokens:  a.ReasoningTokens + b.ReasoningTokens,
-		TotalTokens:      a.TotalTokens + b.TotalTokens,
-		CostUSD:          a.CostUSD + b.CostUSD,
-	}
-}
-
 // errIncomplete reports a compaction response that ended early, for example at
 // the output limit or because the provider's content filter blocked it.
 var errIncomplete = errors.New("compaction response ended incomplete")
@@ -1369,7 +1357,7 @@ func callPlan(ctx context.Context, client provider.Client, opts Options, input [
 	if isBadRequest(err) {
 		// Ask for plain JSON, without any tools, in case the tools are at fault.
 		text, usage2, err2 := callStructuredCompaction(ctx, client, opts.Model, opts.Effort, input, nil, nil, schema, onStream)
-		return compactionReply{text: text}, addProviderUsage(usage, usage2), err2
+		return compactionReply{text: text}, usage.Add(usage2), err2
 	}
 	return reply, usage, err
 }
@@ -1409,7 +1397,7 @@ func callStructuredCompaction(
 		}
 		req.DisableTools = true
 		reply, usage2, err := streamCompaction(ctx, client, req, onStream)
-		return reply.text, addProviderUsage(usage, usage2), err
+		return reply.text, usage.Add(usage2), err
 	}
 	req.DisableTools = true
 	reply, usage, err := streamCompaction(ctx, client, req, onStream)

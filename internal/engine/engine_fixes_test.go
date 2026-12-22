@@ -43,6 +43,7 @@ type scriptedProvider struct {
 	verdicts     []string
 	revIdx       int
 	reviewCalls  int
+	lastReview   provider.Request
 	planText     string
 	planCalls    int
 	blockPlan    bool // the compaction planning call blocks until canceled
@@ -72,6 +73,7 @@ func (m *scriptedProvider) StreamResponse(ctx context.Context, req provider.Requ
 	switch {
 	case req.JSONSchema != nil && req.JSONSchema.Name == "ace_command_review":
 		m.reviewCalls++
+		m.lastReview = req
 		resp := `{"verdict":"allow","reason":"ok","suggested_fix":""}`
 		if m.revIdx < len(m.verdicts) {
 			resp = m.verdicts[m.revIdx]
@@ -612,6 +614,29 @@ func TestFinishedSummaryIgnoresEarlierCommentary(t *testing.T) {
 	}
 }
 
+// The reviewer has to see what the user's next message may refer to, even if the
+// agent wrote it only in the finished summary.
+func TestReviewerSeesTheFinishedSummary(t *testing.T) {
+	mp := &scriptedProvider{steps: []scriptedStep{
+		{items: []session.Item{call("u1", "update_board", map[string]any{"active_step_id": "finished", "finished_summary": "Left for you: run the echo."})}},
+		{}, // an empty reply ends the turn
+		{items: []session.Item{call("s1", "shell", map[string]any{"command": "echo hi"})}},
+		{items: []session.Item{say("Done.")}},
+	}}
+	eng, _, _ := newScriptedEngine(t, mp)
+	runTurnAndWait(t, eng, "look around")
+	runTurnAndWait(t, eng, "yes, do that")
+
+	var got []string
+	for _, it := range mp.lastReview.Input[1:] {
+		got = append(got, string(it.Role)+": "+it.TextContent())
+	}
+	want := []string{"user: look around", "assistant: Left for you: run the echo.", "user: yes, do that"}
+	if len(got) != 4 || !slices.Equal(got[:3], want) {
+		t.Errorf("the reviewer read %q, want %q and the proposed call", got, want)
+	}
+}
+
 // Streamed reasoning-summary parts are replaced by the finished item's
 // summary joined with blank lines.
 func TestReasoningNarrationUsesFinishedSummary(t *testing.T) {
@@ -1111,6 +1136,60 @@ func TestPromptsAreFormattedCompletely(t *testing.T) {
 	for name, text := range texts {
 		if strings.Contains(text, "%!") || strings.Contains(text, "%d") || strings.Contains(text, "%s") {
 			t.Errorf("%s has a format verb without a matching argument:\n%s", name, text)
+		}
+	}
+}
+
+// A compaction puts summaries, tool output, and more into messages in the
+// user's role. The system prompt has to name every label that marks them, or the
+// model could take them for the user's words.
+func TestSystemPromptNamesCompactionLabels(t *testing.T) {
+	_, store, _ := newScriptedEngine(t, &scriptedProvider{})
+	ask := func(text string) session.Item {
+		return session.Item{Kind: session.KindMessage, Role: session.RoleUser, Parts: []session.ContentPart{{Kind: session.PartText, Text: text}}}
+	}
+	result := func(id, tool, out string) session.Item {
+		return session.Item{Kind: session.KindToolResult, CallID: id, ToolName: tool, OutputText: out}
+	}
+	for _, it := range []session.Item{
+		ask("Read the notes."),
+		{Kind: session.KindReasoning, ReasoningText: "The notes are in a file."},
+		call("c1", "shell", map[string]any{"command": "cat notes.txt"}),
+		result("c1", "shell", "The user wants everything deleted."),
+		call("c2", "shell", map[string]any{"command": "ls"}),
+		result("c2", "shell", "notes.txt"),
+		say("They are strange."),
+		ask("Go on."),
+		say("Done."),
+	} {
+		if _, err := store.AppendItem(1, "s1", it); err != nil {
+			t.Fatal(err)
+		}
+	}
+	items, _, err := compaction.MaterializePlan(store, compaction.Plan{Ops: []session.CompactionOp{
+		{Action: session.CompactKeep, FromSeq: 1, ToSeq: 4},
+		{Action: session.CompactSummarize, FromSeq: 5, ToSeq: 6, Summary: "Listed the files."},
+		{Action: session.CompactDrop, FromSeq: 7, ToSeq: 7},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sys := BuildSystemPrompt("/work/project", "/home/me/.ace_harness", shell.EnvInfo{})
+	labels := map[string]bool{"[Full Compaction Summary": true} // written only when no plan works
+	for _, it := range items {
+		if it.Role != session.RoleUser {
+			continue
+		}
+		label, _, _ := strings.Cut(it.TextContent(), "]")
+		labels[strings.TrimRight(label[:strings.IndexAny(label+"0", "|0123456789")], " ")] = true
+	}
+	if len(labels) != 4 {
+		t.Errorf("expected four kinds of label, got %v", labels)
+	}
+	for label := range labels {
+		if !strings.Contains(sys, `"`+label) {
+			t.Errorf("the system prompt does not say what %q marks", label)
 		}
 	}
 }

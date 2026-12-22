@@ -57,7 +57,7 @@ jobs:
           goos=$(go env GOOS)
           goarch=$(go env GOARCH)
           out="$RUNNER_TEMP/ace"
-          go build -trimpath -o "$out" ./cmd/ace
+          go build -trimpath -ldflags='-s -w' -o "$out" ./cmd/ace
           echo "artifact_name=ace-${goos}-${goarch}" >> "$GITHUB_OUTPUT"
           echo "artifact_path=$out" >> "$GITHUB_OUTPUT"
 
@@ -74,7 +74,7 @@ jobs:
           $goarch = (go env GOARCH).Trim()
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $out = Join-Path $env:RUNNER_TEMP 'ace.exe'
-          go build -trimpath -o $out ./cmd/ace
+          go build -trimpath '-ldflags=-s -w' -o $out ./cmd/ace
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           "artifact_name=ace-$goos-$goarch" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8NoBOM -Append
           "artifact_path=$out" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8NoBOM -Append

@@ -347,6 +347,67 @@ func TestReviewerNeutralizesMultiLineSpoofingInViaEntriesAndUnicodeLineBreaks(t 
 	}
 }
 
+// cutOffProvider answers its first cutOffs requests with a response that ran
+// into the output limit, and the later ones with a verdict. On request cancelAt
+// it calls cancel, as if the human stopped the agent at that moment.
+type cutOffProvider struct {
+	fakeProvider
+	cutOffs, requests int
+	cancelAt          int
+	cancel            context.CancelFunc
+}
+
+func (p *cutOffProvider) StreamResponse(ctx context.Context, req provider.Request) (<-chan provider.StreamEvent, error) {
+	p.requests++
+	if p.requests == p.cancelAt {
+		p.cancel()
+	}
+	p.incomplete, p.incompleteReason = p.requests <= p.cutOffs, "max_output_tokens"
+	return p.fakeProvider.StreamResponse(ctx, req)
+}
+
+// A model that runs away is cut off and asked once more, and what both tries
+// cost is counted.
+func TestReviewerAsksOnceMoreAfterTheOutputLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		cutOffs, cancelAt     int
+		wantRequests          int
+		wantVerdict           Verdict
+		wantCanceled          bool
+		wantReason            string
+		wantOutputTokensSpent int
+	}{
+		{name: "no cutoff", wantRequests: 1, wantVerdict: VerdictAllow, wantOutputTokensSpent: 20},
+		{name: "one cutoff", cutOffs: 1, wantRequests: 2, wantVerdict: VerdictAllow, wantOutputTokensSpent: 40},
+		{name: "two cutoffs", cutOffs: 2, wantRequests: 2, wantVerdict: VerdictAskHuman, wantReason: "output limit without a verdict, twice in a row", wantOutputTokensSpent: 40},
+		{name: "stopped during the first try", cutOffs: 1, cancelAt: 1, wantRequests: 1, wantCanceled: true, wantOutputTokensSpent: 20},
+		{name: "stopped during the second try", cutOffs: 1, cancelAt: 2, wantRequests: 2, wantCanceled: true, wantOutputTokensSpent: 40},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			// Even a verdict that looks complete doesn't count if it was cut off.
+			p := &cutOffProvider{cutOffs: tc.cutOffs, cancelAt: tc.cancelAt, cancel: cancel}
+			p.resp = `{"verdict":"allow","reason":"ok","suggested_fix":""}`
+			rev := New(p, "reviewer/model", "low", "/repo", "/home/u/.ace_harness", shell.EnvInfo{OS: "linux", ShellName: "bash"})
+			dec, err := rev.Review(ctx, nil, Proposal{ToolName: "shell", Command: "ls"})
+			if errors.Is(err, context.Canceled) != tc.wantCanceled || (err != nil && !tc.wantCanceled) {
+				t.Fatalf("err = %v, want canceled = %v", err, tc.wantCanceled)
+			}
+			if dec.Verdict != tc.wantVerdict || dec.FailClosed != (tc.wantReason != "") || !strings.Contains(dec.Reason, tc.wantReason) {
+				t.Errorf("decision %+v, want verdict %q and a reason with %q", dec, tc.wantVerdict, tc.wantReason)
+			}
+			if p.requests != tc.wantRequests || dec.Usage.OutputTokens != tc.wantOutputTokensSpent {
+				t.Errorf("%d requests and %d output tokens, want %d and %d", p.requests, dec.Usage.OutputTokens, tc.wantRequests, tc.wantOutputTokensSpent)
+			}
+			if p.lastReq.MaxOutputTokens != maxOutputTokens {
+				t.Errorf("request allows %d output tokens, want %d", p.lastReq.MaxOutputTokens, maxOutputTokens)
+			}
+		})
+	}
+}
+
 type noCompletedProvider struct{ delta string }
 
 func (p *noCompletedProvider) StreamResponse(ctx context.Context, req provider.Request) (<-chan provider.StreamEvent, error) {
