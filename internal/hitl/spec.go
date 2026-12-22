@@ -316,6 +316,20 @@ type QuizSpec struct {
 	Questions []QuizQuestion `json:"questions"`
 }
 
+// Blank reports whether q has nothing to show. Models that fill in every field
+// send such a quiz when they have none.
+func (q *QuizSpec) Blank() bool {
+	if strings.TrimSpace(q.Title) != "" {
+		return false
+	}
+	for _, item := range q.Questions {
+		if strings.TrimSpace(item.Prompt) != "" {
+			return false
+		}
+	}
+	return true
+}
+
 // ValidateVisualPanel checks a present_visual / decision_prompt panel before
 // it is shown and normalizes some fields in place (trimmed IDs and binds,
 // canonical graph direction, default canvas size, clamped sample counts). It

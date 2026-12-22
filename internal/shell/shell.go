@@ -528,7 +528,7 @@ func (r *Runner) Run(ctx context.Context, req Request) Result {
 	dur := time.Since(start)
 	if timedOut || canceled {
 		// The real exit status of a killed tree is platform noise (1 from
-		// TerminateJobObject on Windows, -1 for a signal on Unix).
+		// TerminateJobObject on Windows, 128 plus the signal on Unix).
 		exitCode = -1
 	}
 
@@ -694,14 +694,25 @@ func appendRollingTail(cur, chunk []byte, limit int) []byte {
 // native output decode as UTF-8 ([Console]::OutputEncoding), and makes text
 // piped INTO native commands UTF-8 without BOM ($OutputEncoding; Windows
 // PowerShell 5.1 defaults to ASCII and turns non-ASCII into '?').
+//
+// psRunScript runs the script in $__s and passes on its exit code: that of the
+// script's last statement, or the one it exits with. PowerShell holds back a
+// table for up to 300 ms to size its columns, and with it everything after it,
+// and drops all of that when an exit statement or an uncaught error ends the
+// session. So the bootstrap itself never uses exit, shows an uncaught error as
+// ordinary output, and, if the script exits, waits and writes an empty line,
+// which makes PowerShell let go of what it holds.
 const (
 	psPrelude = "$ProgressPreference='SilentlyContinue'; " +
 		"[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; " +
 		"$OutputEncoding=[System.Text.UTF8Encoding]::new($false); "
-	psRunScript = "$__t=\"`r`nif (-not `$?) { if (`$LASTEXITCODE) { exit `$LASTEXITCODE } exit 1 }\"; " +
+	psRunScript = "$global:__code=0; " +
+		"$__t=\"`r`n`$global:__code=if (`$?) { 0 } elseif (`$LASTEXITCODE) { `$LASTEXITCODE } else { 1 }\"; " +
 		"$__sb=try { [scriptblock]::Create($__s + $__t) } catch { [scriptblock]::Create($__s) }; " +
-		"& $__sb; " +
-		"if (-not $?) { if ($LASTEXITCODE) { exit $LASTEXITCODE } exit 1 }"
+		"try { & $__sb; if (-not $? -and -not $__code) { $__code=if ($LASTEXITCODE) { $LASTEXITCODE } else { 1 } }; $__done=$true } " +
+		"catch { $_; $__code=1; $__done=$true } " +
+		"finally { if (-not $__done) { Start-Sleep -Milliseconds 350; '' } }; " +
+		"if ($__code) { $host.SetShouldExit($__code) }"
 )
 
 // powerShellArgs returns the pwsh/powershell.exe arguments (and stdin payload,
@@ -817,6 +828,10 @@ var nonInteractiveOverrides = []struct{ key, value string }{
 	// OpenSSH 8.4+: never launch an askpass helper (GUI dialog) for passwords
 	// or host-key confirmation.
 	{"SSH_ASKPASS_REQUIRE", "never"},
+	// Git, which ignores SSH_ASKPASS_REQUIRE, also asks for HTTPS credentials
+	// through the helper named here, which many Linux desktops set to a GUI
+	// dialog. A helper chosen for Git itself (GIT_ASKPASS or core.askPass) stays.
+	{"SSH_ASKPASS", ""},
 }
 
 func buildNonInteractiveEnv(base []string) []string {

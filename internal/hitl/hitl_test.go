@@ -269,9 +269,9 @@ func TestExprPrecedenceEqualityValidationAndBoardAtomicity(t *testing.T) {
 
 	// Invalid FinishedQuiz must fail atomically without mutating Tasks or ActiveStepID.
 	_, err := b.ApplyUpdate(BoardUpdate{
-		Tasks:        []TaskItem{{ID: "custom-1", Title: "Custom", Status: TaskActive}},
-		ActiveStepID: "custom-1",
-		FinishedQuiz: &QuizSpec{Title: ""}, // invalid empty title
+		Tasks:        []TaskItem{{ID: "custom-1", Title: "Custom", Status: TaskDone}},
+		ActiveStepID: FinishedStepID,
+		FinishedQuiz: &QuizSpec{Title: "Check"}, // no questions
 	})
 	if err == nil {
 		t.Fatal("expected invalid FinishedQuiz to fail ApplyUpdate")

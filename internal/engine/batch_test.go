@@ -86,7 +86,7 @@ func TestCutOffEmptyReplyIsNotRetried(t *testing.T) {
 		{Type: provider.EventReasoningDelta, Delta: "Thinking"},
 		{Type: provider.EventIncomplete, IncompleteReason: "max_output_tokens", Usage: &provider.Usage{InputTokens: 100}},
 	}}}
-	eng := newServerToolEngine(t, p, nil)
+	eng := newServerToolEngine(t, p)
 	runTurnAndWait(t, eng, "question")
 	if len(p.mainReqs) != 1 || !strings.Contains(boardNotices(eng), "cut off (max_output_tokens)") {
 		t.Fatalf("expected one request and the cut-off notice, got %d and %q", len(p.mainReqs), boardNotices(eng))

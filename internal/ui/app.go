@@ -80,9 +80,9 @@ const (
 
 // toolCardKey identifies one tool card across frames. A card with a call seq
 // (the seq of its tool_call record, unique within the session) is keyed by it
-// alone, so its state survives the step's items being renumbered. Older cards
-// without one are keyed by turn, step, step-scoped Order, and call ID, since
-// call IDs alone can repeat across turns.
+// alone, so its state survives the step's items being renumbered. Server-tool
+// cards, which get their seq late, are keyed by turn, step, step-scoped Order,
+// and call ID, since call IDs alone can repeat across turns.
 type toolCardKey struct {
 	callSeq int64
 	turn    int
@@ -110,7 +110,7 @@ func (k toolCardKey) String() string {
 
 // narrationKey identifies one narration block across frames by its step and
 // step-scoped chronological Order, which (unlike its slice index) does not
-// change when entries are inserted before it. Legacy entries without an Order
+// change when entries are inserted before it. Entries without an Order
 // fall back to their slice index.
 type narrationKey struct {
 	turn  int
@@ -275,6 +275,7 @@ type App struct {
 	attachChipsList widget.List
 	composer        widget.Editor
 	composerPad     gesture.Click // the padding around the composer's text
+	composerShown   bool          // the composer has been drawn, and so focused, once
 	submitting      bool          // a submitComposer send is in flight
 	submitWaiting   bool          // a send waits for the attachments being loaded
 	attachBtn       widget.Clickable
@@ -2977,6 +2978,11 @@ func (a *App) layoutComposer(gtx layout.Context, tel engine.Telemetry) layout.Di
 	// Handle every input before snapshotting state so the outcome of this
 	// frame's actions, such as "Sending…" after an Enter submit, is drawn in
 	// this same frame.
+	if !a.composerShown {
+		// The user can type right after starting ace.
+		a.composerShown = true
+		gtx.Execute(key.FocusCmd{Tag: &a.composer})
+	}
 	if a.attachBtn.Clicked(gtx) {
 		a.toggleAttachmentPicker()
 	}
@@ -3678,31 +3684,39 @@ func (a *App) layoutBottomBar(gtx layout.Context, tel engine.Telemetry, hasHisto
 		}),
 		layout.Stacked(func(gtx layout.Context) layout.Dimensions {
 			return layout.Inset{Top: unit.Dp(8), Bottom: unit.Dp(8), Left: unit.Dp(14), Right: unit.Dp(14)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				status := func(gtx layout.Context) layout.Dimensions {
+					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return drawOutlinedPill(gtx, a.th, "ZDR", uiPalette.Good, uiPalette.GoodBg, uiPalette.GoodEdge)
+						}),
+						layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return drawOutlinedPill(gtx, a.th, pqcLabel, pqcFg, pqcBg, pqcEdge)
+						}),
+						layout.Rigid(layout.Spacer{Width: unit.Dp(12)}.Layout),
+						layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+							lbl := material.Caption(a.th, modelsText)
+							lbl.Font.Typeface = fonts.MonoTypeface
+							lbl.TextSize = unit.Sp(13)
+							lbl.Color = uiPalette.Text
+							lbl.MaxLines = 1
+							return lbl.Layout(gtx)
+						}),
+						layout.Rigid(layout.Spacer{Width: unit.Dp(12)}.Layout),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							lbl := material.Caption(a.th, fmt.Sprintf("%s  •  %s  •  %s  •  %s  •  %s", tpsText, ctxText, costText, modelTime, wallTime))
+							lbl.Font.Typeface = fonts.MonoTypeface
+							lbl.TextSize = unit.Sp(13)
+							lbl.Color = uiPalette.TextMuted
+							lbl.MaxLines = 2
+							return lbl.Layout(gtx)
+						}),
+					)
+				}
+				// The button gets its width before the status does, so a narrow
+				// window can't squeeze it out.
 				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return drawOutlinedPill(gtx, a.th, "ZDR", uiPalette.Good, uiPalette.GoodBg, uiPalette.GoodEdge)
-					}),
-					layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
-					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return drawOutlinedPill(gtx, a.th, pqcLabel, pqcFg, pqcBg, pqcEdge)
-					}),
-					layout.Rigid(layout.Spacer{Width: unit.Dp(12)}.Layout),
-					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-						lbl := material.Caption(a.th, modelsText)
-						lbl.Font.Typeface = fonts.MonoTypeface
-						lbl.TextSize = unit.Sp(13)
-						lbl.Color = uiPalette.Text
-						lbl.MaxLines = 1
-						return lbl.Layout(gtx)
-					}),
-					layout.Rigid(layout.Spacer{Width: unit.Dp(12)}.Layout),
-					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						lbl := material.Caption(a.th, fmt.Sprintf("%s  •  %s  •  %s  •  %s  •  %s", tpsText, ctxText, costText, modelTime, wallTime))
-						lbl.Font.Typeface = fonts.MonoTypeface
-						lbl.TextSize = unit.Sp(13)
-						lbl.Color = uiPalette.TextMuted
-						return lbl.Layout(gtx)
-					}),
+					layout.Flexed(1, status),
 					layout.Rigid(layout.Spacer{Width: unit.Dp(10)}.Layout),
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 						if tel.Busy {

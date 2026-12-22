@@ -116,16 +116,13 @@ func TestStoreValidatesAndReplaysServerToolItems(t *testing.T) {
 		}
 	}
 
-	reopened, warnings, err := Open(store.Dir())
-	if err != nil || warnings != 0 {
-		t.Fatalf("reopen: warnings=%d err=%v", warnings, err)
-	}
-	active := reopened.ActiveContext("sys")
+	replayed := replayLog(t, store)
+	active := replayed.ActiveContext("sys")
 	if len(active) != 5 || active[2].Kind != KindServerTool || string(active[2].RawItem) != searchRaw || active[3].CallID != "st_f" {
 		t.Fatalf("server tool items did not survive the round trip: %+v", active)
 	}
 
-	manifest := reopened.BuildActiveManifest()
+	manifest := replayed.BuildActiveManifest()
 	if len(manifest) != 4 || !strings.HasPrefix(manifest[1].Preview, "openrouter:web_search search: go 1.26") || manifest[2].Bytes == 0 {
 		t.Fatalf("unexpected manifest: %+v", manifest)
 	}

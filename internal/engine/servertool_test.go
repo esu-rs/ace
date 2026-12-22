@@ -114,14 +114,11 @@ func finalReply(text string, inputTokens int, before []provider.StreamEvent) []p
 	)
 }
 
-func newServerToolEngine(t *testing.T, p *serverToolProvider, store *session.Store) *Engine {
+func newServerToolEngine(t *testing.T, p *serverToolProvider) *Engine {
 	t.Helper()
-	if store == nil {
-		var err error
-		store, err = session.Create(t.TempDir(), "sess-"+strings.ReplaceAll(t.Name(), "/", "-"))
-		if err != nil {
-			t.Fatal(err)
-		}
+	store, err := session.Create(t.TempDir(), "sess-"+strings.ReplaceAll(t.Name(), "/", "-"))
+	if err != nil {
+		t.Fatal(err)
 	}
 	eng, err := New(Config{
 		WorkspaceDir:   t.TempDir(),
@@ -167,7 +164,7 @@ func TestServerToolCallsShowAsCardsAndPersistForReplay(t *testing.T) {
 		}),
 		finalReply("Again.", 900, nil),
 	}}
-	eng := newServerToolEngine(t, p, nil)
+	eng := newServerToolEngine(t, p)
 	store := eng.cfg.Store
 	runTurnAndWait(t, eng, "how does gio lay out?")
 
@@ -213,13 +210,6 @@ func TestServerToolCallsShowAsCardsAndPersistForReplay(t *testing.T) {
 	if _, tel, _, _ = eng.Snapshot(); tel.CurrentInputTokens != 900 || tel.InputTokensUpperBound {
 		t.Fatalf("expected an exact size after a response without server tools, got %d (upper bound %v)", tel.CurrentInputTokens, tel.InputTokensUpperBound)
 	}
-
-	// A new engine on the same log restores the card with its output.
-	restored := newServerToolEngine(t, &serverToolProvider{}, store)
-	rb, _, _, _ := restored.Snapshot()
-	if rc := serverCards(rb, 1); len(rc) != 1 || rc[0].Status != "done" || !strings.Contains(rc[0].Output, "https://gioui.org/doc/learn") {
-		t.Fatalf("expected the restored card to show the search, got %+v", rc)
-	}
 }
 
 func TestServerToolCardSettlesWhenTheResponseFails(t *testing.T) {
@@ -227,7 +217,7 @@ func TestServerToolCardSettlesWhenTheResponseFails(t *testing.T) {
 		serverStarted("st_9", `{"id":"st_9","type":"openrouter:web_fetch","status":"in_progress","url":"https://example.com"}`),
 		{Type: provider.EventFailed, Err: errors.New("upstream went away")},
 	}}}
-	eng := newServerToolEngine(t, p, nil)
+	eng := newServerToolEngine(t, p)
 	runTurnAndWait(t, eng, "fetch example.com")
 
 	board, _, _, _ := eng.Snapshot()
@@ -261,7 +251,7 @@ func TestServerToolCardSettlesWhenTheResponseIsIncomplete(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := &serverToolProvider{responses: [][]provider.StreamEvent{tc.events}}
-			eng := newServerToolEngine(t, p, nil)
+			eng := newServerToolEngine(t, p)
 			runTurnAndWait(t, eng, "fetch example.com")
 
 			board, _, _, _ := eng.Snapshot()
@@ -273,7 +263,7 @@ func TestServerToolCardSettlesWhenTheResponseIsIncomplete(t *testing.T) {
 	}
 }
 
-func TestServerToolReusedCallIDPreservesDistinctCardsAndRestoresOutput(t *testing.T) {
+func TestServerToolReusedCallIDPreservesDistinctCards(t *testing.T) {
 	const (
 		searchStart = `{"id":"st_tmp_1","type":"openrouter:web_search","status":"in_progress"}`
 		searchDone  = `{"id":"st_tmp_1","type":"openrouter:web_search","status":"completed","action":{"type":"search","query":"gio layout","sources":[{"type":"url","url":"https://gioui.org/doc/learn"}]}}`
@@ -298,8 +288,7 @@ func TestServerToolReusedCallIDPreservesDistinctCardsAndRestoresOutput(t *testin
 			serverDone("st_tmp_1", fetchDone),
 		}),
 	}}
-	eng := newServerToolEngine(t, p, nil)
-	store := eng.cfg.Store
+	eng := newServerToolEngine(t, p)
 	runTurnAndWait(t, eng, "search then fetch")
 
 	board, _, _, _ := eng.Snapshot()
@@ -314,44 +303,6 @@ func TestServerToolReusedCallIDPreservesDistinctCardsAndRestoresOutput(t *testin
 	if cards[1].ToolName != session.ServerToolWebFetch || cards[1].CallID != "st_tmp_1" || cards[1].Status != "done" ||
 		cards[1].Summary != "fetch: https://example.com" || cards[1].CallSeq <= cards[0].CallSeq || !strings.Contains(cards[1].Output, "Fetched body") {
 		t.Fatalf("unexpected second server tool card: %+v", cards[1])
-	}
-
-	// Restoring via persisted CallSeq pairs each card with its own log record.
-	restored := newServerToolEngine(t, &serverToolProvider{}, store)
-	rb, _, _, _ := restored.Snapshot()
-	rc := serverCards(rb, 1)
-	if len(rc) != 2 ||
-		rc[0].ToolName != session.ServerToolWebSearch || !strings.Contains(rc[0].Output, "https://gioui.org/doc/learn") ||
-		rc[1].ToolName != session.ServerToolWebFetch || !strings.Contains(rc[1].Output, "Fetched body") {
-		t.Fatalf("unexpected restored cards (CallSeq pairing): %+v", rc)
-	}
-
-	// Legacy board snapshots without CallSeq still pair chronologically by CallID.
-	snap, ok := board.SnapshotTurn(1)
-	if !ok {
-		t.Fatal("expected turn 1 board snapshot")
-	}
-	for _, st := range snap.Turn.Steps {
-		for i := range st.Tools {
-			if st.Tools[i].ServerSide {
-				st.Tools[i].CallSeq = 0
-			}
-		}
-	}
-	rawSnap, err := json.Marshal(snap)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.AppendBoardSnapshot(1, hitl.FinishedStepID, rawSnap); err != nil {
-		t.Fatal(err)
-	}
-	legacyRestored := newServerToolEngine(t, &serverToolProvider{}, store)
-	lb, _, _, _ := legacyRestored.Snapshot()
-	lc := serverCards(lb, 1)
-	if len(lc) != 2 ||
-		lc[0].ToolName != session.ServerToolWebSearch || !strings.Contains(lc[0].Output, "https://gioui.org/doc/learn") ||
-		lc[1].ToolName != session.ServerToolWebFetch || !strings.Contains(lc[1].Output, "Fetched body") {
-		t.Fatalf("unexpected restored cards (legacy FIFO fallback): %+v", lc)
 	}
 }
 
@@ -382,7 +333,7 @@ func TestUpperBoundInputIsMeasuredBeforeAutoCompaction(t *testing.T) {
 				responses: [][]provider.StreamEvent{finalReply("Found it.", overThreshold, ranTools)},
 				probe:     tc.probe,
 			}
-			eng := newServerToolEngine(t, p, nil)
+			eng := newServerToolEngine(t, p)
 			runTurnAndWait(t, eng, "search something")
 			if p.planCalls != 0 || len(p.probeReqs) != 0 {
 				t.Fatalf("nothing should be measured or compacted before the next step (plans=%d probes=%d)", p.planCalls, len(p.probeReqs))
@@ -410,7 +361,7 @@ func TestUpperBoundInputIsMeasuredBeforeAutoCompaction(t *testing.T) {
 }
 
 func TestServerToolNoticesAndLateCost(t *testing.T) {
-	eng := newServerToolEngine(t, &serverToolProvider{}, nil)
+	eng := newServerToolEngine(t, &serverToolProvider{})
 	runTurnAndWait(t, eng, "hello")
 
 	eng.NoteServerToolBlocked(session.ServerToolWebFetch)

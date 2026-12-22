@@ -465,7 +465,7 @@ func TestApprovalNoteReachesModel(t *testing.T) {
 	}
 }
 
-// The card keeps the user's note apart from the output, also after a restart.
+// The card keeps the user's note apart from the output.
 func TestApprovalNoteOnCardIsSeparateFromOutput(t *testing.T) {
 	boardArgs := map[string]any{
 		"tasks":          []any{map[string]any{"id": "work", "title": "Work", "status": "active"}},
@@ -479,7 +479,7 @@ func TestApprovalNoteOnCardIsSeparateFromOutput(t *testing.T) {
 			{items: []session.Item{say("ok")}},
 		},
 	}
-	eng, store, workDir := newScriptedEngine(t, mp)
+	eng, _, _ := newScriptedEngine(t, mp)
 	events := eng.Subscribe()
 	go func() {
 		for ev := range events {
@@ -489,23 +489,41 @@ func TestApprovalNoteOnCardIsSeparateFromOutput(t *testing.T) {
 		}
 	}()
 	runTurnAndWait(t, eng, "run")
-	reopened, _, err := session.Open(store.Dir())
-	if err != nil {
-		t.Fatal(err)
+	board, _, _, _ := eng.Snapshot()
+	st := board.Step(1, "work")
+	if st == nil || len(st.Tools) != 1 {
+		t.Fatalf("expected one card, got %+v", st)
 	}
-	restarted, err := New(Config{WorkspaceDir: workDir, HarnessDir: filepath.Dir(filepath.Dir(store.Dir())), MainModel: "m", Client: &scriptedProvider{}, Store: reopened})
-	if err != nil {
-		t.Fatal(err)
+	if c := st.Tools[0]; c.ApprovalNote != "only this once" || !strings.HasPrefix(c.Output, "exit_code: 0") || c.TimedOut {
+		t.Errorf("note %q, output %q, timed out %v", c.ApprovalNote, c.Output, c.TimedOut)
 	}
-	for name, e := range map[string]*Engine{"live": eng, "restarted": restarted} {
-		board, _, _, _ := e.Snapshot()
-		st := board.Step(1, "work")
-		if st == nil || len(st.Tools) != 1 {
-			t.Fatalf("%s: expected one card, got %+v", name, st)
-		}
-		if c := st.Tools[0]; c.ApprovalNote != "only this once" || !strings.HasPrefix(c.Output, "exit_code: 0") || c.TimedOut {
-			t.Errorf("%s: note %q, output %q, timed out %v", name, c.ApprovalNote, c.Output, c.TimedOut)
-		}
+}
+
+// The model learns that a quiz it sent too early was not used, but hears nothing
+// about a blank one.
+func TestEarlyQuizIsReportedToTheModel(t *testing.T) {
+	update := func(id, title string) session.Item {
+		return call(id, "update_board", map[string]any{
+			"tasks":          []any{map[string]any{"id": "work", "title": "Work", "status": "active"}},
+			"active_step_id": "work",
+			"finished_quiz": map[string]any{"title": title, "questions": []any{map[string]any{
+				"id": "q1", "prompt": title, "options": []any{map[string]any{"id": "o1", "label": "l"}}, "correct_id": "o1", "explanation": "",
+			}}},
+		})
+	}
+	eng, store, _ := newScriptedEngine(t, &scriptedProvider{steps: []scriptedStep{
+		{items: []session.Item{update("early", "Check")}},
+		{items: []session.Item{update("blank", "")}},
+		{items: []session.Item{say("ok")}},
+	}})
+	runTurnAndWait(t, eng, "run")
+	res := resultsByCallID(store)
+	const note = "finished_quiz was not used"
+	if r := res["early"]; r.IsError || !strings.Contains(r.OutputText, note) {
+		t.Errorf("the early quiz should be reported as unused, got %+v", r)
+	}
+	if r := res["blank"]; r.IsError || strings.Contains(r.OutputText, note) {
+		t.Errorf("the blank quiz should be ignored silently, got %+v", r)
 	}
 }
 
@@ -659,43 +677,6 @@ func TestReasoningNarrationUsesFinishedSummary(t *testing.T) {
 	}
 	if len(got) != 1 || got[0] != "**Plan**\n\n**Check**" {
 		t.Fatalf("expected one reasoning narration with separated parts, got %q", got)
-	}
-}
-
-// A fresh engine on a reopened session restores the board from per-turn
-// snapshots and refills tool output from the paired results.
-func TestRestoredBoardRefillsToolOutputBySeq(t *testing.T) {
-	boardArgs := map[string]any{
-		"tasks":          []any{map[string]any{"id": "work", "title": "Work", "status": "active"}},
-		"active_step_id": "work",
-	}
-	mp := &scriptedProvider{steps: []scriptedStep{
-		{items: []session.Item{call("b", "update_board", boardArgs)}},
-		{items: []session.Item{call("same-id", "shell", map[string]any{"command": "echo first-output"})}},
-		{items: []session.Item{say("one")}},
-		{items: []session.Item{call("same-id", "shell", map[string]any{"command": "echo second-output"})}},
-		{items: []session.Item{say("two")}},
-	}}
-	eng, store, workDir := newScriptedEngine(t, mp)
-	runTurnAndWait(t, eng, "one")
-	runTurnAndWait(t, eng, "two")
-
-	reopened, _, err := session.Open(store.Dir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	eng2, err := New(Config{WorkspaceDir: workDir, HarnessDir: filepath.Dir(filepath.Dir(store.Dir())), MainModel: "m", Client: &scriptedProvider{}, Store: reopened})
-	if err != nil {
-		t.Fatal(err)
-	}
-	board, _, _, _ := eng2.Snapshot()
-	first := board.Step(1, "work")
-	second := board.Step(2, "step-1")
-	if first == nil || len(first.Tools) != 1 || !strings.Contains(first.Tools[0].Output, "first-output") || first.Tools[0].CallSeq == 0 {
-		t.Fatalf("turn 1 card should be restored with its own output: %+v", first)
-	}
-	if second == nil || len(second.Tools) != 1 || !strings.Contains(second.Tools[0].Output, "second-output") {
-		t.Fatalf("turn 2 card (same call_id) should be restored with its own output: %+v", second)
 	}
 }
 

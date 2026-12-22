@@ -1,7 +1,6 @@
 package hitl
 
 import (
-	"encoding/json"
 	"fmt"
 	"strings"
 )
@@ -305,6 +304,12 @@ type BoardUpdate struct {
 	FinishedQuiz    *QuizSpec        `json:"finished_quiz,omitempty"`
 }
 
+// Finishes reports whether u, which leaves the step activeID active, ends the
+// task: it moves to Finished, or it brings the final summary.
+func (u BoardUpdate) Finishes(activeID string) bool {
+	return activeID == FinishedStepID || strings.TrimSpace(u.FinishedSummary) != ""
+}
+
 // Board manages the complete multi-turn Left/Middle/Right state and time-travel snapshots.
 type Board struct {
 	Turns        []*TurnBoard     `json:"turns"`
@@ -396,10 +401,28 @@ func (b *Board) ActiveStep() *StepSnapshot {
 // ApplyUpdate applies an update_board tool call to the active turn, enforcing
 // that the Finished terminator always sits at the bottom and snapshotting the
 // Right pane across step transitions.
+//
+// It ignores a finished_quiz that is blank, or that comes before the end of the
+// task (see BoardUpdate.Finishes). Rejecting those made models invent a quiz
+// just to get their update through, and the user then saw it.
 func (b *Board) ApplyUpdate(upd BoardUpdate) (stepFlipped bool, err error) {
 	tb := b.CurrentTurn()
 	if tb == nil {
 		return false, fmt.Errorf("no active turn to update")
+	}
+
+	if quiz := upd.FinishedQuiz; quiz != nil {
+		upd.FinishedQuiz = nil
+		if !quiz.Blank() {
+			// The step that ends up active depends on the whole update.
+			probe := b.CloneShared(nil)
+			if _, err := probe.ApplyUpdate(upd); err != nil {
+				return false, err
+			}
+			if upd.Finishes(probe.ActiveStepID) {
+				upd.FinishedQuiz = quiz
+			}
+		}
 	}
 
 	plan, err := validateBoardUpdate(tb, upd)
@@ -977,8 +1000,8 @@ func cloneTurn(tb *TurnBoard) *TurnBoard {
 
 // TurnSnapshot is the board state persisted to the session log after each
 // update_board call and when a turn finishes: one turn plus the board-level
-// fields. Tool-card Output is left empty because the paired tool-result
-// record in the log holds that text; restore it from there.
+// fields. Tool-card Output is left empty because the log already holds that
+// text, in the paired tool-result record or the server-tool record.
 type TurnSnapshot struct {
 	Turn         *TurnBoard       `json:"turn"`
 	ActiveTurnID int              `json:"active_turn_id"`
@@ -1011,56 +1034,6 @@ func (b *Board) SnapshotTurn(turnID int) (TurnSnapshot, bool) {
 		}, true
 	}
 	return TurnSnapshot{}, false
-}
-
-// RestoreBoard rebuilds a Board from persisted snapshot payloads in log order.
-// It accepts per-turn TurnSnapshot payloads and legacy whole-Board payloads; a
-// later snapshot of a turn replaces an earlier one. Payloads that do not parse
-// are skipped. Tool-card Output and images are not restored here.
-func RestoreBoard(snaps []json.RawMessage) *Board {
-	b := NewBoard()
-	byTurn := make(map[int]int)
-	for _, raw := range snaps {
-		var probe struct {
-			Turn  *TurnBoard      `json:"turn"`
-			Turns json.RawMessage `json:"turns"`
-		}
-		if json.Unmarshal(raw, &probe) != nil {
-			continue
-		}
-		switch {
-		case probe.Turn != nil:
-			var ts TurnSnapshot
-			if json.Unmarshal(raw, &ts) != nil || ts.Turn == nil {
-				continue
-			}
-			if ts.Turn.Steps == nil {
-				ts.Turn.Steps = make(map[string]*StepSnapshot)
-			}
-			if idx, ok := byTurn[ts.Turn.TurnID]; ok {
-				b.Turns[idx] = ts.Turn
-			} else {
-				byTurn[ts.Turn.TurnID] = len(b.Turns)
-				b.Turns = append(b.Turns, ts.Turn)
-			}
-			b.ActiveTurnID = ts.ActiveTurnID
-			b.ActiveStepID = ts.ActiveStepID
-			b.LiveThoughts = ts.LiveThoughts
-		case len(probe.Turns) > 0:
-			var full Board
-			if json.Unmarshal(raw, &full) != nil {
-				continue
-			}
-			b = full.Clone()
-			byTurn = make(map[int]int)
-			for i, tb := range b.Turns {
-				if tb != nil {
-					byTurn[tb.TurnID] = i
-				}
-			}
-		}
-	}
-	return b
 }
 
 func cloneVisualPanel(vp VisualPanel) VisualPanel {
@@ -1211,16 +1184,6 @@ func cloneAnyValue(v any) any {
 	default:
 		return v
 	}
-}
-
-// CloneJSON serializes the whole Board, every turn included. Session logging
-// uses the smaller per-turn SnapshotTurn instead.
-func (b *Board) CloneJSON() (json.RawMessage, error) {
-	raw, err := json.Marshal(b)
-	if err != nil {
-		return nil, err
-	}
-	return raw, nil
 }
 
 func stepHasWork(st *StepSnapshot) bool {

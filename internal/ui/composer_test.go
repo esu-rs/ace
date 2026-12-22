@@ -7,6 +7,7 @@ import (
 
 	"gioui.org/f32"
 	"gioui.org/font"
+	"gioui.org/io/key"
 	"gioui.org/io/pointer"
 	"gioui.org/io/semantic"
 	"gioui.org/layout"
@@ -48,6 +49,8 @@ func TestClickingTheComposerPaddingFocusesIt(t *testing.T) {
 	var h paneHarness
 	frame := func() { h.render(image.Pt(1380, 860), a.layoutRoot) }
 	frame()
+	h.router.Source().Execute(key.FocusCmd{}) // ace focuses the composer at startup
+	frame()
 	var editor image.Rectangle
 	for _, n := range h.router.AppendSemantics(nil) {
 		if n.Desc.Class == semantic.Editor {
@@ -64,6 +67,25 @@ func TestClickingTheComposerPaddingFocusesIt(t *testing.T) {
 	frame()
 	if !h.router.Source().Focused(&a.composer) {
 		t.Fatal("clicking beside the text inside the box must focus it")
+	}
+}
+
+// The user can type as soon as ace starts, and the composer doesn't take the
+// focus back once they have moved it.
+func TestComposerIsFocusedAtStartup(t *testing.T) {
+	a := newTestEnv(t, noopClient{}).app
+	var h frameHarness
+	h.frame(a)
+	h.router.Queue(key.EditEvent{Text: "hello"})
+	h.frame(a)
+	if got := a.composer.Text(); got != "hello" {
+		t.Fatalf("the composer holds %q after typing at startup, want %q", got, "hello")
+	}
+	h.router.Source().Execute(key.FocusCmd{})
+	h.frame(a)
+	h.frame(a)
+	if h.router.Source().Focused(&a.composer) {
+		t.Fatal("the composer took the focus back")
 	}
 }
 

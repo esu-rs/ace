@@ -86,6 +86,10 @@ Always:
 }
 
 // ToolDefinitions returns the minimal 7-tool surface exposed to the main model.
+//
+// An object whose properties are described only in prose sets
+// additionalProperties to true: some providers let the model write nothing but
+// what the schema declares, and treat a missing additionalProperties as false.
 func ToolDefinitions() []provider.ToolDefinition {
 	return []provider.ToolDefinition{
 		{
@@ -219,6 +223,7 @@ func ToolDefinitions() []provider.ToolDefinition {
 					"finished_summary": { "type": "string", "description": "A few sentences: the outcome, how you checked it, and what is unverified, unfinished, or left for the user. Markdown." },
 					"finished_quiz": {
 						"type": "object",
+						"description": "Optional, and used only in the update that finishes the task. Leave it out of every other update, and whenever you have no quiz.",
 						"required": ["title", "questions"],
 						"additionalProperties": false,
 						"properties": {
@@ -271,12 +276,13 @@ func ToolDefinitions() []provider.ToolDefinition {
 					"id": { "type": "string", "description": "Panel ID. Reusing an ID on the same step updates that panel in place; without an ID, each call adds a new panel." },
 					"title": { "type": "string" },
 					"subtitle": { "type": "string" },
-					"state": { "type": "object", "description": "Initial key/value map bound to interactive controls (numbers, booleans, strings, or string arrays for checkbox_group)." },
+					"state": { "type": "object", "additionalProperties": true, "description": "Initial key/value map bound to interactive controls (numbers, booleans, strings, or string arrays for checkbox_group)." },
 					"computed": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Map of derived variable names to pure arithmetic/ternary expressions over state." },
 					"root": {
 						"type": "object",
 						"required": ["type"],
-						"description": "Root UINode tree. Valid type values: vstack, hstack, grid, card (use title + children); text, callout (use text + optional tone: neutral|info|good|warn|danger|muted|violet); metric (use label, value, unit, tone); table (use columns: string[], rows: string[][]); diff (use diff_lines: string[]); slider (requires non-empty bind, finite min < max, step >= 0, optional label, unit); toggle (requires non-empty bind, label); select, checkbox_group (require non-empty bind, label, non-empty options: [{id,label,description}]); text_input (requires non-empty bind, label, optional placeholder); graph (use graph: {direction: TB|TD|LR, select_bind, nodes: [{id,label,subtitle,tone,highlight}] with unique non-empty ids, edges: [{from,to,label,dashed,highlight}] referencing valid node ids}); plot (use plot: {kind: line|bar|scatter, title, x_label, y_label, x_min, x_max, series: [{name,color,points:[{x,y,label}],formula,samples}] where each series has formula in x or non-empty points}); canvas (use canvas: {width, height, shapes: [{kind: rect|circle|line|bezier|polygon|text, x, y, w, h, r, x2, y2, cx1, cy1, cx2, cy2, x_expr, y_expr, w_expr, h_expr, r_expr, points:[[x,y]], fill, stroke, stroke_width, text}]})."
+						"additionalProperties": true,
+						"description": "Root UINode tree. Valid type values: vstack, hstack, grid, card (use title + children); text, callout (use text + optional tone: neutral|info|good|warn|danger|muted|violet); metric (use label, value, unit, tone); table (use columns: string[], rows: string[][]); diff (use diff_lines: string[]); slider (requires non-empty bind, finite min < max, step >= 0, optional label, unit); toggle (requires non-empty bind, label); select, checkbox_group (require non-empty bind, label, non-empty options: [{id,label,description}]); text_input (requires non-empty bind, label, optional placeholder); graph (use graph: {direction: TB|TD|LR, select_bind, nodes: [{id,label,subtitle,tone,highlight}] with unique non-empty ids, edges: [{from,to,label,dashed,highlight}] referencing valid node ids; highlight is an expression string, such as \"load > 80\", that highlights the node or edge while it is true}); plot (use plot: {kind: line|bar|scatter, title, x_label, y_label, x_min, x_max, series: [{name,color,points:[{x,y,label}],formula,samples}] where each series has formula in x or non-empty points}); canvas (use canvas: {width, height, shapes: [{kind: rect|circle|line|bezier|polygon|text, x, y, w, h, r, x2, y2, cx1, cy1, cx2, cy2, x_expr, y_expr, w_expr, h_expr, r_expr, points:[[x,y]], fill, stroke, stroke_width, text}]})."
 					}
 				}
 			}`),
@@ -292,7 +298,7 @@ func ToolDefinitions() []provider.ToolDefinition {
 					"title": { "type": "string" },
 					"context": { "type": "string", "description": "What is being decided, what you found, and what each choice leads to, so that the user can decide from this form alone. Say which one you recommend, if any, and why, and be fair to the others. Markdown." },
 					"allow_custom_note": { "type": "boolean" },
-					"visual": { "type": "object", "description": "Optional embedded VisualPanel (same schema as present_visual; live control/selection state is returned in _visual_state on submit)." },
+					"visual": { "type": "object", "additionalProperties": true, "description": "Optional embedded VisualPanel (same schema as present_visual; live control/selection state is returned in _visual_state on submit)." },
 					"questions": {
 						"type": "array",
 						"minItems": 1,

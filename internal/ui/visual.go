@@ -335,10 +335,16 @@ func (r *panelRuntime) graphCam(key string) *graphCamera {
 
 // seedBindDefaults gives every control bind (and graph select_bind) that has
 // no state value yet a neutral default, so expressions referencing a bind key
-// evaluate before the user first touches the control.
+// evaluate before the user first touches the control. It also moves a slider's
+// value into the slider's range, so that expressions and answers use the value
+// that the slider shows.
 func seedBindDefaults(state map[string]any, n *hitl.UINode) {
 	if n.Bind != "" {
-		if _, ok := state[n.Bind]; !ok {
+		if v, ok := state[n.Bind]; ok {
+			if f, isNum := anyToFloat(v); isNum && n.Type == "slider" && n.Min < n.Max && (f < n.Min || f > n.Max) {
+				state[n.Bind] = min(max(f, n.Min), n.Max)
+			}
+		} else {
 			switch n.Type {
 			case "slider":
 				if !math.IsNaN(n.Min) && !math.IsInf(n.Min, 0) {
@@ -1044,6 +1050,13 @@ func (a *App) layoutTextInputNode(gtx layout.Context, rt *panelRuntime, env map[
 const (
 	graphMinZoom float32 = 0.4
 	graphMaxZoom float32 = 2.5
+	// graphMinFit is the smallest zoom at which a graph opens. Text would be
+	// hard to read below it, so a larger graph opens at its top left instead.
+	graphMinFit float32 = 0.6
+	// graphFlatHeight is the height of the view of a graph with a single row,
+	// and graphMaxHeight limits that of any other.
+	graphFlatHeight float32 = 280
+	graphMaxHeight  float32 = 420
 	// graphZoomPerScrollUnit makes one 120-unit mouse-wheel notch zoom by
 	// about 12% (ln(1.12)/120); trackpads that report many small deltas zoom
 	// proportionally to the distance scrolled.
@@ -1074,6 +1087,9 @@ const (
 type graphCamera struct {
 	panX, panY float32
 	zoom       float32
+	// moved is set once the user pans or zooms. Until then, the view fits the
+	// graph (see fit).
+	moved bool
 
 	pressed    bool
 	dragMoved  bool
@@ -1126,11 +1142,42 @@ func (c *graphCamera) zoomAround(factor float32, anchor f32.Point) bool {
 	c.panX = anchor.X - (anchor.X-c.panX)*ratio
 	c.panY = anchor.Y - (anchor.Y-c.panY)*ratio
 	c.zoom = next
+	c.moved = true
 	return true
 }
 
 func (c *graphCamera) reset() {
-	c.panX, c.panY, c.zoom = 0, 0, 1
+	c.panX, c.panY, c.zoom, c.moved = 0, 0, 1, false
+}
+
+// fit returns the size of the view of spec in the width available, and the
+// pixels per dp. Unless the user has panned or zoomed, it also shrinks the graph
+// to fit into that view, but not below graphMinFit.
+func (c *graphCamera) fit(gtx layout.Context, spec *hitl.GraphSpec) (size image.Point, dpr float32) {
+	if c.cachedSpec != spec {
+		c.cachedLayout = hitl.ComputeGraphLayout(spec)
+		c.cachedSpec = spec
+	}
+	lay := c.cachedLayout
+	dpr = gtx.Metric.PxPerDp
+	if dpr <= 0 {
+		dpr = 1
+	}
+	zoom := float32(1)
+	if lay.Width > 0 {
+		zoom = max(min(zoom, float32(gtx.Constraints.Max.X)/dpr/lay.Width), graphMinFit)
+	}
+	height := graphFlatHeight
+	if lay.Height > 120 {
+		height = min(lay.Height*zoom+24, graphMaxHeight)
+		zoom = max(min(zoom, height/lay.Height), graphMinFit)
+	}
+	if !c.moved {
+		c.panX, c.panY, c.zoom = 0, 0, zoom
+	}
+	size = image.Pt(gtx.Constraints.Max.X, int(height*dpr))
+	c.viewCenter = f32.Pt(float32(size.X)/2, float32(size.Y)/2)
+	return size, dpr
 }
 
 // update drains the viewport's key and pointer events, applying pans and
@@ -1197,6 +1244,7 @@ func (c *graphCamera) update(gtx layout.Context) (f32.Point, bool) {
 			if c.dragMoved {
 				c.panX = c.pressPan.X + delta.X
 				c.panY = c.pressPan.Y + delta.Y
+				c.moved = true
 				gtx.Execute(op.InvalidateCmd{})
 			}
 		case pointer.Release:
@@ -1235,6 +1283,7 @@ func (a *App) layoutGraphNode(gtx layout.Context, rt *panelRuntime, env map[stri
 		cam.reset()
 		gtx.Execute(op.InvalidateCmd{})
 	}
+	cam.fit(gtx, spec) // the header shows the zoom
 	if cam.zoomInClick.Clicked(gtx) && cam.zoomAround(graphButtonZoom, cam.viewCenter) {
 		gtx.Execute(op.InvalidateCmd{})
 	}
@@ -1299,25 +1348,11 @@ func graphNodeAt(lay hitl.GraphLayout, cam *graphCamera, dpr float32, p f32.Poin
 
 // layoutGraphViewport draws the graph canvas and handles its pointer input.
 func (a *App) layoutGraphViewport(gtx layout.Context, rt *panelRuntime, env map[string]any, cam *graphCamera, spec *hitl.GraphSpec) layout.Dimensions {
-	if cam.cachedSpec != spec {
-		cam.cachedLayout = hitl.ComputeGraphLayout(spec)
-		cam.cachedSpec = spec
-	}
-	lay := cam.cachedLayout
-	dpr := gtx.Metric.PxPerDp
-	if dpr <= 0 {
-		dpr = 1
-	}
-	height := gtx.Dp(unit.Dp(280))
-	desiredH := int((lay.Height + 24) * dpr)
-	if desiredH < height && lay.Height > 120 {
-		height = desiredH
-	}
-	size := image.Pt(gtx.Constraints.Max.X, height)
+	size, dpr := cam.fit(gtx, spec)
 	if size.X <= 0 || size.Y <= 0 {
 		return layout.Dimensions{}
 	}
-	cam.viewCenter = f32.Pt(float32(size.X)/2, float32(size.Y)/2)
+	lay := cam.cachedLayout
 
 	areaClip := clip.UniformRRect(image.Rect(0, 0, size.X, size.Y), gtx.Dp(unit.Dp(6))).Push(gtx.Ops)
 	paint.Fill(gtx.Ops, uiPalette.Bg)

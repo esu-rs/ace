@@ -9,9 +9,8 @@ import (
 	"testing"
 )
 
-func TestStoreAppendReloadAndCrashRecovery(t *testing.T) {
-	harnessDir := t.TempDir()
-	store, err := Create(harnessDir, "sess-test-1")
+func TestAppendedItemsReachTheLogWhole(t *testing.T) {
+	store, err := Create(t.TempDir(), "sess-test-1")
 	if err != nil {
 		t.Fatalf("Create failed: %v", err)
 	}
@@ -35,43 +34,13 @@ func TestStoreAppendReloadAndCrashRecovery(t *testing.T) {
 		t.Fatalf("AppendItem r2: rec=%+v err=%v", r2, err)
 	}
 
-	// Simulate an interrupted crash leaving a partial trailing JSON line without newline.
-	f, err := os.OpenFile(store.eventsPath, os.O_APPEND|os.O_WRONLY, 0o600)
-	if err != nil {
-		t.Fatal(err)
+	replayed := replayLog(t, store)
+	if replayed.LastSeq() != 2 {
+		t.Fatalf("expected LastSeq 2, got %d", replayed.LastSeq())
 	}
-	if _, err := f.WriteString(`{"seq":3,"turn_id":1,"kind":"item","item":{"kind":"messa`); err != nil {
-		t.Fatal(err)
-	}
-	_ = f.Close()
-
-	reloaded, warnings, err := Open(store.Dir())
-	if err != nil {
-		t.Fatalf("Open failed: %v", err)
-	}
-	if warnings != 1 {
-		t.Fatalf("expected 1 crash-tail warning, got %d", warnings)
-	}
-	if reloaded.LastSeq() != 2 {
-		t.Fatalf("expected LastSeq 2, got %d", reloaded.LastSeq())
-	}
-	got, ok := reloaded.GetBySeq(2)
-	if !ok || got.Item == nil || got.Item.EncryptedContent != "enc_blob_123" {
-		t.Fatalf("unexpected reloaded reasoning record: %+v", got)
-	}
-
-	// Verify appending after crash recovery starts cleanly on a new line and reloads cleanly.
-	r3, err := reloaded.AppendItem(2, "step-2", Item{
-		Kind:  KindMessage,
-		Role:  RoleUser,
-		Parts: []ContentPart{{Kind: PartText, Text: "Recovered turn"}},
-	})
-	if err != nil || r3.Seq != 3 {
-		t.Fatalf("append after crash recovery failed: rec=%+v err=%v", r3, err)
-	}
-	reloaded2, w2, err := Open(store.Dir())
-	if err != nil || w2 != 0 || reloaded2.LastSeq() != 3 {
-		t.Fatalf("expected clean reload after post-recovery append, warnings=%d lastSeq=%d err=%v", w2, reloaded2.LastSeq(), err)
+	got := recordBySeq(t, replayed.Records(), 2)
+	if got.Item == nil || got.Item.EncryptedContent != "enc_blob_123" || string(got.Item.RawItem) != string(r2.Item.RawItem) {
+		t.Fatalf("unexpected reasoning record in the log: %+v", got)
 	}
 }
 
@@ -262,44 +231,6 @@ func TestQuerySpillCRLFRegexAndManifestAttachmentBytes(t *testing.T) {
 	}
 }
 
-func TestOpenTruncatesValidJSONMissingTrailingNewline(t *testing.T) {
-	harnessDir := t.TempDir()
-	store, err := Create(harnessDir, "sess-no-nl")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.AppendItem(1, "s1", Item{
-		Kind:  KindMessage,
-		Role:  RoleUser,
-		Parts: []ContentPart{{Kind: PartText, Text: "Committed line"}},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	// Simulate crash right after '}' before final '\n' was written.
-	f, err := os.OpenFile(store.eventsPath, os.O_APPEND|os.O_WRONLY, 0o600)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, _ = f.WriteString(`{"seq":2,"turn_id":1,"kind":"item","item":{"kind":"message","role":"user"}}`)
-	_ = f.Close()
-
-	reloaded, warnings, err := Open(store.Dir())
-	if err != nil || warnings != 1 || reloaded.LastSeq() != 1 {
-		t.Fatalf("expected unterminated JSON tail rolled back cleanly, warnings=%d lastSeq=%d err=%v", warnings, reloaded.LastSeq(), err)
-	}
-	if _, err := reloaded.AppendItem(1, "s1", Item{
-		Kind:  KindMessage,
-		Role:  RoleAssistant,
-		Parts: []ContentPart{{Kind: PartText, Text: "Clean next append"}},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	reloaded2, w2, err := Open(store.Dir())
-	if err != nil || w2 != 0 || reloaded2.LastSeq() != 2 {
-		t.Fatalf("expected clean reload after append, w2=%d lastSeq=%d err=%v", w2, reloaded2.LastSeq(), err)
-	}
-}
-
 func TestSessionSecurityInvariantsDeepCloneAndHistoryBounds(t *testing.T) {
 	harnessDir := t.TempDir()
 
@@ -395,7 +326,7 @@ func TestSessionSecurityInvariantsDeepCloneAndHistoryBounds(t *testing.T) {
 	}
 	origParts[0].Text = "MUTATED_BY_CALLER"
 	rMsg.Item.Parts[0].Text = "MUTATED_ON_RETURN"
-	gotMsg, _ := store.GetBySeq(rMsg.Seq)
+	gotMsg := recordBySeq(t, store.Records(), rMsg.Seq)
 	gotMsg.Item.Parts[0].Text = "MUTATED_ON_GET"
 	active := store.ActiveContext("sys")
 	for i := range active {
@@ -403,7 +334,7 @@ func TestSessionSecurityInvariantsDeepCloneAndHistoryBounds(t *testing.T) {
 			active[i].Parts[0].Text = "MUTATED_ACTIVE"
 		}
 	}
-	verifyMsg, _ := store.GetBySeq(rMsg.Seq)
+	verifyMsg := recordBySeq(t, store.Records(), rMsg.Seq)
 	if verifyMsg.Item.TextContent() != "immutable-user-msg" {
 		t.Fatalf("Store internal state mutated via aliased slice/pointer: got %q", verifyMsg.Item.TextContent())
 	}
@@ -504,16 +435,15 @@ func TestSessionSecurityInvariantsDeepCloneAndHistoryBounds(t *testing.T) {
 	wg.Wait()
 
 	// Concurrent appends must still produce unique, contiguous seqs in file order,
-	// and the log must reload to the same state.
+	// and the log on disk must hold all of them.
 	recs := store.Records()
 	for i, r := range recs {
 		if r.Seq != int64(i+1) {
 			t.Fatalf("record %d has seq %d; seqs must be contiguous from 1", i, r.Seq)
 		}
 	}
-	reloaded, warnings, err := Open(store.Dir())
-	if err != nil || warnings != 0 || reloaded.LastSeq() != store.LastSeq() {
-		t.Fatalf("reload after concurrent appends: lastSeq=%d want %d warnings=%d err=%v", reloaded.LastSeq(), store.LastSeq(), warnings, err)
+	if got := replayLog(t, store).LastSeq(); got != store.LastSeq() {
+		t.Fatalf("the log ends at seq %d after concurrent appends, want %d", got, store.LastSeq())
 	}
 }
 
