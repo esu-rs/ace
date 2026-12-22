@@ -439,7 +439,7 @@ func restoreBoardFromStore(store *session.Store) (*hitl.Board, int) {
 					continue
 				}
 				if tc.Output == "" {
-					tc.Output = res.OutputText
+					tc.Output = strings.TrimPrefix(res.OutputText, approvalNotePrefix(tc.ToolName, tc.ApprovalNote))
 				}
 				if tc.ToolName == "view_attachment" && len(tc.ImageBytes) == 0 {
 					for _, att := range res.Attachments {
@@ -603,7 +603,6 @@ func (e *Engine) launchReservedTurn(ctx context.Context, cancel context.CancelFu
 		e.turnCancel = nil
 		e.telemetry.Busy = false
 		e.telemetry.Phase = "idle"
-		e.telemetry.CompactionProgress = nil
 		dropped := len(e.steering)
 		e.steering = nil
 		e.telemetry.SteeringQueued = 0
@@ -631,7 +630,6 @@ func (e *Engine) launchReservedTurn(ctx context.Context, cancel context.CancelFu
 	e.lastClarify = nil
 	e.telemetry.Busy = true
 	e.telemetry.Phase = "thinking"
-	e.telemetry.CompactionProgress = nil
 	e.board.StartTurn(turnID, displayReq)
 	e.startWallLocked()
 	stepID := e.board.ActiveStepID
@@ -731,7 +729,7 @@ func (e *Engine) RequestManualCompact(focusHint string) error {
 	e.idleDone = make(chan struct{})
 	e.telemetry.Busy = true
 	e.telemetry.Phase = "compacting"
-	e.telemetry.CompactionProgress = nil
+	e.telemetry.ManualCompaction = true
 	turnID := e.turnCounter
 	stepID := e.board.ActiveStepID
 	curTokens := e.knownInputTokensLocked()
@@ -1711,7 +1709,6 @@ func (e *Engine) runReviewedShell(ctx context.Context, turnID int, call pendingC
 		c.Executed = true
 	})
 
-	started := time.Now()
 	res := e.cfg.Runner.Run(ctx, shell.Request{
 		CallID:  tc.CallID,
 		CallSeq: call.seq,
@@ -1733,24 +1730,22 @@ func (e *Engine) runReviewedShell(ctx context.Context, turnID int, call pendingC
 	} else if res.ExitCode != 0 || res.TimedOut {
 		status = "error"
 	}
-	output := res.FormattedText
-	if gate.approvalNote != "" {
-		output = "Note from the user, who approved this command: " + gate.approvalNote + "\n\n" + output
-	}
 	e.updateToolCard(tc.CallID, func(c *hitl.ToolCard) {
 		c.Status = status
 		c.ExitCode = res.ExitCode
-		c.DurationMillis = time.Since(started).Milliseconds()
+		c.TimedOut = res.TimedOut
+		c.DurationMillis = res.Duration.Milliseconds()
 		c.Truncated = res.Truncated
 		c.HasSpill = res.SpillPath != ""
-		c.Output = output
+		c.ApprovalNote = gate.approvalNote
+		c.Output = res.FormattedText
 	})
 
 	item := session.Item{
 		Kind:       session.KindToolResult,
 		CallID:     tc.CallID,
 		ToolName:   "shell",
-		OutputText: output,
+		OutputText: approvalNotePrefix("shell", gate.approvalNote) + res.FormattedText,
 		IsError:    res.ExitCode != 0 || res.TimedOut || res.Canceled,
 		Truncated:  res.Truncated,
 		SpillPath:  res.SpillPath,
@@ -1762,6 +1757,20 @@ func (e *Engine) runReviewedShell(ctx context.Context, turnID int, call pendingC
 		return item, toolCanceled
 	}
 	return item, toolDone
+}
+
+// approvalNotePrefix returns the text that puts the note the user wrote when
+// approving a call to tool in front of the call's result, for the model. It is
+// empty without a note.
+func approvalNotePrefix(tool, note string) string {
+	if note == "" {
+		return ""
+	}
+	approved := "this command"
+	if tool == "view_attachment" {
+		approved = "viewing this file"
+	}
+	return "Note from the user, who approved " + approved + ": " + note + "\n\n"
 }
 
 func (e *Engine) isHarnessProtectedPath(paths ...string) bool {
@@ -1963,13 +1972,11 @@ func (e *Engine) runReviewedViewAttachment(ctx context.Context, turnID int, call
 		Filename:   name,
 		Detail:     detail,
 	}
-	outText := fmt.Sprintf("Loaded image %s (%s, %dx%d pixels, %d bytes).", name, mime, imgCfg.Width, imgCfg.Height, len(raw))
-	if gate.approvalNote != "" {
-		outText = "Note from the user, who approved viewing this file: " + gate.approvalNote + "\n\n" + outText
-	}
+	loaded := fmt.Sprintf("Loaded image %s (%s, %dx%d pixels, %d bytes).", name, mime, imgCfg.Width, imgCfg.Height, len(raw))
 	e.updateToolCard(tc.CallID, func(c *hitl.ToolCard) {
 		c.Status = "done"
-		c.Output = outText
+		c.ApprovalNote = gate.approvalNote
+		c.Output = loaded
 		c.ImageMIME = mime
 		c.ImageBytes = raw
 		c.ImageFilename = name
@@ -1978,7 +1985,7 @@ func (e *Engine) runReviewedViewAttachment(ctx context.Context, turnID int, call
 		Kind:        session.KindToolResult,
 		CallID:      tc.CallID,
 		ToolName:    "view_attachment",
-		OutputText:  outText,
+		OutputText:  approvalNotePrefix("view_attachment", gate.approvalNote) + loaded,
 		Attachments: []session.ContentPart{part},
 		TotalBytes:  len(raw),
 		HumanText:   gate.humanText,
@@ -2132,27 +2139,22 @@ func (e *Engine) gateWithReviewer(ctx context.Context, turnID int, prop reviewer
 		break
 	}
 
-	effectiveVerdict := dec.Verdict
-
-	// Audit the verdict that was enforced and shown to the human.
-	loggedDec := dec
-	loggedDec.Verdict = effectiveVerdict
-	detailRaw, _ := json.Marshal(loggedDec)
+	detailRaw, _ := json.Marshal(dec)
 	_, _ = e.cfg.Store.AppendAudit(turnID, e.activeStepID(), session.AuditRecord{
 		Kind:    session.AuditReviewer,
 		CallID:  prop.CallID,
-		Summary: fmt.Sprintf("%s: %s", effectiveVerdict, dec.Reason),
+		Summary: fmt.Sprintf("%s: %s", dec.Verdict, dec.Reason),
 		Detail:  detailRaw,
 	})
 
 	e.updateToolCard(prop.CallID, func(c *hitl.ToolCard) {
-		c.ReviewerVerdict = string(effectiveVerdict)
+		c.ReviewerVerdict = string(dec.Verdict)
 		c.ReviewerReason = dec.Reason
 		c.ReviewerSuggestedFix = dec.SuggestedFix
 		c.FailClosed = dec.FailClosed
 	})
 
-	switch effectiveVerdict {
+	switch dec.Verdict {
 	case reviewer.VerdictAllow:
 		return gateResult{allowed: true}
 
@@ -2258,6 +2260,7 @@ func (e *Engine) runAgentCompact(ctx context.Context, turnID int, tc session.Ite
 	e.mu.Unlock()
 
 	e.setPhase("compacting")
+	defer e.clearCompactionProgress()
 	var (
 		committed   bool
 		afterTokens int
@@ -2724,6 +2727,8 @@ func (e *Engine) enterHumanWaitLocked(phase string) string {
 	e.pauseWallLocked()
 	e.telemetry.WaitingForHuman = true
 	e.telemetry.Phase = phase
+	// A compaction that needs the human stops here and starts over afterward.
+	e.telemetry.CompactionProgress = nil
 	return prev
 }
 
@@ -2861,9 +2866,7 @@ func (e *Engine) awaitTLSApproval(ctx context.Context, tlsErr *provider.TLSDowng
 }
 
 func (e *Engine) runCompactionWithTLS(ctx context.Context, opts compaction.Options) (compaction.Outcome, error) {
-	if opts.OnProgress == nil {
-		opts.OnProgress = e.recordCompactionProgress
-	}
+	defer e.clearCompactionProgress()
 	for {
 		t0 := time.Now()
 		out, err := compaction.RunAutoOrManual(ctx, e.cfg.Client, e.cfg.Store, opts)
@@ -2950,10 +2953,6 @@ func computeWindowTPS(samples []tpsSample) float64 {
 
 func (e *Engine) snapshotTelemetryLocked() Telemetry {
 	tel := e.telemetry
-	if e.telemetry.CompactionProgress != nil {
-		progress := *e.telemetry.CompactionProgress
-		tel.CompactionProgress = &progress
-	}
 	if st := e.cfg.Client.LastTLSStatus(); (st.Version != 0 || st.VersionName != "") && !e.tlsManualSet {
 		tel.TLSStatus = st
 	}
@@ -2990,6 +2989,7 @@ func (e *Engine) finishTurnState(ctx context.Context, op opKind, canceled bool, 
 	lateCancel := !canceled && ctx.Err() != nil
 	e.mu.Lock()
 	e.pauseWallLocked()
+	e.telemetry.ManualCompaction = false
 	turnID := e.turnCounter
 	stepID := e.board.ActiveStepID
 	launchQueued := op == opManualCompact || (!canceled && !lateCancel && !hadErr)
@@ -3074,7 +3074,6 @@ func (e *Engine) finishTurnState(ctx context.Context, op opKind, canceled bool, 
 	e.telemetry.Busy = false
 	e.telemetry.WaitingForHuman = false
 	e.telemetry.Phase = "idle"
-	e.telemetry.CompactionProgress = nil
 	shuttingDown := e.shuttingDown
 	e.mu.Unlock()
 
@@ -3199,17 +3198,22 @@ func (e *Engine) addMainTime(d time.Duration) {
 func (e *Engine) setPhase(phase string) {
 	e.mu.Lock()
 	e.telemetry.Phase = phase
-	if phase != "compacting" {
-		e.telemetry.CompactionProgress = nil
-	}
 	e.mu.Unlock()
 	e.emitTelemetry()
 }
 
+// recordCompactionProgress publishes the state of the running compaction.
 func (e *Engine) recordCompactionProgress(progress compaction.Progress) {
-	cp := progress
 	e.mu.Lock()
-	e.telemetry.CompactionProgress = &cp
+	e.telemetry.CompactionProgress = &progress
+	e.mu.Unlock()
+	e.emitTelemetry()
+}
+
+// clearCompactionProgress reports that no compaction is running.
+func (e *Engine) clearCompactionProgress() {
+	e.mu.Lock()
+	e.telemetry.CompactionProgress = nil
 	e.mu.Unlock()
 	e.emitTelemetry()
 }
@@ -3576,10 +3580,6 @@ func cloneEventForSubscriber(ev Event) Event {
 	}
 	if ev.Telemetry != nil {
 		t := *ev.Telemetry
-		if ev.Telemetry.CompactionProgress != nil {
-			progress := *ev.Telemetry.CompactionProgress
-			t.CompactionProgress = &progress
-		}
 		cp.Telemetry = &t
 	}
 	if ev.Approval != nil {

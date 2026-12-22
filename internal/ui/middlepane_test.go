@@ -58,7 +58,7 @@ func barThumbTop(g barGeometry) int {
 
 func TestMiddleScrollbarDragKeepsTheIndicatorUnderThePointer(t *testing.T) {
 	a := newTestEnv(t, noopClient{}).app
-	a.middlePinnedBottom = false
+	a.middle.attached = false
 	// One very tall block among many short ones: row-based mapping (and
 	// estimates from whichever rows are on screen) would make the indicator
 	// drift from the pointer.
@@ -71,13 +71,13 @@ func TestMiddleScrollbarDragKeepsTheIndicatorUnderThePointer(t *testing.T) {
 	var h paneHarness
 	frame := func() {
 		h.render(size, func(gtx layout.Context) layout.Dimensions {
-			return a.layoutSmoothMiddleList(gtx, blocks, false)
+			return a.layoutMiddleBlocks(gtx, blocks, false)
 		})
 	}
 	frame()
 	frame()
 
-	g := a.middleBarGeometry(pixelGtx, len(blocks), size.Y)
+	g := a.middle.barGeometry(pixelGtx, len(blocks), size.Y)
 	if !g.scrollable || g.frac != 0 {
 		t.Fatalf("expected a scrollbar at the top, got %+v", g)
 	}
@@ -85,16 +85,16 @@ func TestMiddleScrollbarDragKeepsTheIndicatorUnderThePointer(t *testing.T) {
 	y0 := float32(barThumbTop(g) + 10)
 	h.router.Queue(pointer.Event{Kind: pointer.Press, Source: pointer.Mouse, Buttons: pointer.ButtonPrimary, Position: f32.Pt(barX, y0)})
 	frame()
-	start := barThumbTop(a.middleBarGeometry(pixelGtx, len(blocks), size.Y))
+	start := barThumbTop(a.middle.barGeometry(pixelGtx, len(blocks), size.Y))
 	for _, dy := range []float32{100, 200, 130} {
 		h.router.Queue(pointer.Event{Kind: pointer.Move, Source: pointer.Mouse, Buttons: pointer.ButtonPrimary, Position: f32.Pt(barX, y0+dy)})
 		frame()
-		got := barThumbTop(a.middleBarGeometry(pixelGtx, len(blocks), size.Y))
+		got := barThumbTop(a.middle.barGeometry(pixelGtx, len(blocks), size.Y))
 		if want := start + int(dy); got < want-1 || got > want+1 {
 			t.Fatalf("dragged %vpx: indicator top at %d, want %d", dy, got, want)
 		}
 	}
-	if pos := a.middleList.Position; pos.First == 0 && pos.Offset == 0 {
+	if pos := a.middle.list.Position; pos.First == 0 && pos.Offset == 0 {
 		t.Fatal("dragging the indicator down must scroll the pane")
 	}
 
@@ -103,17 +103,17 @@ func TestMiddleScrollbarDragKeepsTheIndicatorUnderThePointer(t *testing.T) {
 	frame()
 	h.router.Queue(pointer.Event{Kind: pointer.Release, Source: pointer.Mouse, Position: f32.Pt(barX, float32(size.Y+200))})
 	frame()
-	if a.middleBar.dragging {
+	if a.middle.bar.dragging {
 		t.Fatal("releasing the pointer must end the drag")
 	}
-	if a.middleList.Position.BeforeEnd {
-		t.Fatalf("dragging to the bottom must reach the end, got %+v", a.middleList.Position)
+	if a.middle.list.Position.BeforeEnd {
+		t.Fatalf("dragging to the bottom must reach the end, got %+v", a.middle.list.Position)
 	}
 }
 
 func TestMiddleScrollbarDragMovesContentSteadily(t *testing.T) {
 	a := newTestEnv(t, noopClient{}).app
-	a.middlePinnedBottom = false
+	a.middle.attached = false
 	// Only the tall first block is on screen before the drag. Estimating the
 	// others from it, then remapping the drag as they came into view, would
 	// move the content unevenly and even backwards.
@@ -133,7 +133,7 @@ func TestMiddleScrollbarDragMovesContentSteadily(t *testing.T) {
 	}
 	// contentTop is how far the pane is scrolled into the content.
 	contentTop := func() int {
-		pos := a.middleList.Position
+		pos := a.middle.list.Position
 		y := pos.Offset
 		for i := range pos.First {
 			y += itemH(i)
@@ -144,7 +144,7 @@ func TestMiddleScrollbarDragMovesContentSteadily(t *testing.T) {
 	var h paneHarness
 	frame := func() {
 		h.render(size, func(gtx layout.Context) layout.Dimensions {
-			return a.layoutSmoothMiddleList(gtx, blocks, false)
+			return a.layoutMiddleBlocks(gtx, blocks, false)
 		})
 	}
 	frame()
@@ -155,13 +155,13 @@ func TestMiddleScrollbarDragMovesContentSteadily(t *testing.T) {
 	barX := float32(size.X - 5)
 	h.router.Queue(pointer.Event{Kind: pointer.Move, Source: pointer.Mouse, Position: f32.Pt(barX, 200)})
 	frame()
-	for i, got := range a.middleHeights {
+	for i, got := range a.middle.heights {
 		if want := itemH(i); got != want {
 			t.Fatalf("block %d measured %d px, want %d", i, got, want)
 		}
 	}
 
-	y0 := float32(barThumbTop(a.middleBarGeometry(pixelGtx, len(blocks), size.Y)) + 5)
+	y0 := float32(barThumbTop(a.middle.barGeometry(pixelGtx, len(blocks), size.Y)) + 5)
 	h.router.Queue(pointer.Event{Kind: pointer.Press, Source: pointer.Mouse, Buttons: pointer.ButtonPrimary, Position: f32.Pt(barX, y0)})
 	frame()
 	// Drag down past the tall block into the short ones, stopping short of
@@ -177,22 +177,22 @@ func TestMiddleScrollbarDragMovesContentSteadily(t *testing.T) {
 		}
 		prev = got
 	}
-	if pos := a.middleList.Position; pos.First == 0 || !pos.BeforeEnd {
+	if pos := a.middle.list.Position; pos.First == 0 || !pos.BeforeEnd {
 		t.Fatalf("expected the drag to end among the short blocks, got %+v", pos)
 	}
 
 	// Releasing leaves the indicator where it was dropped.
-	thumb := barThumbTop(a.middleBarGeometry(pixelGtx, len(blocks), size.Y))
+	thumb := barThumbTop(a.middle.barGeometry(pixelGtx, len(blocks), size.Y))
 	h.router.Queue(pointer.Event{Kind: pointer.Release, Source: pointer.Mouse, Position: f32.Pt(barX, y)})
 	frame()
-	if got := barThumbTop(a.middleBarGeometry(pixelGtx, len(blocks), size.Y)); got < thumb-1 || got > thumb+1 {
+	if got := barThumbTop(a.middle.barGeometry(pixelGtx, len(blocks), size.Y)); got < thumb-1 || got > thumb+1 {
 		t.Fatalf("the indicator moved from %d to %d on release", thumb, got)
 	}
 }
 
 func TestDownwardScrollReattachesWhileContentKeepsGrowing(t *testing.T) {
 	a := newTestEnv(t, noopClient{}).app
-	a.middlePinnedBottom = false
+	a.middle.attached = false
 	short, last := 40, 40
 	var blocks []middleBlock
 	for range 19 {
@@ -203,7 +203,7 @@ func TestDownwardScrollReattachesWhileContentKeepsGrowing(t *testing.T) {
 	var h paneHarness
 	frame := func() {
 		h.render(size, func(gtx layout.Context) layout.Dimensions {
-			return a.layoutSmoothMiddleList(gtx, blocks, false)
+			return a.layoutMiddleBlocks(gtx, blocks, false)
 		})
 	}
 	frame()
@@ -216,14 +216,14 @@ func TestDownwardScrollReattachesWhileContentKeepsGrowing(t *testing.T) {
 		last += 10
 		frame()
 	}
-	if !a.middlePinnedBottom {
-		t.Fatalf("scrolling down to the end of growing content must re-attach auto-follow, pos=%+v", a.middleList.Position)
+	if !a.middle.attached {
+		t.Fatalf("scrolling down to the end of growing content must re-attach auto-follow, pos=%+v", a.middle.list.Position)
 	}
 }
 
 func TestStickyHeaderCollapsesTheBlockFromAnywhereInIt(t *testing.T) {
 	a := newTestEnv(t, noopClient{}).app
-	a.middlePinnedBottom = false
+	a.middle.attached = false
 	short, tall := 40, 1000
 	collapsed := false
 	sticky := fixedBlock(&tall)
@@ -251,19 +251,19 @@ func TestStickyHeaderCollapsesTheBlockFromAnywhereInIt(t *testing.T) {
 	var h paneHarness
 	frame := func() []string {
 		h.render(size, func(gtx layout.Context) layout.Dimensions {
-			return a.layoutSmoothMiddleList(gtx, blocks, false)
+			return a.layoutMiddleBlocks(gtx, blocks, false)
 		})
 		return renderedLabels(&h.router)
 	}
 	frame()
 
 	// The block's own header is still in view: no sticky header.
-	a.middleList.Position = layout.Position{First: 1, Offset: 3}
+	a.middle.list.Position = layout.Position{First: 1, Offset: 3}
 	if labels := frame(); containsLabel(labels, "Sticky header") || a.stickyCollapse != nil {
 		t.Fatalf("no sticky header while the block's header is in view, labels=%q", labels)
 	}
 
-	a.middleList.Position = layout.Position{First: 1, Offset: 300}
+	a.middle.list.Position = layout.Position{First: 1, Offset: 300}
 	if labels := frame(); !containsLabel(labels, "Sticky header") || a.stickyCollapse == nil || a.stickyIndex != 1 {
 		t.Fatalf("expected the scrolled-past block's header kept in view, labels=%q", labels)
 	}
@@ -273,7 +273,7 @@ func TestStickyHeaderCollapsesTheBlockFromAnywhereInIt(t *testing.T) {
 	if !collapsed {
 		t.Fatal("clicking the sticky header must collapse its block")
 	}
-	if pos := a.middleList.Position; pos.First != 1 || pos.Offset != 0 {
+	if pos := a.middle.list.Position; pos.First != 1 || pos.Offset != 0 {
 		t.Fatalf("expected the collapsed block's header brought into view, got %+v", pos)
 	}
 	if a.stickyCollapse != nil {
@@ -283,7 +283,7 @@ func TestStickyHeaderCollapsesTheBlockFromAnywhereInIt(t *testing.T) {
 
 func TestLeavingStickyHeaderClipsAboveTopEdge(t *testing.T) {
 	a := newTestEnv(t, noopClient{}).app
-	a.middlePinnedBottom = false
+	a.middle.attached = false
 	short, tall := 40, 1000
 	collapsed := false
 	topClicked := false
@@ -324,7 +324,7 @@ func TestLeavingStickyHeaderClipsAboveTopEdge(t *testing.T) {
 					})
 				}),
 				layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-					return a.layoutSmoothMiddleList(gtx, blocks, false)
+					return a.layoutMiddleBlocks(gtx, blocks, false)
 				}),
 			)
 		})
@@ -332,10 +332,10 @@ func TestLeavingStickyHeaderClipsAboveTopEdge(t *testing.T) {
 
 	// Prime measured heights, then position block 1 so only 10 px of its card
 	// remain visible (the sticky header slides up past y = 0).
-	a.middleList.Position = layout.Position{First: 1, Offset: 0}
+	a.middle.list.Position = layout.Position{First: 1, Offset: 0}
 	frame()
 	_, botPad := middleItemPads(1, len(blocks))
-	a.middleList.Position = layout.Position{First: 1, Offset: a.middleHeights[1] - int(botPad) - 10}
+	a.middle.list.Position = layout.Position{First: 1, Offset: a.middle.heights[1] - int(botPad) - 10}
 	frame()
 	if a.stickyCollapse == nil || a.stickyIndex != 1 {
 		t.Fatal("expected leaving sticky header active for block 1")
@@ -365,7 +365,7 @@ func TestLeavingStickyHeaderClipsAboveTopEdge(t *testing.T) {
 
 func TestMiddleScrollbarDragDoesNotFightAutoFollow(t *testing.T) {
 	a := newTestEnv(t, noopClient{}).app
-	a.middlePinnedBottom = false
+	a.middle.attached = false
 	short, last := 40, 40
 	var blocks []middleBlock
 	for range 19 {
@@ -376,7 +376,7 @@ func TestMiddleScrollbarDragDoesNotFightAutoFollow(t *testing.T) {
 	var h paneHarness
 	frame := func() {
 		h.render(size, func(gtx layout.Context) layout.Dimensions {
-			return a.layoutSmoothMiddleList(gtx, blocks, false)
+			return a.layoutMiddleBlocks(gtx, blocks, false)
 		})
 	}
 	frame()
@@ -385,50 +385,50 @@ func TestMiddleScrollbarDragDoesNotFightAutoFollow(t *testing.T) {
 	// Dragging to the bottom without releasing must not re-pin or auto-follow
 	// while the user still holds the thumb and content keeps growing.
 	barX := float32(size.X - 5)
-	y0 := float32(barThumbTop(a.middleBarGeometry(pixelGtx, len(blocks), size.Y)) + 5)
+	y0 := float32(barThumbTop(a.middle.barGeometry(pixelGtx, len(blocks), size.Y)) + 5)
 	h.router.Queue(pointer.Event{Kind: pointer.Press, Source: pointer.Mouse, Buttons: pointer.ButtonPrimary, Position: f32.Pt(barX, y0)})
 	frame()
 	h.router.Queue(pointer.Event{Kind: pointer.Move, Source: pointer.Mouse, Buttons: pointer.ButtonPrimary, Position: f32.Pt(barX, float32(size.Y+200))})
 	frame()
-	if !a.middleBar.dragging || a.middlePinnedBottom || a.middleList.Position.BeforeEnd {
-		t.Fatalf("expected active drag at bottom without re-pinning, dragging=%v pinned=%v pos=%+v", a.middleBar.dragging, a.middlePinnedBottom, a.middleList.Position)
+	if !a.middle.bar.dragging || a.middle.attached || a.middle.list.Position.BeforeEnd {
+		t.Fatalf("expected active drag at bottom without re-pinning, dragging=%v pinned=%v pos=%+v", a.middle.bar.dragging, a.middle.attached, a.middle.list.Position)
 	}
 	last += 400
 	for range 5 {
 		frame()
 	}
-	if !a.middleBar.dragging || a.middlePinnedBottom || !a.middleList.Position.BeforeEnd {
-		t.Fatalf("growing content during an active drag must not re-pin or auto-follow, dragging=%v pinned=%v pos=%+v", a.middleBar.dragging, a.middlePinnedBottom, a.middleList.Position)
+	if !a.middle.bar.dragging || a.middle.attached || !a.middle.list.Position.BeforeEnd {
+		t.Fatalf("growing content during an active drag must not re-pin or auto-follow, dragging=%v pinned=%v pos=%+v", a.middle.bar.dragging, a.middle.attached, a.middle.list.Position)
 	}
 	h.router.Queue(pointer.Event{Kind: pointer.Release, Source: pointer.Mouse, Position: f32.Pt(barX, float32(size.Y+200))})
 	frame()
-	if a.middleBar.dragging {
+	if a.middle.bar.dragging {
 		t.Fatal("expected drag to end on release")
 	}
 
 	// Even when already pinned at the bottom, grabbing and holding the thumb
 	// pauses auto-follow until released.
-	a.middlePinnedBottom = true
+	a.middle.attached = true
 	for range 60 {
 		frame()
 	}
-	if a.middleList.Position.BeforeEnd {
-		t.Fatalf("expected auto-follow to reach bottom before drag, pos=%+v", a.middleList.Position)
+	if a.middle.list.Position.BeforeEnd {
+		t.Fatalf("expected auto-follow to reach bottom before drag, pos=%+v", a.middle.list.Position)
 	}
-	yBot := float32(barThumbTop(a.middleBarGeometry(pixelGtx, len(blocks), size.Y)) + 5)
+	yBot := float32(barThumbTop(a.middle.barGeometry(pixelGtx, len(blocks), size.Y)) + 5)
 	h.router.Queue(pointer.Event{Kind: pointer.Press, Source: pointer.Mouse, Buttons: pointer.ButtonPrimary, Position: f32.Pt(barX, yBot)})
 	frame()
 	frame()
-	if !a.middleBar.dragging {
+	if !a.middle.bar.dragging {
 		t.Fatal("expected scrollbar drag active after pressing bottom thumb")
 	}
-	heldPos := a.middleList.Position
+	heldPos := a.middle.list.Position
 	last += 400
 	for range 5 {
 		frame()
 	}
-	if !a.middleList.Position.BeforeEnd || a.middleList.Position.First != heldPos.First || a.middleList.Position.Offset != heldPos.Offset {
-		t.Fatalf("auto-follow moved viewport while holding scrollbar thumb: held=%+v got=%+v", heldPos, a.middleList.Position)
+	if !a.middle.list.Position.BeforeEnd || a.middle.list.Position.First != heldPos.First || a.middle.list.Position.Offset != heldPos.Offset {
+		t.Fatalf("auto-follow moved viewport while holding scrollbar thumb: held=%+v got=%+v", heldPos, a.middle.list.Position)
 	}
 	h.router.Queue(pointer.Event{Kind: pointer.Release, Source: pointer.Mouse, Position: f32.Pt(barX, yBot)})
 	frame()
@@ -573,7 +573,7 @@ func TestLongUserRequestExpands(t *testing.T) {
 	if labels := render(1, req); !containsLabel(labels, "Show full request") {
 		t.Fatalf("a long request offers to show all of it, labels=%q", labels)
 	}
-	if got := a.selectable("req:1").Text(); got != req {
+	if got := a.source("req:1").raw; got != req {
 		t.Fatalf("the request is shown as typed, got %q", got)
 	}
 	a.requestViews[1].toggle.Click()

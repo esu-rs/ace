@@ -30,10 +30,10 @@ import (
 
 func newMarkdownTestApp() *App {
 	return &App{
-		th:          newAceTheme(),
-		mdCache:     map[string]cachedMarkdown{},
-		copyClicks:  map[string]*widget.Clickable{},
-		selectables: map[string]*widget.Selectable{},
+		th:         newAceTheme(),
+		mdCache:    map[string]*cachedMarkdown{},
+		copyClicks: map[string]*widget.Clickable{},
+		sources:    map[string]*sourceText{},
 	}
 }
 

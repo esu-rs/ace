@@ -7,14 +7,12 @@ import (
 	"testing"
 )
 
-// acePatchMarker is a string that only ace's patched copy of Gio contains. If
-// go mod vendor reverts the patch, the marker disappears and this test fails.
-const acePatchMarker = "ace patch: gpu-default-igpu"
-
-// patchedVendorFiles maps each vendored file ace patches by hand to the marker
-// that shows its patch is still applied.
+// patchedVendorFiles maps each vendored file ace patches by hand to a marker
+// comment that only ace's patched copy contains. If go mod vendor reverts a
+// patch, its marker disappears and TestVendorPatchesPresent fails.
 var patchedVendorFiles = map[string]string{
-	"vendor/gioui.org/internal/d3d11/d3d11_windows.go": acePatchMarker,
+	"vendor/gioui.org/internal/d3d11/d3d11_windows.go": "ace patch: gpu-default-igpu",
+	"vendor/gioui.org/text/gotext.go":                  "ace patch: blank-line-face",
 }
 
 // repoRoot reports the ace module root, found from this test package's

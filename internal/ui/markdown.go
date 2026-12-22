@@ -5,8 +5,8 @@ import (
 	"image"
 	"image/color"
 	"net/url"
+	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -109,9 +109,22 @@ type MarkdownImage struct {
 	Size   image.Point // pixel size of Op
 }
 
+// cachedMarkdown is a parsed Markdown text and the measured sizes of its
+// blocks.
 type cachedMarkdown struct {
 	raw string
 	doc mdDoc
+	// sizes holds each block's size when last laid out as layout describes;
+	// zero means not measured yet.
+	sizes  []image.Point
+	layout mdLayoutKey
+}
+
+// mdLayoutKey holds everything besides the text that block sizes depend on.
+type mdLayoutKey struct {
+	minW, maxW int
+	size       unit.Sp
+	metric     unit.Metric
 }
 
 type mdThemeOpts struct {
@@ -137,7 +150,7 @@ type mdThemeOpts struct {
 
 func defaultMDTheme() mdThemeOpts {
 	return mdThemeOpts{
-		BaseSize:  unit.Sp(16.75),
+		BaseSize:  bodyTextSize,
 		TextColor: uiPalette.Text,
 		MutedCol:  uiPalette.TextMuted,
 		CodeBg:    uiPalette.CardAlt,
@@ -249,23 +262,51 @@ func isRemoteImageSource(dest string) bool {
 	return false
 }
 
-func (a *App) parseMarkdownCached(key, raw string) mdDoc {
+func (a *App) parseMarkdownCached(key, raw string) *cachedMarkdown {
 	if a.mdCache == nil {
-		a.mdCache = make(map[string]cachedMarkdown)
+		a.mdCache = make(map[string]*cachedMarkdown)
 	}
 	if key != "" {
 		if entry, ok := a.mdCache[key]; ok && entry.raw == raw {
-			return entry.doc
+			return entry
 		}
 	}
-	doc := parseMarkdown(raw)
+	entry := &cachedMarkdown{raw: raw, doc: parseMarkdown(raw)}
+	entry.sizes = make([]image.Point, len(entry.doc.Blocks))
 	if key != "" {
 		if len(a.mdCache) >= 512 {
 			clear(a.mdCache)
 		}
-		a.mdCache[key] = cachedMarkdown{raw: raw, doc: doc}
+		a.mdCache[key] = entry
 	}
-	return doc
+	return entry
+}
+
+// hasImage reports whether b shows an image, whose size can change once it
+// has loaded.
+func (b mdBlock) hasImage() bool {
+	image := func(sp mdSpan) bool { return sp.Image }
+	if slices.ContainsFunc(b.Spans, image) || slices.ContainsFunc(b.Quote, mdBlock.hasImage) {
+		return true
+	}
+	for _, it := range b.ListItems {
+		if slices.ContainsFunc(it.Spans, image) {
+			return true
+		}
+	}
+	for _, cell := range b.TableHead {
+		if slices.ContainsFunc(cell, image) {
+			return true
+		}
+	}
+	for _, row := range b.TableRows {
+		for _, cell := range row {
+			if slices.ContainsFunc(cell, image) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // layoutMarkdown renders the Markdown subset parseMarkdown recognizes using
@@ -282,7 +323,7 @@ func (a *App) layoutMarkdown(gtx layout.Context, cacheKey, src string, opts mdTh
 		return layout.Dimensions{}
 	}
 	if opts.BaseSize <= 0 {
-		opts.BaseSize = unit.Sp(16.75)
+		opts.BaseSize = bodyTextSize
 	}
 	if opts.TextColor.A == 0 {
 		opts.TextColor = uiPalette.Text
@@ -294,27 +335,57 @@ func (a *App) layoutMarkdown(gtx layout.Context, cacheKey, src string, opts mdTh
 		opts.CodeBg = uiPalette.CardAlt
 	}
 
-	doc := a.parseMarkdownCached(cacheKey, src)
-	if len(doc.Blocks) == 0 {
+	md := a.parseMarkdownCached(cacheKey, src)
+	blocks := md.doc.Blocks
+	if len(blocks) == 0 {
 		return layout.Dimensions{}
 	}
-
-	children := make([]layout.FlexChild, 0, len(doc.Blocks)*2)
-	for i, blk := range doc.Blocks {
-		idx, b := i, blk
-		if i > 0 {
-			gap := unit.Dp(8)
-			if b.Kind == mdBlockHeading {
-				gap = unit.Dp(12)
-			}
-			children = append(children, layout.Rigid(layout.Spacer{Height: gap}.Layout))
-		}
-		blockKey := fmt.Sprintf("%s:b%d", cacheKey, idx)
-		children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			return a.layoutMDBlock(gtx, blockKey, b, opts)
-		}))
+	lk := mdLayoutKey{minW: gtx.Constraints.Min.X, maxW: gtx.Constraints.Max.X, size: opts.BaseSize, metric: gtx.Metric}
+	if md.layout != lk {
+		md.layout = lk
+		clear(md.sizes)
 	}
-	return layout.Flex{Axis: layout.Vertical}.Layout(gtx, children...)
+	gapAbove := func(i int) int {
+		switch {
+		case i == 0:
+			return 0
+		case blocks[i].Kind == mdBlockHeading:
+			return gtx.Dp(unit.Dp(12))
+		default:
+			return gtx.Dp(unit.Dp(8))
+		}
+	}
+	total := 0
+	for i, sz := range md.sizes {
+		total += gapAbove(i) + sz.Y
+	}
+
+	// A block out of view keeps its place without being laid out, so that a
+	// long text costs no more per frame than what shows of it.
+	outer := a.view
+	defer a.withView(outer)()
+	size := image.Point{X: gtx.Constraints.Min.X}
+	bgtx := gtx
+	bgtx.Constraints.Min.Y = 0
+	for i, b := range blocks {
+		size.Y += gapAbove(i)
+		dims := layout.Dimensions{Size: md.sizes[i]}
+		view := outer.child(size.Y, total, dims.Size.Y)
+		lo, hi := view.span(dims.Size.Y)
+		if dims.Size.Y == 0 || lo < hi || b.hasImage() {
+			a.view = &view
+			off := op.Offset(image.Pt(0, size.Y)).Push(gtx.Ops)
+			dims = a.layoutMDBlock(bgtx, fmt.Sprintf("%s:b%d", cacheKey, i), b, opts)
+			off.Pop()
+			md.sizes[i] = dims.Size
+		}
+		if outer != nil {
+			outer.used = outer.used || view.used
+		}
+		size.X = max(size.X, dims.Size.X)
+		size.Y += dims.Size.Y
+	}
+	return layout.Dimensions{Size: gtx.Constraints.Constrain(size)}
 }
 
 func (a *App) layoutMDBlock(gtx layout.Context, blockKey string, b mdBlock, opts mdThemeOpts) layout.Dimensions {
@@ -514,26 +585,28 @@ func expandTabs(s string, tabWidth int) string {
 	return sb.String()
 }
 
+// layoutMDCodeBlock renders a code block, with line numbers, in the full width
+// available. Its language and copy button sit above the code.
 func (a *App) layoutMDCodeBlock(gtx layout.Context, blockKey string, b mdBlock, opts mdThemeOpts) layout.Dimensions {
-	cpClk := a.copyClick("mdcode:" + blockKey)
+	key := "mdcode:" + blockKey
+	cpClk := a.copyClick(key)
 	if cpClk.Clicked(gtx) {
 		copyToClipboard(gtx, b.CodeText)
 	}
-	codeSize := opts.BaseSize * 0.86
-	if codeSize < unit.Sp(13.5) {
-		codeSize = unit.Sp(13.5)
-	}
+	gtx.Constraints.Min.X = gtx.Constraints.Max.X
 	return fillRoundedCard(gtx, uiPalette.Bg, uiPalette.Border, unit.Dp(6), unit.Dp(9), func(gtx layout.Context) layout.Dimensions {
-		var rows []layout.FlexChild
-		if b.CodeLang != "" {
-			rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				return layout.Inset{Bottom: unit.Dp(5)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-					return layout.Flex{Axis: layout.Horizontal, Spacing: layout.SpaceBetween, Alignment: layout.Middle}.Layout(gtx,
-						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+						layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+							if b.CodeLang == "" {
+								return layout.Dimensions{}
+							}
 							lbl := material.Caption(a.th, b.CodeLang)
 							lbl.Font.Typeface = fonts.MonoTypeface
 							lbl.Font.Weight = font.SemiBold
-							lbl.TextSize = unit.Sp(12)
+							lbl.TextSize = unit.Sp(12.5)
 							lbl.Color = opts.MutedCol
 							return lbl.Layout(gtx)
 						}),
@@ -542,46 +615,11 @@ func (a *App) layoutMDCodeBlock(gtx layout.Context, blockKey string, b mdBlock, 
 						}),
 					)
 				})
-			}))
-		}
-		codeLines := strings.Split(expandTabs(b.CodeText, mdTabWidth), "\n")
-		digits := len(strconv.Itoa(len(codeLines)))
-		for i, sourceLine := range codeLines {
-			lineNo, line := i+1, sourceLine
-			rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Start}.Layout(gtx,
-					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						lbl := material.Caption(a.th, fmt.Sprintf("%*d", digits, lineNo))
-						lbl.Font.Typeface = fonts.MonoTypeface
-						lbl.TextSize = codeSize
-						lbl.Alignment = text.End
-						lbl.Color = opts.MutedCol
-						return layout.Inset{Right: unit.Dp(8)}.Layout(gtx, lbl.Layout)
-					}),
-					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-						if line == "" {
-							line = " "
-						}
-						lbl := material.Caption(a.th, line)
-						lbl.State = a.selectable(fmt.Sprintf("mdcode:%s:line:%d", blockKey, lineNo))
-						lbl.Font.Typeface = fonts.MonoTypeface
-						lbl.TextSize = codeSize
-						lbl.Color = uiPalette.Text
-						return layoutSelectableLabel(gtx, lbl)
-					}),
-				)
-			}))
-		}
-		if b.CodeLang == "" {
-			rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				return layout.Inset{Top: unit.Dp(4)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-					return layout.E.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-						return drawActionButton(gtx, a.th, cpClk, "Copy", uiPalette.TextMuted, uiPalette.Card)
-					})
-				})
-			}))
-		}
-		return layout.Flex{Axis: layout.Vertical}.Layout(gtx, rows...)
+			}),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return a.layoutSource(gtx, key, b.CodeText, codeStyle(max(opts.BaseSize*0.86, minCodeTextSize)))
+			}),
+		)
 	})
 }
 

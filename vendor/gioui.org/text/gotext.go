@@ -325,6 +325,17 @@ func (s *shaperImpl) shapeText(ppem fixed.Int26_6, lc system.Locale, txt []rune)
 		input.Face = s.faces[0]
 	}
 	inputs := s.segmenter.Split(input, s)
+	// ace patch: blank-line-face
+	// Split resets the face given to empty text above, so without this an empty
+	// paragraph (a blank line) falls through to the fake glyph below, which is
+	// drawn as the font's missing-glyph box. Give it the face that the
+	// paragraph's own font query resolves to.
+	if input.RunStart == input.RunEnd && len(inputs) == 1 && inputs[0].Face == nil {
+		inputs[0].Face = s.ResolveFace(' ')
+		if inputs[0].Face == nil && len(s.faces) > 0 {
+			inputs[0].Face = s.faces[0]
+		}
+	}
 	// Shape all inputs.
 	if needed := len(inputs) - len(s.outScratchBuf); needed > 0 {
 		s.outScratchBuf = slices.Grow(s.outScratchBuf, needed)

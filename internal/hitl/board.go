@@ -81,7 +81,9 @@ type ToolCard struct {
 	ReviewerReason       string `json:"reviewer_reason,omitempty"`
 	ReviewerSuggestedFix string `json:"reviewer_suggested_fix,omitempty"`
 	FailClosed           bool   `json:"fail_closed,omitempty"`
+	ApprovalNote         string `json:"approval_note,omitempty"` // what the user wrote when approving the call
 	ExitCode             int    `json:"exit_code,omitempty"`
+	TimedOut             bool   `json:"timed_out,omitempty"`
 	DurationMillis       int64  `json:"duration_ms,omitempty"`
 	Executed             bool   `json:"executed,omitempty"`
 	Truncated            bool   `json:"truncated,omitempty"`
