@@ -5,6 +5,7 @@ package shell
 import (
 	"bytes"
 	"errors"
+	"os"
 	"os/exec"
 	"sync"
 	"syscall"
@@ -53,8 +54,8 @@ func (p *shellProcess) Pid() int {
 // Wait blocks until the shell exits. A non-nil error means the wait itself
 // failed (or I/O did not finish within WaitDelay), not that the shell exited
 // non-zero. When WaitDelay expires after the shell itself has already exited,
-// ProcessState's real exit code is preserved alongside exec.ErrWaitDelay;
-// otherwise the returned code is -1.
+// its real exit code is preserved alongside exec.ErrWaitDelay; otherwise the
+// returned code is -1.
 func (p *shellProcess) Wait() (int, error) {
 	err := p.cmd.Wait()
 	if err == nil {
@@ -62,12 +63,23 @@ func (p *shellProcess) Wait() (int, error) {
 	}
 	var exitErr *exec.ExitError
 	if errors.As(err, &exitErr) {
-		return exitErr.ExitCode(), nil
+		return exitCode(exitErr.ProcessState), nil
 	}
 	if errors.Is(err, exec.ErrWaitDelay) && p.cmd.ProcessState != nil {
-		return p.cmd.ProcessState.ExitCode(), err
+		return exitCode(p.cmd.ProcessState), err
 	}
 	return -1, err
+}
+
+// exitCode returns the exit code of ps as shells report it: 128 plus the signal
+// number if a signal ended the process. ProcessState.ExitCode is -1 then, which
+// Run reports only for a timeout or a cancellation. The shell often replaces
+// itself with a script's only command, so a program that crashes ends up here.
+func exitCode(ps *os.ProcessState) int {
+	if ws, ok := ps.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+		return 128 + int(ws.Signal())
+	}
+	return ps.ExitCode()
 }
 
 // KillTree terminates the whole process group (SIGTERM, then SIGKILL).

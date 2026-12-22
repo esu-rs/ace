@@ -1,14 +1,12 @@
 package session
 
 import (
-	"bufio"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -30,14 +28,11 @@ const (
 //
 // In memory, Store keeps every record but drops payload bytes that nothing in
 // the process reads again; events.jsonl always keeps them:
-//   - Only the newest board snapshot of each turn keeps its BoardSnap payload
-//     (older snapshot records keep their seq, turn, and step).
+//   - Board snapshots keep only their seq, turn, and step.
 //   - Appending a compaction drops the attachment bytes (DataBase64) of the
 //     items at or below its UpToSeq, which ActiveContext no longer projects,
 //     and of the materialized items of the checkpoints it supersedes. The
-//     parts themselves stay, so attachment counts are unchanged. A store
-//     loaded with Open keeps every attachment until its next compaction, so
-//     the board can be restored from them.
+//     parts themselves stay, so attachment counts are unchanged.
 type Store struct {
 	writeMu     sync.Mutex   // serializes Append; see Append
 	mu          sync.RWMutex // guards the in-memory index below
@@ -63,24 +58,21 @@ type Store struct {
 	resultByCall map[int64]int64     // tool-call seq -> tool-result seq
 	spillResults map[string][]int64  // call ID -> seqs of tool results that carry a SpillPath
 	pendingSpill map[string][]string // call ID -> spill files written but not yet referenced by a persisted result
-
-	latestSnapByTurn map[int]int // turn ID -> index in records of that turn's newest board snapshot
 }
 
 func newStore(sessionID, dir, outputsDir, eventsPath string) *Store {
 	return &Store{
-		sessionID:        sessionID,
-		dir:              dir,
-		outputsDir:       outputsDir,
-		eventsPath:       eventsPath,
-		nextSeq:          1,
-		bySeq:            make(map[int64]int),
-		openCalls:        make(map[string][]int64),
-		lastCall:         make(map[string]int64),
-		resultByCall:     make(map[int64]int64),
-		spillResults:     make(map[string][]int64),
-		pendingSpill:     make(map[string][]string),
-		latestSnapByTurn: make(map[int]int),
+		sessionID:    sessionID,
+		dir:          dir,
+		outputsDir:   outputsDir,
+		eventsPath:   eventsPath,
+		nextSeq:      1,
+		bySeq:        make(map[int64]int),
+		openCalls:    make(map[string][]int64),
+		lastCall:     make(map[string]int64),
+		resultByCall: make(map[int64]int64),
+		spillResults: make(map[string][]int64),
+		pendingSpill: make(map[string][]string),
 	}
 }
 
@@ -124,82 +116,6 @@ func Create(harnessDir, sessionID string) (*Store, error) {
 	syncDirBestEffort(filepath.Dir(sessionDir))
 
 	return newStore(sessionID, sessionDir, outputsDir, eventsPath), nil
-}
-
-// Open reloads an existing session from disk. If a crash truncated an
-// uncommitted final line (without newline), Open ignores the incomplete tail
-// and returns recoveredWarnings > 0 so the caller can surface it visibly.
-func Open(sessionDir string) (*Store, int, error) {
-	eventsPath := filepath.Join(sessionDir, EventsFileName)
-	f, err := os.Open(eventsPath)
-	if err != nil {
-		return nil, 0, fmt.Errorf("open session log %q: %w", eventsPath, err)
-	}
-	defer f.Close()
-
-	s := newStore(filepath.Base(sessionDir), sessionDir, filepath.Join(sessionDir, OutputsSubdir), eventsPath)
-
-	reader := bufio.NewReaderSize(f, 64*1024)
-	warnings := 0
-	lineNo := 0
-	var validBytes int64
-	truncateTail := false
-	for {
-		line, readErr := reader.ReadBytes('\n')
-		if readErr != nil && !errors.Is(readErr, io.EOF) {
-			return nil, warnings, fmt.Errorf("read session log line %d: %w", lineNo+1, readErr)
-		}
-		if len(line) == 0 && errors.Is(readErr, io.EOF) {
-			break
-		}
-		lineNo++
-		hasNewline := len(line) > 0 && line[len(line)-1] == '\n'
-		// An unterminated final line (without trailing newline) indicates an uncommitted crash write,
-		// even if only whitespace or partial bytes reached disk.
-		if errors.Is(readErr, io.EOF) && !hasNewline {
-			warnings++
-			truncateTail = true
-			break
-		}
-		trimmed := strings.TrimSpace(string(line))
-		if trimmed == "" {
-			validBytes += int64(len(line))
-			if errors.Is(readErr, io.EOF) {
-				break
-			}
-			continue
-		}
-
-		var rec Record
-		if err := json.Unmarshal([]byte(trimmed), &rec); err != nil {
-			return nil, warnings, fmt.Errorf("corrupt session log line %d: %w", lineNo, err)
-		}
-		if rec.Seq < s.nextSeq {
-			return nil, warnings, fmt.Errorf("non-monotonic session record seq %d at line %d (expected >= %d)", rec.Seq, lineNo, s.nextSeq)
-		}
-		// Logs written before call_seq existed are paired in memory the same way
-		// Append pairs new records.
-		s.assignCallSeqLocked(&rec)
-		if err := s.validateRecordLocked(rec); err != nil {
-			return nil, warnings, fmt.Errorf("invalid session record at line %d (seq %d): %w", lineNo, rec.Seq, err)
-		}
-		s.indexRecordLocked(rec)
-		validBytes += int64(len(line))
-		if errors.Is(readErr, io.EOF) {
-			break
-		}
-	}
-	if truncateTail {
-		// Close read handle first (required on Windows before Truncate on some filesystems),
-		// then discard the uncommitted partial tail so future Append calls start on a clean line.
-		_ = f.Close()
-		if err := os.Truncate(eventsPath, validBytes); err != nil {
-			return nil, warnings, fmt.Errorf("truncate incomplete crash tail in %q: %w", eventsPath, err)
-		}
-	}
-	s.logSize = validBytes
-
-	return s, warnings, nil
 }
 
 func validateSessionID(id string) error {
@@ -308,6 +224,7 @@ func (s *Store) validateRecordLocked(rec Record) error {
 }
 
 func (s *Store) indexRecordLocked(rec Record) {
+	rec.BoardSnap = nil // see Store
 	cloned := rec.Clone()
 	idx := len(s.records)
 	s.records = append(s.records, cloned)
@@ -340,12 +257,6 @@ func (s *Store) indexRecordLocked(rec Record) {
 				s.clearPendingSpillLocked(it.CallID, it.SpillPath)
 			}
 		}
-	}
-	if cloned.Kind == RecordBoardSnapshot {
-		if prev, ok := s.latestSnapByTurn[cloned.TurnID]; ok {
-			s.records[prev].BoardSnap = nil
-		}
-		s.latestSnapByTurn[cloned.TurnID] = idx
 	}
 }
 
@@ -580,7 +491,7 @@ func (s *Store) AppendCompaction(turnID int, stepID string, cp CompactionCheckpo
 	})
 }
 
-// AppendBoardSnapshot persists an immutable Left/Right board snapshot for time-travel.
+// AppendBoardSnapshot persists the state of one turn's board.
 func (s *Store) AppendBoardSnapshot(turnID int, stepID string, snap json.RawMessage) (Record, error) {
 	cp := make(json.RawMessage, len(snap))
 	copy(cp, snap)
@@ -750,24 +661,12 @@ func (s *Store) resolveContainedSpillPath(candidate string) (string, error) {
 	if resolved, ok := checkCandidate(candidate); ok {
 		return resolved, nil
 	}
-	// Support relocated session directories where events.jsonl recorded an older absolute outputsDir prefix,
-	// ONLY when candidate's basename lives directly inside the current s.outputsDir.
-	base := filepath.Base(candidate)
-	if base != "" && base != "." && base != ".." && !strings.ContainsAny(candidate, "\x00") {
-		// Do not fall back if candidate explicitly traversed outside an outputs directory (e.g., "../../config.json").
-		cleanCand := filepath.ToSlash(filepath.Clean(candidate))
-		if strings.Contains(cleanCand, "/"+OutputsSubdir+"/") || (!strings.Contains(cleanCand, "/") && !strings.Contains(cleanCand, `\`)) {
-			if resolved, ok := checkCandidate(filepath.Join(outReal, base)); ok {
-				return resolved, nil
-			}
-		}
-	}
 	return "", fmt.Errorf("spill path %q is outside session outputs directory", candidate)
 }
 
-// Records returns a deep copy of all canonical records in order. Superseded
-// board snapshots come back with an empty BoardSnap, and compacted
-// attachments with an empty DataBase64 (see Store).
+// Records returns a deep copy of all canonical records in order. Board
+// snapshots come back with an empty BoardSnap, and compacted attachments with
+// an empty DataBase64 (see Store).
 func (s *Store) Records() []Record {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -783,17 +682,6 @@ func (s *Store) LastSeq() int64 {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.nextSeq - 1
-}
-
-// GetBySeq returns a deep copy of the record with the given sequence ID, if present.
-func (s *Store) GetBySeq(seq int64) (Record, bool) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	idx, ok := s.bySeq[seq]
-	if !ok {
-		return Record{}, false
-	}
-	return s.records[idx].Clone(), true
 }
 
 // AssistantTextAfter returns the non-empty text of each assistant message in
@@ -812,39 +700,6 @@ func (s *Store) AssistantTextAfter(turnID int, afterSeq int64) []string {
 				out = append(out, txt)
 			}
 		}
-	}
-	return out
-}
-
-// ResultForCall returns a deep copy of the tool-result record paired with the
-// tool-call record at callSeq, if that result has been persisted.
-func (s *Store) ResultForCall(callSeq int64) (Record, bool) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	resSeq, ok := s.resultByCall[callSeq]
-	if !ok {
-		return Record{}, false
-	}
-	idx, ok := s.bySeq[resSeq]
-	if !ok {
-		return Record{}, false
-	}
-	return s.records[idx].Clone(), true
-}
-
-// LatestBoardSnapshots returns deep copies of the newest board-snapshot record
-// of each turn, ordered by seq.
-func (s *Store) LatestBoardSnapshots() []Record {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	idxs := make([]int, 0, len(s.latestSnapByTurn))
-	for _, idx := range s.latestSnapByTurn {
-		idxs = append(idxs, idx)
-	}
-	sort.Ints(idxs)
-	out := make([]Record, 0, len(idxs))
-	for _, idx := range idxs {
-		out = append(out, s.records[idx].Clone())
 	}
 	return out
 }

@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"fmt"
 	"image"
 	"image/color"
 	"math"
@@ -238,6 +239,81 @@ func TestGraphZoomButtons(t *testing.T) {
 	}
 }
 
+// A graph opens with all of it in view, unless its text would get too small, and
+// stays where the user moved it.
+func TestGraphOpensFitted(t *testing.T) {
+	chain := func(direction string, n int) *hitl.GraphSpec {
+		spec := &hitl.GraphSpec{Direction: direction}
+		for i := range n {
+			id := fmt.Sprintf("n%d", i)
+			spec.Nodes = append(spec.Nodes, hitl.GraphNode{ID: id, Label: id})
+			if i > 0 {
+				spec.Edges = append(spec.Edges, hitl.GraphEdge{From: fmt.Sprintf("n%d", i-1), To: id})
+			}
+		}
+		return spec
+	}
+	a := newVisualTestApp()
+	for _, scale := range []float32{1, 1.5, 2} {
+		for _, tc := range []struct {
+			direction string
+			nodes     int
+			zoom      float32 // 0 for anything between graphMinFit and 1
+			cutOff    bool
+		}{
+			{"LR", 1, 1, false}, {"LR", 2, 1, false}, {"LR", 3, 0, false}, {"LR", 4, 0, false}, {"LR", 8, graphMinFit, true},
+			{"TB", 1, 1, false}, {"TB", 2, 1, false}, {"TB", 3, 1, false}, {"TB", 4, 0, false}, {"TB", 5, 0, false}, {"TB", 9, graphMinFit, true},
+		} {
+			rt := newPanelRuntime(map[string]any{}, nil)
+			spec := chain(tc.direction, tc.nodes)
+			var ops op.Ops
+			var r input.Router
+			view := layout.Context{Ops: &ops, Source: r.Source(), Metric: unit.Metric{PxPerDp: scale, PxPerSp: scale}, Constraints: layout.Constraints{Max: image.Pt(int(674*scale), 5000)}}
+			a.layoutGraphNode(view, rt, nil, "g", spec)
+			r.Frame(&ops)
+			cam := rt.graphCam("g")
+			name := fmt.Sprintf("%s with %d nodes at scale %v", tc.direction, tc.nodes, scale)
+			if tc.zoom != 0 && cam.zoom != tc.zoom || cam.zoom < graphMinFit || cam.zoom > 1 {
+				t.Errorf("%s opens at zoom %v, want %v", name, cam.zoom, tc.zoom)
+			}
+			size, dpr := cam.fit(view, spec)
+			if h := float32(size.Y) / dpr; h > graphMaxHeight {
+				t.Errorf("%s has a view %v dp high", name, h)
+			}
+			cutOff := false
+			for _, ln := range cam.cachedLayout.Nodes {
+				cutOff = cutOff || (ln.X+ln.W)*cam.zoom*dpr > float32(size.X) || (ln.Y+ln.H)*cam.zoom*dpr > float32(size.Y)
+			}
+			if cutOff != tc.cutOff {
+				t.Errorf("%s: cut off = %v, want %v (zoom %v, view %v)", name, cutOff, tc.cutOff, cam.zoom, size)
+			}
+			// The header says so from the first frame on.
+			if want := fmt.Sprintf("%d%%", int(math.Round(float64(cam.zoom)*100))); !containsLabel(renderedLabels(&r), want) {
+				t.Errorf("%s: the header lacks %q, labels %q", name, want, renderedLabels(&r))
+			}
+		}
+	}
+
+	h := newGraphHarness()
+	h.spec = chain("LR", 4)
+	h.frame()
+	fitted := h.cam.zoom
+	at := f32.Pt(300, 200)
+	h.hover(at)
+	h.pointer(pointer.Press, at, pointer.ButtonPrimary, 0)
+	h.pointer(pointer.Move, at.Add(f32.Pt(30, 0)), pointer.ButtonPrimary, 0)
+	h.pointer(pointer.Release, at.Add(f32.Pt(30, 0)), 0, 0)
+	h.frame()
+	if h.cam.panX != 30 || h.cam.zoom != fitted {
+		t.Fatalf("after a drag by 30, pan %v and zoom %v, want 30 and %v", h.cam.panX, h.cam.zoom, fitted)
+	}
+	h.cam.reset()
+	h.frame()
+	if h.cam.panX != 0 || h.cam.zoom != fitted {
+		t.Fatalf("resetting the view should fit it again, got pan %v and zoom %v, want 0 and %v", h.cam.panX, h.cam.zoom, fitted)
+	}
+}
+
 func TestGraphDragPansAndClickSelects(t *testing.T) {
 	h := newGraphHarness()
 	start := h.nodeCenter("a")
@@ -424,6 +500,29 @@ func TestTableGridPadsRaggedRows(t *testing.T) {
 	d := a.layoutTableNode(gtx, &rowCache{}, nil, hitl.UINode{Type: "table", Columns: []string{"a"}, Rows: [][]string{{"1", "2", "3"}, {}}})
 	if d.Size.X <= 0 || d.Size.Y <= 0 {
 		t.Fatalf("ragged table layout size %v", d.Size)
+	}
+}
+
+// A slider must not show one value while expressions and answers use another.
+func TestSliderStateStaysInItsRange(t *testing.T) {
+	a := &App{panelRuntimes: make(map[string]*panelRuntime)}
+	panel := func(start float64) hitl.VisualPanel {
+		return hitl.VisualPanel{
+			ID:       "p",
+			State:    map[string]any{"mb": start},
+			Computed: map[string]string{"double": "mb * 2"},
+			Root:     hitl.UINode{Type: "vstack", Children: []hitl.UINode{{Type: "slider", Bind: "mb", Min: 10, Max: 100}}},
+		}
+	}
+	for i, tc := range []struct{ start, want float64 }{{500, 100}, {-3, 10}, {42, 42}} {
+		rt := a.runtimeForPanel(fmt.Sprintf("scope-%d", i), panel(tc.start))
+		if got := rt.state["mb"]; got != tc.want {
+			t.Errorf("start %v: state = %v, want %v", tc.start, got, tc.want)
+		}
+	}
+	// The same holds when the agent updates a panel that is already shown.
+	if rt := a.runtimeForPanel("scope-2", panel(900)); rt.state["mb"] != 100.0 {
+		t.Errorf("after an update: state = %v, want 100", rt.state["mb"])
 	}
 }
 

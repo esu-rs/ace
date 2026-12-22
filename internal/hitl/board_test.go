@@ -150,7 +150,7 @@ func TestLeavingFinishedReopensItAndDropsStaleSummary(t *testing.T) {
 	}
 }
 
-func TestSnapshotTurnAndRestoreBoard(t *testing.T) {
+func TestSnapshotTurnLeavesOutOutputAndImages(t *testing.T) {
 	b := NewBoard()
 	b.StartTurn(1, "first")
 	b.ActiveStep().AppendTool(ToolCard{CallID: "c1", CallSeq: 2, ToolName: "shell", Output: "big output", ImageBytes: []byte{1, 2}})
@@ -166,35 +166,93 @@ func TestSnapshotTurnAndRestoreBoard(t *testing.T) {
 	if b.Step(1, "step-1").Tools[0].Output != "big output" {
 		t.Fatal("SnapshotTurn mutated the live board")
 	}
-	raw1, _ := json.Marshal(snap1)
-
-	b.StartTurn(2, "second")
-	b.ActiveStep().AppendNarration(NarrationEntry{Kind: "narration", Text: "n"})
-	early, _ := b.SnapshotTurn(2)
-	rawEarly, _ := json.Marshal(early)
-	b.ActiveStep().AppendNarration(NarrationEntry{Kind: "narration", Text: "m"})
-	late, _ := b.SnapshotTurn(2)
-	rawLate, _ := json.Marshal(late)
-
-	restored := RestoreBoard([]json.RawMessage{raw1, rawEarly, rawLate})
-	if len(restored.Turns) != 2 || restored.ActiveTurnID != 2 || restored.ActiveStepID != "step-1" {
-		t.Fatalf("restored board shape wrong: turns=%d active=%d/%q", len(restored.Turns), restored.ActiveTurnID, restored.ActiveStepID)
+	if snap1.ActiveTurnID != 1 || snap1.ActiveStepID != FinishedStepID || snap1.Turn.Steps[FinishedStepID].FinishedSummary != "one done" {
+		t.Fatalf("snapshot lacks the turn's state: %+v", snap1)
 	}
-	if got := len(restored.Step(2, "step-1").Narrations); got != 2 {
-		t.Fatalf("later turn snapshot should win, got %d narrations", got)
+	if _, ok := b.SnapshotTurn(2); ok {
+		t.Fatal("there is no turn 2 to snapshot")
 	}
-	if restored.Step(1, FinishedStepID).FinishedSummary != "one done" {
-		t.Fatal("turn 1 Finished summary not restored")
+}
+
+// A quiz belongs to the end of the task. Some models fill in finished_quiz in
+// every update, with nothing or with placeholders, and must neither be stopped
+// by that nor have it shown to the user.
+func TestFinishedQuizCountsOnlyAtTheEnd(t *testing.T) {
+	const (
+		start = `"tasks":[{"id":"a","title":"A","status":"active"},{"id":"finished","title":"Finished"}],"active_step_id":"a"`
+		// All but the last were sent by a model in the middle of a task.
+		blank       = `{"title":"","intro":"","questions":[{"id":"q1","prompt":"","options":[{"id":"o1","label":"a","description":""}],"correct_id":"o1","explanation":""}]}`
+		half        = `{"title":"","intro":"","questions":[{"id":"q-empty","prompt":"placeholder","options":[{"id":"o1","label":"opt","description":"d"}],"correct_id":"o1","explanation":"e"}]}`
+		placeholder = `{"title":"placeholder","intro":"placeholder","questions":[{"id":"q1","prompt":"p","options":[{"id":"o1","label":"l","description":"d"}],"correct_id":"o1","explanation":"e"}]}`
+		noQuestions = `{"title":"Check","questions":[]}`
+	)
+	apply := func(t *testing.T, b *Board, raw string) error {
+		t.Helper()
+		var upd BoardUpdate
+		if err := json.Unmarshal([]byte(raw), &upd); err != nil {
+			t.Fatal(err)
+		}
+		_, err := b.ApplyUpdate(upd)
+		return err
+	}
+	newBoard := func(t *testing.T) *Board {
+		b := NewBoard()
+		b.StartTurn(1, "req")
+		if err := apply(t, b, "{"+start+"}"); err != nil {
+			t.Fatal(err)
+		}
+		return b
 	}
 
-	// Legacy whole-board payloads still restore, and per-turn snapshots after them merge in.
-	legacy, _ := json.Marshal(b)
-	b.StartTurn(3, "third")
-	s3, _ := b.SnapshotTurn(3)
-	raw3, _ := json.Marshal(s3)
-	mixed := RestoreBoard([]json.RawMessage{legacy, raw3, json.RawMessage(`{not json`)})
-	if len(mixed.Turns) != 3 || mixed.ActiveTurnID != 3 {
-		t.Fatalf("legacy + per-turn restore wrong: turns=%d active=%d", len(mixed.Turns), mixed.ActiveTurnID)
+	for _, quiz := range []string{blank, half, placeholder, noQuestions, `{}`} {
+		b := NewBoard()
+		b.StartTurn(1, "req")
+		if err := apply(t, b, "{"+start+`,"finished_summary":"","finished_quiz":`+quiz+"}"); err != nil {
+			t.Errorf("a quiz in the middle of the task must not stop the update: %v (quiz %s)", err, quiz)
+		}
+		if err := apply(t, b, `{"active_step_id":"finished","finished_summary":"All done."}`); err != nil {
+			t.Fatal(err)
+		}
+		if fin := b.Step(1, FinishedStepID); b.ActiveStepID != FinishedStepID || fin.FinishedSummary != "All done." || fin.FinishedQuiz != nil {
+			t.Errorf("the finished step should have the summary and no quiz, got %+v (quiz %s)", fin, quiz)
+		}
+	}
+
+	for name, end := range map[string]string{
+		"active_step_id": `"active_step_id":"finished"`,
+		"task status":    `"tasks":[{"id":"a","title":"A","status":"done"},{"id":"finished","title":"Finished","status":"active"}]`,
+		"summary only":   `"finished_summary":"All done."`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := newBoard(t)
+			if err := apply(t, b, "{"+end+`,"finished_quiz":`+blank+"}"); err != nil {
+				t.Fatalf("a blank quiz is no quiz: %v", err)
+			}
+			if q := b.Step(1, FinishedStepID).FinishedQuiz; q != nil {
+				t.Fatalf("a blank quiz was kept: %+v", q)
+			}
+			b = newBoard(t)
+			for _, quiz := range []string{half, noQuestions} {
+				before, _ := json.Marshal(b)
+				if err := apply(t, b, "{"+end+`,"finished_quiz":`+quiz+"}"); err == nil || !strings.Contains(err.Error(), "finished_quiz") {
+					t.Errorf("a half-filled quiz at the end should be rejected, got %v (quiz %s)", err, quiz)
+				}
+				if after, _ := json.Marshal(b); string(after) != string(before) {
+					t.Errorf("the rejected update changed the board:\n%s\n%s", before, after)
+				}
+			}
+			good := strings.ReplaceAll(placeholder, "placeholder", "Check")
+			if err := apply(t, b, "{"+end+`,"finished_quiz":`+good+"}"); err != nil {
+				t.Fatal(err)
+			}
+			if q := b.Step(1, FinishedStepID).FinishedQuiz; q == nil || q.Title != "Check" {
+				t.Fatalf("the quiz sent at the end should be kept, got %+v", q)
+			}
+		})
+	}
+
+	if err := apply(t, newBoard(t), `{"active_step_id":"nope","finished_quiz":`+placeholder+"}"); err == nil || !strings.Contains(err.Error(), "active_step_id") {
+		t.Errorf("an update that is wrong for another reason must still be rejected, got %v", err)
 	}
 }
 

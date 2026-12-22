@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -808,7 +809,7 @@ func TestEngineShellHarnessCWDGuardManualCompactSteeringAndPreDecisionWatermark(
 	}
 }
 
-func TestViewAttachmentPopulatesInlineImageBytesAndRehydratesOnSessionReload(t *testing.T) {
+func TestViewAttachmentPopulatesInlineImageBytes(t *testing.T) {
 	harnessDir := t.TempDir()
 	workDir := t.TempDir()
 	store, err := session.Create(harnessDir, "sess-inline-img")
@@ -873,36 +874,12 @@ func TestViewAttachmentPopulatesInlineImageBytesAndRehydratesOnSessionReload(t *
 	}
 
 	// Board JSON snapshot must not duplicate raw image bytes.
-	snapJSON, err := board.CloneJSON()
+	snapJSON, err := json.Marshal(board)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(string(snapJSON), "ImageBytes") || strings.Contains(string(snapJSON), "image_bytes") {
 		t.Fatalf("expected ImageBytes omitted from Board JSON snapshot, got %s", string(snapJSON))
-	}
-
-	// Reloading a fresh Engine from the persisted session store must rehydrate inline ImageBytes!
-	reloadedStore, _, err := session.Open(store.Dir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	engReloaded, err := New(Config{
-		WorkspaceDir:   workDir,
-		HarnessDir:     harnessDir,
-		MainModel:      "test/main",
-		MainEffort:     "low",
-		ReviewerModel:  "test/rev",
-		ReviewerEffort: "low",
-		Client:         &mockEngineProvider{},
-		Store:          reloadedStore,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	reloadedBoard, _, _, _ := engReloaded.Snapshot()
-	rst := reloadedBoard.Step(1, "step-1")
-	if rst == nil || len(rst.Tools) != 1 || rst.Tools[0].ImageMIME != "image/png" || !bytes.Equal(rst.Tools[0].ImageBytes, pngBytes) {
-		t.Fatalf("expected reloaded session to rehydrate inline PNG bytes on ToolCard, got %+v", rst)
 	}
 }
 
@@ -1011,6 +988,173 @@ func TestRollingTPSWindowTrimmingAndInFlightEstimation(t *testing.T) {
 	}
 }
 
+// Only what was generated after the first delta arrived counts toward the
+// speed, because the clock starts there.
+func TestTPSLeavesOutTokensFromBeforeTheClock(t *testing.T) {
+	args := `{"active_step_id":"finished","finished_summary":"` + strings.Repeat("Done. ", 100) + `"}`
+	call := &session.Item{Kind: session.KindToolCall, CallID: "c1", ToolName: "update_board", Arguments: args}
+	for _, tc := range []struct {
+		name     string
+		events   []provider.StreamEvent
+		usage    provider.Usage
+		min, max float64
+	}{
+		{
+			// Seen live: a provider that sends a whole tool call at once.
+			name: "one burst",
+			events: []provider.StreamEvent{
+				{Type: provider.EventToolCallDelta, CallID: "c1", Delta: args},
+				{Type: provider.EventItemDone, Item: call},
+			},
+			usage: provider.Usage{InputTokens: 10, OutputTokens: 300},
+		},
+		{
+			// Seen live: a model that doesn't show its reasoning.
+			name: "hidden reasoning",
+			events: []provider.StreamEvent{
+				{Type: provider.EventToolCallDelta, CallID: "c1", Delta: args[:1]},
+				{Type: provider.EventToolCallDelta, CallID: "c1", Delta: args[1:]},
+				{Type: provider.EventItemDone, Item: call},
+			},
+			usage: provider.Usage{InputTokens: 10, OutputTokens: 5100, ReasoningTokens: 5000},
+			min:   1, max: 1000, // about 100 tokens in at least 100 ms
+		},
+		{
+			name: "streamed reasoning",
+			events: []provider.StreamEvent{
+				{Type: provider.EventReasoningDelta, Delta: "L"},
+				{Type: provider.EventReasoningDelta, Delta: strings.Repeat("et me see. ", 100)},
+				{Type: provider.EventItemDone, Item: call},
+			},
+			usage: provider.Usage{InputTokens: 10, OutputTokens: 5100, ReasoningTokens: 5000},
+			min:   1001, max: 51000, // about 5,100 tokens in at least 100 ms
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			harnessDir := t.TempDir()
+			store, err := session.Create(harnessDir, "sess-tps-clock")
+			if err != nil {
+				t.Fatal(err)
+			}
+			eng, err := New(Config{
+				WorkspaceDir:   t.TempDir(),
+				HarnessDir:     harnessDir,
+				MainModel:      "test/main",
+				MainEffort:     "low",
+				ReviewerModel:  "test/rev",
+				ReviewerEffort: "low",
+				Client:         &slowStreamMock{events: tc.events, usage: tc.usage},
+				Store:          store,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := eng.SubmitUserInput("Go", nil); err != nil {
+				t.Fatal(err)
+			}
+			if !eng.WaitIdle(10 * time.Second) {
+				t.Fatal("timed out waiting for the turn")
+			}
+			if got := eng.Telemetry().TokensPerSec; got < tc.min || got > tc.max {
+				t.Fatalf("got %.0f TPS, want between %.0f and %.0f", got, tc.min, tc.max)
+			}
+		})
+	}
+}
+
+// While the model writes a tool call, the phase, which the Cancel button shows,
+// names the call and how large it is so far.
+func TestPhaseShowsTheToolCallBeingWritten(t *testing.T) {
+	store, err := session.Create(t.TempDir(), "sess-writing")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mock := &steppedStreamMock{events: make(chan provider.StreamEvent)}
+	eng, err := New(Config{WorkspaceDir: t.TempDir(), HarnessDir: t.TempDir(), MainModel: "test/main", MainEffort: "low", ReviewerModel: "test/rev", ReviewerEffort: "low", Client: mock, Store: store})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.SubmitUserInput("Go", nil); err != nil {
+		t.Fatal(err)
+	}
+	args := `{"finished_summary":"` + strings.Repeat("x", 2100) + `"}`
+	call := &session.Item{Kind: session.KindToolCall, CallID: "c1", ToolName: "update_board", Arguments: args}
+	for _, step := range []struct {
+		ev   provider.StreamEvent
+		want string
+	}{
+		{provider.StreamEvent{Type: provider.EventReasoningDelta, Delta: "Hm."}, "thinking"},
+		{provider.StreamEvent{Type: provider.EventToolCallDelta, CallID: "c1", ToolName: "update_board", Delta: args[:600]}, "writing update_board"},
+		{provider.StreamEvent{Type: provider.EventToolCallDelta, CallID: "c1", ToolName: "update_board", Delta: args[600:]}, "writing update_board, 2 KB"},
+		{provider.StreamEvent{Type: provider.EventToolCallDelta, CallID: "c2", Delta: "{"}, "writing a tool call"},
+		{provider.StreamEvent{Type: provider.EventToolCallDelta, CallID: "c4", ToolName: strings.Repeat("made_up_", 50), Delta: strings.Repeat("x", 1000)}, "writing a tool call, 1 KB"},
+		{provider.StreamEvent{Type: provider.EventItemDone, Item: call}, "thinking"},
+		{provider.StreamEvent{Type: provider.EventToolCallDelta, CallID: "c3", ToolName: "shell", Delta: "{"}, "writing shell"},
+		{provider.StreamEvent{Type: provider.EventTextDelta, Delta: "So"}, "thinking"},
+	} {
+		mock.events <- step.ev
+		deadline := time.Now().Add(5 * time.Second)
+		for eng.Telemetry().Phase != step.want {
+			if time.Now().After(deadline) {
+				t.Fatalf("after %s %q, the phase is %q, want %q", step.ev.Type, step.ev.ToolName, eng.Telemetry().Phase, step.want)
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	close(mock.events)
+	if !eng.WaitIdle(10 * time.Second) {
+		t.Fatal("timed out waiting for the turn")
+	}
+}
+
+// steppedStreamMock streams the events the test sends as its first response.
+type steppedStreamMock struct {
+	mockEngineProvider
+	events chan provider.StreamEvent
+	calls  atomic.Int32
+}
+
+func (m *steppedStreamMock) StreamResponse(ctx context.Context, req provider.Request) (<-chan provider.StreamEvent, error) {
+	if m.calls.Add(1) == 1 {
+		return m.events, nil
+	}
+	ch := make(chan provider.StreamEvent, 2)
+	ch <- provider.StreamEvent{Type: provider.EventItemDone, Item: &session.Item{Kind: session.KindMessage, Role: session.RoleAssistant, Parts: []session.ContentPart{{Kind: session.PartText, Text: "Done."}}}}
+	ch <- provider.StreamEvent{Type: provider.EventCompleted, Usage: &provider.Usage{InputTokens: 10, OutputTokens: 2}}
+	close(ch)
+	return ch, nil
+}
+
+// slowStreamMock sends events first, 50 ms apart, and then a closing message
+// whose text comes in one piece.
+type slowStreamMock struct {
+	mockEngineProvider
+	events []provider.StreamEvent
+	usage  provider.Usage
+	calls  atomic.Int32
+}
+
+func (m *slowStreamMock) StreamResponse(ctx context.Context, req provider.Request) (<-chan provider.StreamEvent, error) {
+	ch := make(chan provider.StreamEvent, 8)
+	first := m.calls.Add(1) == 1
+	go func() {
+		defer close(ch)
+		if !first {
+			msg := session.Item{Kind: session.KindMessage, Role: session.RoleAssistant, Parts: []session.ContentPart{{Kind: session.PartText, Text: "Done."}}}
+			ch <- provider.StreamEvent{Type: provider.EventTextDelta, Delta: "Done."}
+			ch <- provider.StreamEvent{Type: provider.EventItemDone, Item: &msg}
+			ch <- provider.StreamEvent{Type: provider.EventCompleted, Usage: &provider.Usage{InputTokens: 10, OutputTokens: 2}}
+			return
+		}
+		for _, ev := range m.events {
+			ch <- ev
+			time.Sleep(50 * time.Millisecond)
+		}
+		ch <- provider.StreamEvent{Type: provider.EventCompleted, Usage: &m.usage}
+	}()
+	return ch, nil
+}
+
 type retryOnceTPSMock struct {
 	mockEngineProvider
 }
@@ -1031,8 +1175,9 @@ func (r *retryOnceTPSMock) StreamResponse(ctx context.Context, req provider.Requ
 			Role:  session.RoleAssistant,
 			Parts: []session.ContentPart{{Kind: session.PartText, Text: "Recovered cleanly."}},
 		}
-		ch <- provider.StreamEvent{Type: provider.EventTextDelta, Delta: "Recovered cleanly."}
+		ch <- provider.StreamEvent{Type: provider.EventTextDelta, Delta: "R"}
 		time.Sleep(80 * time.Millisecond)
+		ch <- provider.StreamEvent{Type: provider.EventTextDelta, Delta: "ecovered cleanly."}
 		ch <- provider.StreamEvent{Type: provider.EventItemDone, Item: &msg}
 		ch <- provider.StreamEvent{
 			Type:  provider.EventCompleted,

@@ -229,7 +229,7 @@ func TestInterleavedReasoningWithoutItemDoneStartsFreshTrace(t *testing.T) {
 			{Type: provider.EventReasoningDelta, Delta: "Second thought"},
 		}),
 	}}
-	eng := newServerToolEngine(t, p, nil)
+	eng := newServerToolEngine(t, p)
 	runTurnAndWait(t, eng, "think, search, think")
 
 	b, _, _, _ := eng.Snapshot()
@@ -265,7 +265,7 @@ func TestInterleavedReasoningDeferredFallbackMatchesTracesInOrder(t *testing.T) 
 		{Type: provider.EventItemDone, Item: &msg},
 		{Type: provider.EventCompleted, Usage: &provider.Usage{InputTokens: 100, OutputTokens: 10}},
 	}}}
-	eng := newServerToolEngine(t, p, nil)
+	eng := newServerToolEngine(t, p)
 	runTurnAndWait(t, eng, "think, search, think, finalize")
 
 	b, _, _, _ := eng.Snapshot()
@@ -320,7 +320,7 @@ func TestSilentEncryptedReasoningDoesNotStealDeferredSlot(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := &serverToolProvider{responses: [][]provider.StreamEvent{tc.events}}
-			eng := newServerToolEngine(t, p, nil)
+			eng := newServerToolEngine(t, p)
 			runTurnAndWait(t, eng, "search then think")
 
 			b, _, _, _ := eng.Snapshot()

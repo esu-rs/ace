@@ -172,7 +172,7 @@ func TestRunnerKilledCommandsReportExitCodeMinusOne(t *testing.T) {
 }
 
 func TestBuildNonInteractiveEnvForcesNonInteractiveTools(t *testing.T) {
-	base := []string{"EDITOR=vim", "VISUAL=code --wait", "GIT_EDITOR=nano", "GCM_INTERACTIVE=always", "HOME=/h", "PATH=/bin"}
+	base := []string{"EDITOR=vim", "VISUAL=code --wait", "GIT_EDITOR=nano", "GCM_INTERACTIVE=always", "SSH_ASKPASS=/usr/bin/ksshaskpass", "GIT_ASKPASS=/h/askpass", "HOME=/h", "PATH=/bin"}
 	if runtime.GOOS == "windows" {
 		base = append(base, "Git_Sequence_Editor=notepad")
 	}
@@ -201,12 +201,14 @@ func TestBuildNonInteractiveEnvForcesNonInteractiveTools(t *testing.T) {
 		"VISUAL":              "false",
 		"GCM_INTERACTIVE":     "never",
 		"SSH_ASKPASS_REQUIRE": "never",
+		"SSH_ASKPASS":         "",
+		"GIT_ASKPASS":         "/h/askpass",
 		"HOME":                "/h",
 		"PATH":                "/bin",
 	}
 	for k, v := range want {
-		if got[k] != v {
-			t.Errorf("%s = %q, want %q", k, got[k], v)
+		if g, ok := got[k]; !ok || g != v {
+			t.Errorf("%s = %q (set: %v), want %q", k, g, ok, v)
 		}
 	}
 	if _, ok := got["CI"]; ok {

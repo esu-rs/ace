@@ -2,6 +2,7 @@ package engine
 
 import (
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -65,5 +66,39 @@ func TestToolSchemaPropertiesAreAccepted(t *testing.T) {
 				t.Errorf("tool %q advertises property %q, which its decoder %v rejects", td.Name, prop, typ)
 			}
 		}
+	}
+}
+
+// TestToolSchemaObjectsDeclareWhatTheyAccept checks that every object in a tool
+// schema either lists its properties or explicitly allows any. Some providers
+// let the model write only what the schema declares, so an object with neither
+// always arrives empty.
+func TestToolSchemaObjectsDeclareWhatTheyAccept(t *testing.T) {
+	var walk func(path string, node any)
+	walk = func(path string, node any) {
+		switch n := node.(type) {
+		case map[string]any:
+			if n["type"] == "object" {
+				_, listed := n["properties"]
+				extra, set := n["additionalProperties"]
+				if !listed && (!set || extra == false) {
+					t.Errorf("%s: object with neither properties nor additionalProperties", path)
+				}
+			}
+			for k, v := range n {
+				walk(path+"."+k, v)
+			}
+		case []any:
+			for i, v := range n {
+				walk(fmt.Sprintf("%s[%d]", path, i), v)
+			}
+		}
+	}
+	for _, td := range ToolDefinitions() {
+		var schema any
+		if err := json.Unmarshal(td.Parameters, &schema); err != nil {
+			t.Fatalf("tool %q schema: %v", td.Name, err)
+		}
+		walk(td.Name, schema)
 	}
 }

@@ -28,6 +28,34 @@ func mustAppendAudit(t *testing.T, s *Store, turn int, a AuditRecord) Record {
 	return rec
 }
 
+// replayLog builds a store from s's events.jsonl alone, to check that the log on
+// disk holds everything that s does.
+func replayLog(t *testing.T, s *Store) *Store {
+	t.Helper()
+	raw, err := os.ReadFile(s.eventsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(raw) > 0 && raw[len(raw)-1] != '\n' {
+		t.Fatal("the session log ends in the middle of a line")
+	}
+	out := newStore(s.sessionID, s.dir, s.outputsDir, s.eventsPath)
+	for line := range strings.Lines(string(raw)) {
+		var rec Record
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("session log line %q: %v", line, err)
+		}
+		if rec.Seq != out.nextSeq {
+			t.Fatalf("session log has seq %d where %d belongs", rec.Seq, out.nextSeq)
+		}
+		if err := out.validateRecordLocked(rec); err != nil {
+			t.Fatalf("session log seq %d: %v", rec.Seq, err)
+		}
+		out.indexRecordLocked(rec)
+	}
+	return out
+}
+
 // reusedCallSession builds two turns that both use provider call ID "call_0",
 // each with a reviewer verdict and a spilled shell output.
 func reusedCallSession(t *testing.T) (s *Store, calls, results [2]Record) {
@@ -132,8 +160,8 @@ func TestCallSeqFIFOWithinOneBatch(t *testing.T) {
 	if late.Audit.CallSeq != c2.Seq {
 		t.Fatalf("late audit paired with %d, want newest call %d", late.Audit.CallSeq, c2.Seq)
 	}
-	if got, ok := s.ResultForCall(c1.Seq); !ok || got.Seq != r1.Seq {
-		t.Fatalf("ResultForCall(%d) = %d, %v; want %d", c1.Seq, got.Seq, ok, r1.Seq)
+	if s.resultByCall[c1.Seq] != r1.Seq || s.resultByCall[c2.Seq] != r2.Seq {
+		t.Fatalf("results by call = %v, want %d -> %d and %d -> %d", s.resultByCall, c1.Seq, r1.Seq, c2.Seq, r2.Seq)
 	}
 }
 
@@ -193,7 +221,7 @@ func TestSpillReadableWhileCallRunning(t *testing.T) {
 	}
 }
 
-func TestReloadProducesIdenticalProjection(t *testing.T) {
+func TestLogOnDiskHoldsTheWholeState(t *testing.T) {
 	s, _, _ := reusedCallSession(t)
 	mustAppendItem(t, s, 2, Item{Kind: KindToolCall, CallID: "dec", ToolName: "decision_prompt", Arguments: `{"title":"Pick"}`})
 	mustAppendItem(t, s, 2, Item{Kind: KindToolResult, CallID: "dec", ToolName: "decision_prompt", OutputText: `{"status":"decided"}`, HumanText: "Decision \"Pick\": A"})
@@ -207,56 +235,23 @@ func TestReloadProducesIdenticalProjection(t *testing.T) {
 	}
 	mustAppendItem(t, s, 3, Item{Kind: KindMessage, Role: RoleUser, Parts: []ContentPart{{Kind: PartText, Text: "after compaction"}}})
 
-	reloaded, warnings, err := Open(s.Dir())
-	if err != nil || warnings != 0 {
-		t.Fatalf("Open: warnings=%d err=%v", warnings, err)
+	replayed := replayLog(t, s)
+	if !reflect.DeepEqual(s.ActiveContext("sys"), replayed.ActiveContext("sys")) {
+		t.Fatal("ActiveContext differs in the log")
 	}
-	if !reflect.DeepEqual(s.ActiveContext("sys"), reloaded.ActiveContext("sys")) {
-		t.Fatal("ActiveContext differs after reload")
-	}
-	if !reflect.DeepEqual(s.TopLevelTranscript(), reloaded.TopLevelTranscript()) {
-		t.Fatal("TopLevelTranscript differs after reload")
+	if !reflect.DeepEqual(s.TopLevelTranscript(), replayed.TopLevelTranscript()) {
+		t.Fatal("TopLevelTranscript differs in the log")
 	}
 	for _, view := range []HistoryView{ViewTopLevel, ViewUserOnly, ViewToolIndex} {
 		a, errA := s.QueryHistory(HistoryQuery{View: view})
-		b, errB := reloaded.QueryHistory(HistoryQuery{View: view})
+		b, errB := replayed.QueryHistory(HistoryQuery{View: view})
 		if errA != nil || errB != nil || RenderHistoryResult(a) != RenderHistoryResult(b) {
-			t.Fatalf("view %s differs after reload (errA=%v errB=%v):\n%s\n---\n%s", view, errA, errB, RenderHistoryResult(a), RenderHistoryResult(b))
+			t.Fatalf("view %s differs in the log (errA=%v errB=%v):\n%s\n---\n%s", view, errA, errB, RenderHistoryResult(a), RenderHistoryResult(b))
 		}
 	}
-	// Appending after reload continues the same log cleanly.
-	mustAppendItem(t, reloaded, 4, Item{Kind: KindMessage, Role: RoleUser, Parts: []ContentPart{{Kind: PartText, Text: "more"}}})
-	if cp, _ := reloaded.LastCompaction(); cp == nil || cp.UpToSeq != s.LastSeq()-3 {
-		t.Fatalf("reloaded checkpoint wrong: %+v", cp)
-	}
-}
-
-func TestOpenPairsLegacyLogWithoutCallSeq(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "sessions", "legacy")
-	if err := os.MkdirAll(filepath.Join(dir, OutputsSubdir), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	lines := []string{
-		`{"seq":1,"turn_id":1,"timestamp":"2026-01-01T00:00:00Z","kind":"item","item":{"kind":"tool_call","call_id":"call_0","tool_name":"shell","arguments":"{}"}}`,
-		`{"seq":2,"turn_id":1,"timestamp":"2026-01-01T00:00:00Z","kind":"audit","audit":{"kind":"reviewer","call_id":"call_0","summary":"allow: one"}}`,
-		`{"seq":3,"turn_id":1,"timestamp":"2026-01-01T00:00:00Z","kind":"item","item":{"kind":"tool_result","call_id":"call_0","tool_name":"shell","output_text":"one"}}`,
-		`{"seq":4,"turn_id":2,"timestamp":"2026-01-01T00:00:00Z","kind":"item","item":{"kind":"tool_call","call_id":"call_0","tool_name":"shell","arguments":"{}"}}`,
-		`{"seq":5,"turn_id":2,"timestamp":"2026-01-01T00:00:00Z","kind":"audit","audit":{"kind":"reviewer","call_id":"call_0","summary":"allow: two"}}`,
-		`{"seq":6,"turn_id":2,"timestamp":"2026-01-01T00:00:00Z","kind":"item","item":{"kind":"tool_result","call_id":"call_0","tool_name":"shell","output_text":"two"}}`,
-	}
-	if err := os.WriteFile(filepath.Join(dir, EventsFileName), []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	s, _, err := Open(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	idx, err := s.QueryHistory(HistoryQuery{View: ViewToolIndex})
-	if err != nil || idx.Returned != 2 {
-		t.Fatalf("tool_index: %+v err=%v", idx, err)
-	}
-	if idx.Entries[0].ResultSeq != 3 || idx.Entries[0].Verdict != "allow: one" || idx.Entries[1].ResultSeq != 6 || idx.Entries[1].Verdict != "allow: two" {
-		t.Fatalf("legacy pairing wrong: %+v", idx.Entries)
+	want, wantSeq := s.LastCompaction()
+	if got, gotSeq := replayed.LastCompaction(); gotSeq != wantSeq || !reflect.DeepEqual(got, want) {
+		t.Fatalf("checkpoint in the log is %+v (seq %d), want %+v (seq %d)", got, gotSeq, want, wantSeq)
 	}
 }
 
@@ -434,46 +429,36 @@ func TestTopLevelTranscriptIncludesFinishedSummaries(t *testing.T) {
 	}
 }
 
-func TestBoardSnapshotRetentionKeepsLatestPerTurnInMemory(t *testing.T) {
+func TestBoardSnapshotsAreKeptOnlyOnDisk(t *testing.T) {
 	s, err := Create(t.TempDir(), "sess-snap")
 	if err != nil {
 		t.Fatal(err)
 	}
-	var seqs []int64
-	for i, turn := range []int{1, 1, 1, 2, 2} {
-		rec, err := s.AppendBoardSnapshot(turn, "s", json.RawMessage(fmt.Sprintf(`{"n":%d}`, i)))
+	for i, turn := range []int{1, 1, 2} {
+		snap := json.RawMessage(fmt.Sprintf(`{"n":%d}`, i))
+		rec, err := s.AppendBoardSnapshot(turn, "s", snap)
 		if err != nil {
 			t.Fatal(err)
 		}
-		seqs = append(seqs, rec.Seq)
-	}
-	nonEmpty := 0
-	for _, r := range s.Records() {
-		if r.Kind == RecordBoardSnapshot && len(r.BoardSnap) > 0 {
-			nonEmpty++
+		if string(rec.BoardSnap) != string(snap) {
+			t.Fatalf("AppendBoardSnapshot must return the record as written, got %s", rec.BoardSnap)
 		}
 	}
-	if nonEmpty != 2 {
-		t.Fatalf("expected only the latest snapshot per turn to keep bytes in memory, got %d", nonEmpty)
+	for i, r := range s.Records() {
+		if r.Kind != RecordBoardSnapshot || len(r.BoardSnap) > 0 || r.Seq != int64(i+1) || r.TurnID == 0 || r.StepID != "s" {
+			t.Fatalf("a snapshot in memory should keep only its seq, turn, and step, got %+v", r)
+		}
 	}
-	latest := s.LatestBoardSnapshots()
-	if len(latest) != 2 || latest[0].Seq != seqs[2] || latest[1].Seq != seqs[4] || string(latest[0].BoardSnap) != `{"n":2}` || string(latest[1].BoardSnap) != `{"n":4}` {
-		t.Fatalf("LatestBoardSnapshots wrong: %+v", latest)
-	}
-	raw, err := os.ReadFile(filepath.Join(s.Dir(), EventsFileName))
+	raw, err := os.ReadFile(s.eventsPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := strings.Count(string(raw), `"kind":"board_snapshot"`); got != 5 {
-		t.Fatalf("all snapshots must remain on disk, found %d", got)
+	for i := range 3 {
+		if !strings.Contains(string(raw), fmt.Sprintf(`"board_snapshot":{"n":%d}`, i)) {
+			t.Fatalf("snapshot %d is missing from the log: %s", i, raw)
+		}
 	}
-	reloaded, _, err := Open(s.Dir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(latest, reloaded.LatestBoardSnapshots()) {
-		t.Fatal("reloaded store retained different snapshots")
-	}
+	replayLog(t, s)
 }
 
 func TestAppendRefusesLogChangedOutsideStore(t *testing.T) {
@@ -503,8 +488,8 @@ func TestAppendRefusesLogChangedOutsideStore(t *testing.T) {
 	if rec.Seq != 2 {
 		t.Fatalf("append after restoring the log got seq %d, want 2", rec.Seq)
 	}
-	if _, _, err := Open(s.Dir()); err != nil {
-		t.Fatalf("log should reload cleanly: %v", err)
+	if got := replayLog(t, s).LastSeq(); got != 2 {
+		t.Fatalf("the log ends at seq %d, want 2", got)
 	}
 }
 

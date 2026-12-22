@@ -2,7 +2,6 @@ package engine
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -220,7 +219,9 @@ type Engine struct {
 	wallSegmentAt time.Time
 
 	// Rolling 1,000-token main-model generation throughput (TPS) tracker.
-	tpsWindow      []tpsSample
+	tpsWindow []tpsSample
+	// inFlightBytes counts what has streamed since the first delta, which came
+	// at inFlightStart.
 	inFlightActive bool
 	inFlightStart  time.Time
 	inFlightBytes  int
@@ -295,16 +296,13 @@ func New(cfg Config) (*Engine, error) {
 		cfg.Reviewer = reviewer.New(cfg.Client, cfg.ReviewerModel, cfg.ReviewerEffort, cfg.WorkspaceDir, cfg.HarnessDir, cfg.Runner.Env())
 	}
 
-	board, maxTurnID := restoreBoardFromStore(cfg.Store)
-
 	e := &Engine{
 		cfg:          cfg,
 		systemPrompt: BuildSystemPrompt(cfg.WorkspaceDir, cfg.HarnessDir, cfg.Runner.Env()),
 		tools:        ToolDefinitions(),
 		serverTools:  provider.DefaultServerTools(),
-		board:        board,
+		board:        hitl.NewBoard(),
 		sharedTurns:  make(map[*hitl.TurnBoard]*hitl.TurnBoard),
-		turnCounter:  maxTurnID,
 		telemetry: Telemetry{
 			MainModel:            cfg.MainModel,
 			MainEffort:           cfg.MainEffort,
@@ -335,116 +333,6 @@ func New(cfg Config) (*Engine, error) {
 	})
 
 	return e, nil
-}
-
-// restoreBoardFromStore rebuilds the board from the newest board snapshot of
-// each turn and refills what snapshots leave out: tool-card output text and
-// view_attachment images, taken from the paired tool-result records, and
-// server-tool card output, taken from the server-tool records.
-func restoreBoardFromStore(store *session.Store) (*hitl.Board, int) {
-	snaps := store.LatestBoardSnapshots()
-	payloads := make([]json.RawMessage, 0, len(snaps))
-	for _, rec := range snaps {
-		payloads = append(payloads, rec.BoardSnap)
-	}
-	board := hitl.RestoreBoard(payloads)
-
-	type turnCall struct {
-		turn   int
-		callID string
-	}
-	maxTurnID := 0
-	resultsByCallSeq := make(map[int64]*session.Item)
-	resultsByCallID := make(map[string]*session.Item) // newest result per ID, for cards from logs without call_seq
-	serverCallsBySeq := make(map[int64]*session.Item)
-	serverCalls := make(map[turnCall][]*session.Item)
-	for _, rec := range store.Records() {
-		if rec.TurnID > maxTurnID {
-			maxTurnID = rec.TurnID
-		}
-		if rec.Kind != session.RecordItem || rec.Item == nil {
-			continue
-		}
-		switch rec.Item.Kind {
-		case session.KindToolResult:
-			if rec.Item.CallSeq > 0 {
-				resultsByCallSeq[rec.Item.CallSeq] = rec.Item
-			}
-			if rec.Item.CallID != "" {
-				resultsByCallID[rec.Item.CallID] = rec.Item
-			}
-		case session.KindServerTool:
-			serverCallsBySeq[rec.Seq] = rec.Item
-			key := turnCall{rec.TurnID, rec.Item.CallID}
-			serverCalls[key] = append(serverCalls[key], rec.Item)
-		}
-	}
-	for _, tb := range board.Turns {
-		if tb == nil {
-			continue
-		}
-		// Walk steps in task order so legacy server-tool cards without CallSeq
-		// pair chronologically when a provider reused item IDs within a turn.
-		seenStep := make(map[string]bool, len(tb.Steps))
-		orderedSteps := make([]*hitl.StepSnapshot, 0, len(tb.Steps))
-		for _, task := range tb.Tasks {
-			if st := tb.Steps[task.ID]; st != nil && !seenStep[task.ID] {
-				seenStep[task.ID] = true
-				orderedSteps = append(orderedSteps, st)
-			}
-		}
-		for id, st := range tb.Steps {
-			if st != nil && !seenStep[id] {
-				orderedSteps = append(orderedSteps, st)
-			}
-		}
-		for _, st := range orderedSteps {
-			for i := range st.Tools {
-				tc := &st.Tools[i]
-				if tc.ServerSide {
-					var it *session.Item
-					if tc.CallSeq > 0 {
-						it = serverCallsBySeq[tc.CallSeq]
-					}
-					if it == nil && tc.CallSeq == 0 {
-						key := turnCall{tb.TurnID, tc.CallID}
-						if q := serverCalls[key]; len(q) > 0 {
-							it = q[0]
-							serverCalls[key] = q[1:]
-						}
-					}
-					if it != nil && tc.Output == "" {
-						tc.Output = serverToolCardOutput(session.ParseServerToolCall(*it))
-					}
-					continue
-				}
-				res := resultsByCallSeq[tc.CallSeq]
-				if res == nil && tc.CallSeq == 0 {
-					res = resultsByCallID[tc.CallID]
-				}
-				if res == nil {
-					continue
-				}
-				if tc.Output == "" {
-					tc.Output = strings.TrimPrefix(res.OutputText, approvalNotePrefix(tc.ToolName, tc.ApprovalNote))
-				}
-				if tc.ToolName == "view_attachment" && len(tc.ImageBytes) == 0 {
-					for _, att := range res.Attachments {
-						if att.Kind != session.PartImage || att.DataBase64 == "" {
-							continue
-						}
-						if raw, err := base64.StdEncoding.DecodeString(att.DataBase64); err == nil && len(raw) > 0 {
-							tc.ImageMIME = att.MIMEType
-							tc.ImageBytes = raw
-							tc.ImageFilename = att.Filename
-						}
-						break
-					}
-				}
-			}
-		}
-	}
-	return board, maxTurnID
 }
 
 // Subscribe returns a buffered event channel receiving state updates in strict FIFO order.
@@ -1154,8 +1042,8 @@ func (e *Engine) compactInTurn(ctx context.Context, turnID int, curIn int, label
 }
 
 // persistBoardSnapshot writes one turn's board state to the session log. A
-// failed write only affects the board shown after a restart, so it becomes a
-// notice rather than ending the turn.
+// failed write leaves the live board and the model's context intact, so it becomes
+// a notice rather than ending the turn.
 func (e *Engine) persistBoardSnapshot(turnID int, stepID string, snap hitl.TurnSnapshot, ok bool) {
 	if !ok {
 		return
@@ -1165,7 +1053,7 @@ func (e *Engine) persistBoardSnapshot(turnID int, stepID string, snap hitl.TurnS
 		_, err = e.cfg.Store.AppendBoardSnapshot(turnID, stepID, raw)
 	}
 	if err != nil {
-		e.appendNotice(turnID, fmt.Sprintf("Could not save the board state to the session log (%v); the board shown after a restart may be out of date.", err))
+		e.appendNotice(turnID, fmt.Sprintf("Could not save the board state to the session log (%v). The current session is not affected.", err))
 	}
 }
 
@@ -1215,15 +1103,21 @@ func (e *Engine) streamModelStep(ctx context.Context, turnID int) (modelStep, er
 	}
 
 	// genStart is the arrival of the first streamed delta, so throughput
-	// excludes time to first token and retry backoff.
+	// excludes time to first token and retry backoff. What that delta holds was
+	// generated before the clock started, so its size is kept apart: some
+	// providers send a whole tool call at once.
 	var genStart time.Time
+	firstDeltaBytes := 0
+	reasoningStreamed := false
 	markGenerating := func(n int) {
 		e.mu.Lock()
 		if genStart.IsZero() {
 			genStart = time.Now()
 			e.inFlightStart = genStart
+			firstDeltaBytes = n
+		} else {
+			e.inFlightBytes += n
 		}
-		e.inFlightBytes += n
 		e.mu.Unlock()
 	}
 	e.mu.Lock()
@@ -1285,9 +1179,41 @@ func (e *Engine) streamModelStep(ctx context.Context, turnID int) (modelStep, er
 		r.step.Narrations[r.index].Streaming = false
 		return true
 	}
+	// While the model writes a tool call, nothing else shows it, so the phase
+	// names the call and how large it is so far. The phase is published when a
+	// call starts; after that, the UI's regular telemetry updates pick it up.
+	callBytes := make(map[string]int)
+	writingCall, writing := "", false
+	showCallProgress := func(callID, tool string, n int) {
+		started := !writing || callID != writingCall
+		writingCall, writing = callID, true
+		callBytes[callID] += n
+		// The model may make up a name of any length.
+		if !slices.ContainsFunc(e.tools, func(td provider.ToolDefinition) bool { return td.Name == tool }) {
+			tool = "a tool call"
+		}
+		phase := "writing " + tool
+		if kb := callBytes[callID] / 1000; kb > 0 {
+			phase += fmt.Sprintf(", %d KB", kb)
+		}
+		e.mu.Lock()
+		e.telemetry.Phase = phase
+		e.mu.Unlock()
+		if started {
+			e.emitTelemetry()
+		}
+	}
+	endCallProgress := func() {
+		if writing {
+			writing = false
+			e.setPhase("thinking")
+		}
+	}
 	for ev := range ch {
 		switch ev.Type {
 		case provider.EventReasoningDelta:
+			endCallProgress()
+			reasoningStreamed = true
 			markGenerating(len(ev.Delta))
 			e.mu.Lock()
 			if st := e.board.ActiveStep(); st != nil {
@@ -1306,6 +1232,7 @@ func (e *Engine) streamModelStep(ctx context.Context, turnID int) (modelStep, er
 			e.emitBoardThrottled()
 
 		case provider.EventTextDelta:
+			endCallProgress()
 			markGenerating(len(ev.Delta))
 			unfinishedText.WriteString(ev.Delta)
 			e.mu.Lock()
@@ -1325,6 +1252,7 @@ func (e *Engine) streamModelStep(ctx context.Context, turnID int) (modelStep, er
 		case provider.EventToolCallDelta:
 			if ev.Delta != "" {
 				markGenerating(len(ev.Delta))
+				showCallProgress(ev.CallID, ev.ToolName, len(ev.Delta))
 			}
 			e.mu.Lock()
 			ended := endReasoningLocked()
@@ -1372,6 +1300,7 @@ func (e *Engine) streamModelStep(ctx context.Context, turnID int) (modelStep, er
 				textStep, textIndex = nil, -1
 				e.emitBoard(false)
 			case session.KindToolCall:
+				endCallProgress()
 				e.mu.Lock()
 				ended := endReasoningLocked()
 				e.mu.Unlock()
@@ -1494,10 +1423,15 @@ func (e *Engine) streamModelStep(ctx context.Context, turnID int) (modelStep, er
 		streamErr = ctx.Err()
 	}
 	e.mu.Lock()
+	laterBytes := e.inFlightBytes
 	e.inFlightActive = false
 	e.inFlightBytes = 0
 	if streamErr == nil && stepUsage != nil && stepUsage.OutputTokens > 0 && genElapsed > 0 {
-		e.recordRollingTPSLocked(stepUsage.OutputTokens, genElapsed)
+		tokens := stepUsage.OutputTokens
+		if !genStart.IsZero() {
+			tokens = timedTokens(*stepUsage, reasoningStreamed, firstDeltaBytes, laterBytes)
+		}
+		e.recordRollingTPSLocked(tokens, genElapsed)
 	}
 	e.mu.Unlock()
 	e.addMainTime(elapsed)
@@ -2285,6 +2219,7 @@ func (e *Engine) runUpdateBoard(turnID int, tc session.Item) session.Item {
 	}
 	activeID := e.board.ActiveStepID
 	e.mu.Unlock()
+	quizUnused := upd.FinishedQuiz != nil && !upd.FinishedQuiz.Blank() && !upd.Finishes(activeID)
 
 	if err != nil {
 		return toolError(tc, fmt.Sprintf("update_board error (the board was not changed): %v", err))
@@ -2302,6 +2237,9 @@ func (e *Engine) runUpdateBoard(turnID int, tc session.Item) session.Item {
 				b.WriteString(" [kept although omitted from your list, because it holds recorded work]")
 			}
 		}
+	}
+	if quizUnused {
+		b.WriteString("\nfinished_quiz was not used, because this update doesn't finish the task. If you want a quiz, send it with the update that does.")
 	}
 	b.WriteString(review)
 	return session.Item{
@@ -2761,6 +2699,20 @@ func (e *Engine) resumeWallLocked() {
 	}
 }
 
+// timedTokens estimates how many of a response's output tokens were generated
+// after its first delta arrived. Reasoning that was never streamed came before
+// it, and so did the first delta's own share of the rest.
+func timedTokens(u provider.Usage, reasoningStreamed bool, firstBytes, laterBytes int) int {
+	tokens := u.OutputTokens
+	if !reasoningStreamed {
+		tokens -= u.ReasoningTokens
+	}
+	if tokens <= 0 || laterBytes <= 0 {
+		return 0
+	}
+	return tokens * laterBytes / (firstBytes + laterBytes)
+}
+
 func (e *Engine) recordRollingTPSLocked(outputTokens int, dur time.Duration) {
 	secs := dur.Seconds()
 	if outputTokens <= 0 || secs <= 0 {
@@ -3163,8 +3115,8 @@ func (e *Engine) showServerToolCall(it session.Item, done bool, inFlight map[str
 }
 
 // assignServerToolCallSeq records the persisted session-log seq on a
-// server-tool card so board restoration pairs each card with its exact log
-// record even when item IDs repeat within a turn.
+// server-tool card, so that the board snapshots in the log link each card to
+// its exact record even when item IDs repeat within a turn.
 func (e *Engine) assignServerToolCallSeq(ref serverCardRef, seq int64) {
 	if ref.step == nil || seq <= 0 {
 		return

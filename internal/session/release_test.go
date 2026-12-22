@@ -101,23 +101,9 @@ func TestCompactionReleasesUnreachableAttachmentBytesFromMemoryOnly(t *testing.T
 		t.Fatalf("unexpected active context after the second compaction: %+v", active)
 	}
 
-	// Nothing was removed from disk: a reopened store has every attachment
-	// until its next compaction.
-	reopened, _, err := Open(store.Dir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	recs = reopened.Records()
-	wantData(t, "reopened user message", recordBySeq(t, recs, u1.Seq).Item, data)
-	wantData(t, "reopened tool result", recordBySeq(t, recs, r1.Seq).Item, data)
-	wantData(t, "reopened superseded checkpoint", &recordBySeq(t, recs, cp1.Seq).Compaction.MaterializedItems[0], data)
-
-	cp3, err := reopened.AppendCompaction(2, "s", CompactionCheckpoint{UpToSeq: u2.Seq, Tier: "agent_plan", MaterializedItems: []Item{kept2}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	recs = reopened.Records()
-	wantData(t, "user message after the reopened store's compaction", recordBySeq(t, recs, u1.Seq).Item, "")
-	wantData(t, "checkpoint superseded after reopening", &recordBySeq(t, recs, cp2.Seq).Compaction.MaterializedItems[0], "")
-	wantData(t, "reopened store's current checkpoint", &recordBySeq(t, recs, cp3.Seq).Compaction.MaterializedItems[0], data)
+	// Nothing was removed from disk.
+	recs = replayLog(t, store).Records()
+	wantData(t, "user message in the log", recordBySeq(t, recs, u1.Seq).Item, data)
+	wantData(t, "tool result in the log", recordBySeq(t, recs, r1.Seq).Item, data)
+	wantData(t, "superseded checkpoint in the log", &recordBySeq(t, recs, cp1.Seq).Compaction.MaterializedItems[0], data)
 }

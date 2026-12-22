@@ -211,6 +211,57 @@ func TestPowerShellBootstrapPipesUTF8IntoNativeCommands(t *testing.T) {
 	}
 }
 
+// PowerShell buffers tables, and exiting drops what it still holds. A script
+// that fails must keep its output, in order, along with its exit code.
+func TestPowerShellBootstrapKeepsOutputOfFailingScripts(t *testing.T) {
+	shells := map[string]string{}
+	for _, exe := range []string{"pwsh", "powershell.exe"} {
+		if p, err := exec.LookPath(exe); err == nil {
+			shells[exe] = p
+		}
+	}
+	if len(shells) == 0 {
+		t.Skip("no PowerShell available")
+	}
+	const table = "[pscustomobject]@{Name='cell-1'}; 'after-table'; "
+	for _, tc := range []struct {
+		name, script string
+		code         int
+		want         []string // in this order
+	}{
+		{"failing native command", table + "cmd /c exit 5", 5, []string{"cell-1", "after-table"}},
+		{"failing cmdlet", table + "Get-Item no-such-item", 1, []string{"cell-1", "after-table", "no-such-item"}},
+		{"explicit exit", table + "exit 7", 7, []string{"cell-1", "after-table"}},
+		{"explicit exit 0", table + "cmd /c exit 5; exit 0", 0, []string{"cell-1", "after-table"}},
+		{"uncaught error", table + "throw 'thrown-text'; 'not-reached'", 1, []string{"cell-1", "after-table", "thrown-text"}},
+		{"earlier failure only", "cmd /c exit 5; " + table, 0, []string{"cell-1", "after-table"}},
+		{"return after success", table + "return", 0, []string{"cell-1", "after-table"}},
+		{"syntax error", "if (", 1, []string{"Missing condition"}},
+	} {
+		for name, path := range shells {
+			t.Run(tc.name+"/"+name, func(t *testing.T) {
+				t.Parallel()
+				r := &Runner{env: EnvInfo{OS: "windows", ShellName: name, ShellPath: path, IsPS: true}, defaultCWD: t.TempDir()}
+				res := r.Run(t.Context(), Request{CallID: "c-exit", Command: tc.script, Timeout: 60 * time.Second})
+				if res.ExitCode != tc.code {
+					t.Errorf("exit code = %d, want %d", res.ExitCode, tc.code)
+				}
+				rest := res.FormattedText
+				for _, w := range tc.want {
+					_, after, ok := strings.Cut(rest, w)
+					if !ok {
+						t.Fatalf("output lacks %q in the expected order: %q", w, res.FormattedText)
+					}
+					rest = after
+				}
+				if strings.Contains(res.FormattedText, "not-reached") {
+					t.Errorf("the script went on after an uncaught error: %q", res.FormattedText)
+				}
+			})
+		}
+	}
+}
+
 // The probe must reject something that is not a working PowerShell quickly.
 func TestProbeShellExecutableRejectsUnusableExecutable(t *testing.T) {
 	t0 := time.Now()

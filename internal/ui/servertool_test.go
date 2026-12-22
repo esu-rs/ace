@@ -3,14 +3,18 @@ package ui
 import (
 	"image"
 	"testing"
+	"time"
 
+	"gioui.org/f32"
 	"gioui.org/io/input"
+	"gioui.org/io/pointer"
 	"gioui.org/layout"
 	"gioui.org/op"
 	"gioui.org/unit"
 
 	"github.com/esu-rs/ace/internal/engine"
 	"github.com/esu-rs/ace/internal/hitl"
+	"github.com/esu-rs/ace/internal/provider"
 	"github.com/esu-rs/ace/internal/session"
 )
 
@@ -111,6 +115,53 @@ func TestBottomBarMarksAnUpperBoundContextSize(t *testing.T) {
 		}
 		if _, ok := labelContaining(renderedLabels(&router), want); !ok {
 			t.Errorf("upper bound %v: expected %q in the bottom bar, labels=%q", upper, want, renderedLabels(&router))
+		}
+	}
+}
+
+// The footer has the only Cancel button, so its status text must not push it
+// out of a narrow window.
+func TestBottomBarKeepsItsButtonInANarrowWindow(t *testing.T) {
+	env := newTestEnv(t, noopClient{})
+	a := env.app
+	for _, phase := range []string{"", "awaiting decision", "reviewing view_attachment"} {
+		btn := &a.compactBtn
+		if phase != "" {
+			btn = &a.cancelBtn
+		}
+		for _, width := range []int{1920, 1380, 1280, 960, 640} {
+			var ops op.Ops
+			var router input.Router
+			frame := func() (layout.Context, layout.Dimensions) {
+				ops.Reset()
+				gtx := layout.Context{
+					Ops:         &ops,
+					Source:      router.Source(),
+					Metric:      unit.Metric{PxPerDp: 1, PxPerSp: 1},
+					Constraints: layout.Constraints{Max: image.Pt(width, 860)},
+				}
+				dims := a.layoutBottomBar(gtx, engine.Telemetry{
+					MainModel: "anthropic/claude-haiku-5.5", MainEffort: "high", ReviewerModel: "openai/gpt-oss-120b", ReviewerEffort: "medium",
+					TLSStatus:    provider.TLSStatus{VersionName: "TLS 1.3", CurveName: "X25519MLKEM768"},
+					TokensPerSec: 245, CurrentInputTokens: 212_300, InputTokensUpperBound: true, TotalCostUSD: 12.3456,
+					MainModelTime: 65 * time.Minute, ReviewerModelTime: 12 * time.Minute, WallClockTime: 100 * time.Minute,
+					Busy: phase != "", Phase: phase,
+				}, true)
+				router.Frame(gtx.Ops)
+				return gtx, dims
+			}
+			_, dims := frame()
+			if dims.Size.X > width || dims.Size.Y > 60 {
+				t.Errorf("phase %q: the footer is %v in a %d px wide window", phase, dims.Size, width)
+			}
+			at := f32.Pt(float32(width-14-40), float32(dims.Size.Y)/2) // inside the button, 40 px from its right edge
+			router.Queue(
+				pointer.Event{Kind: pointer.Press, Source: pointer.Mouse, Buttons: pointer.ButtonPrimary, Position: at},
+				pointer.Event{Kind: pointer.Release, Source: pointer.Mouse, Position: at},
+			)
+			if gtx := (layout.Context{Ops: &ops, Source: router.Source()}); !btn.Clicked(gtx) {
+				t.Errorf("phase %q: no button to click in a %d px wide window", phase, width)
+			}
 		}
 	}
 }

@@ -5,7 +5,10 @@ package shell
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -138,6 +141,57 @@ func TestUnixShellIsSessionLeaderWithoutControllingTTY(t *testing.T) {
 	if !w.gone(3 * time.Second) {
 		w.kill()
 		t.Errorf("background child %d survived cancel", p.bg)
+	}
+}
+
+// A command that dies from a signal of its own must not look like a timeout or a
+// cancellation, which report -1.
+func TestUnixSignalDeathReportsShellExitCode(t *testing.T) {
+	runner := NewRunner(t.TempDir(), nil)
+	for _, tc := range []struct {
+		command string
+		want    int
+	}{
+		{"kill -SEGV $$", 139},
+		{"exec sh -c 'kill -KILL $$'", 137},
+		{"sh -c 'kill -TERM $$'; exit $?", 143},
+	} {
+		res := runner.Run(context.Background(), Request{CallID: "c-sig", Command: tc.command, Timeout: 20 * time.Second})
+		if res.ExitCode != tc.want || res.TimedOut || res.Canceled {
+			t.Errorf("%q: exit code %d (timed out %v, canceled %v), want %d", tc.command, res.ExitCode, res.TimedOut, res.Canceled, tc.want)
+		}
+	}
+}
+
+// Git must not ask for credentials through the desktop's SSH_ASKPASS dialog.
+func TestUnixGitDoesNotRunSSHAskpass(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("WWW-Authenticate", `Basic realm="ace"`)
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "asked")
+	helper := filepath.Join(dir, "askpass.sh")
+	if err := os.WriteFile(helper, []byte("#!/bin/sh\necho asked >>'"+marker+"'\necho someone\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SSH_ASKPASS", helper)
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_ASKPASS", "") // restored after the test
+	_ = os.Unsetenv("GIT_ASKPASS")
+	t.Setenv("no_proxy", "*")
+	res := NewRunner(dir, nil).Run(context.Background(), Request{CallID: "c-ask", Command: "git ls-remote " + srv.URL + "/repo.git", Timeout: 20 * time.Second})
+	if res.ExitCode != 128 || !strings.Contains(res.FormattedText, "terminal prompts disabled") {
+		t.Errorf("git should fail without prompting: %+v", res)
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Error("git ran the SSH_ASKPASS helper")
 	}
 }
 
