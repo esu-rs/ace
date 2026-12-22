@@ -28,6 +28,7 @@ Environment:
 - Native shell: %s (%s)%s
 - Workspace directory: %s
 - Protected harness directory: %s
+- ace itself: the open-source agentic coding harness that you run in, at https://github.com/esu-rs/ace. Look there when you need to know how ace works; its source may be newer than this build.
 
 # Doing the work
 

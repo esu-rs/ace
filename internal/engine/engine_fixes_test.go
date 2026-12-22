@@ -1151,7 +1151,7 @@ func TestDecisionPivotWithReusedCallIDDoesNotInheritPriorQA(t *testing.T) {
 func TestPromptsAreFormattedCompletely(t *testing.T) {
 	env := shell.EnvInfo{OS: "linux", Arch: "amd64", ShellName: "bash", ShellPath: "/bin/bash", Warning: "a shell warning"}
 	sys := BuildSystemPrompt("/work/project", "/home/me/.ace_harness", env)
-	for _, want := range []string{"linux / amd64", "bash (/bin/bash)", "a shell warning", "/work/project", "harness directory (/home/me/.ace_harness)", "400000", "100000"} {
+	for _, want := range []string{"linux / amd64", "bash (/bin/bash)", "a shell warning", "/work/project", "harness directory (/home/me/.ace_harness)", "400000", "100000", "https://github.com/esu-rs/ace"} {
 		if !strings.Contains(sys, want) {
 			t.Errorf("system prompt is missing %q", want)
 		}
