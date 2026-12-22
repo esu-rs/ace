@@ -298,6 +298,18 @@ func (r *Reviewer) ask(ctx context.Context, topLevel []session.TopLevelEntry, pr
 		Parts: []session.ContentPart{{Kind: session.PartText, Text: formatProposal(prop)}},
 	})
 
+	// Every request ends with another proposal, so mark the parts that stay: the
+	// rubric, and the transcript up to the human's newest message.
+	if provider.NeedsCacheBreakpoints(r.model) {
+		input[0].CacheBreakpoint = true
+		for i := len(input) - 2; i > 0; i-- {
+			if input[i].Role == session.RoleUser {
+				input[i].CacheBreakpoint = true
+				break
+			}
+		}
+	}
+
 	req := provider.Request{
 		Model:        r.model,
 		Effort:       r.effort,

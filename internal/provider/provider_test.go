@@ -1049,3 +1049,15 @@ func TestBuildResponsesPayloadEncodesMaxReasoningEffort(t *testing.T) {
 		t.Fatalf("expected reasoning={effort:max, summary:auto}, got %#v", decoded["reasoning"])
 	}
 }
+
+func TestCacheBreakpointOnTheWire(t *testing.T) {
+	msg := session.Item{Kind: session.KindMessage, Role: session.RoleUser, Parts: []session.ContentPart{{Kind: session.PartText, Text: "Hi"}}, CacheBreakpoint: true}
+	raw, err := encodeMessageItem(msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const want = `{"content":[{"prompt_cache_breakpoint":{"mode":"explicit"},"text":"Hi","type":"input_text"}],"role":"user","type":"message"}`
+	if string(raw) != want {
+		t.Errorf("got  %s\nwant %s", raw, want)
+	}
+}

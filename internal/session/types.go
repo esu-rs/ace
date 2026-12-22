@@ -63,6 +63,9 @@ type Item struct {
 	Phase string        `json:"phase,omitempty"` // optional "commentary" | "final_answer"
 	// HarnessNote marks a message that ace wrote itself (see NewHarnessNote).
 	HarnessNote bool `json:"harness_note,omitempty"`
+	// CacheBreakpoint asks the provider to cache the request up to the end of
+	// this system or user message. It belongs to one request and is never saved.
+	CacheBreakpoint bool `json:"-"`
 
 	// Reasoning fields (KindReasoning); RawItem also holds KindServerTool items.
 	ReasoningID      string          `json:"reasoning_id,omitempty"`

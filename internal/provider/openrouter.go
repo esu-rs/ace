@@ -498,6 +498,15 @@ func encodeInputItems(items []session.Item, fallbackMultimodalToolOutput bool) (
 	return out, hasMultimodalToolOut, nil
 }
 
+// NeedsCacheBreakpoints reports whether the model reuses only those prompt
+// prefixes that ended at a marked point of an earlier request. The top-level
+// cache_control marks the end of every request, which is enough as long as each
+// request extends the one before it; otherwise, set Item.CacheBreakpoint. Other
+// models find the longest common prefix themselves.
+func NeedsCacheBreakpoints(model string) bool {
+	return strings.Contains(model, "anthropic/")
+}
+
 func encodeMessageItem(it session.Item) (json.RawMessage, error) {
 	role := it.Role
 	if role != session.RoleSystem && role != session.RoleUser && role != session.RoleAssistant {
@@ -514,7 +523,7 @@ func encodeMessageItem(it session.Item) (json.RawMessage, error) {
 		}
 		return json.Marshal(msg)
 	}
-	if len(it.Parts) == 1 && it.Parts[0].Kind == session.PartText {
+	if len(it.Parts) == 1 && it.Parts[0].Kind == session.PartText && !it.CacheBreakpoint {
 		msg := map[string]any{
 			"type":    "message",
 			"role":    string(role),
@@ -544,6 +553,9 @@ func encodeMessageItem(it session.Item) (json.RawMessage, error) {
 			return nil, err
 		}
 		parts = append(parts, part)
+	}
+	if it.CacheBreakpoint {
+		parts[len(parts)-1]["prompt_cache_breakpoint"] = map[string]string{"mode": "explicit"}
 	}
 	msg := map[string]any{
 		"type":    "message",
