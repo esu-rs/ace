@@ -16,8 +16,8 @@ var (
 
 // filePicker opens native OS file-selection dialogs using only standard Gio
 // view events and transitive dependencies already required by gioui.org
-// (Win32 GetOpenFileNameW on Windows; XDG Desktop Portal over D-Bus on Linux),
-// avoiding any dependency on gioui.org/x.
+// (Win32 GetOpenFileNameW on Windows; NSOpenPanel on macOS; XDG Desktop Portal
+// over D-Bus on Linux), avoiding any dependency on gioui.org/x.
 type filePicker struct {
 	mu sync.Mutex
 	os filePickerOS
@@ -37,9 +37,9 @@ func (p *filePicker) listenEvents(evt event.Event) {
 // chooseFile shows a file-selection dialog filtered to extensions and returns
 // the chosen local path without opening it; callers apply their own checks
 // before opening. It returns errFilePickerCanceled if the user dismisses the
-// dialog or ctx is canceled. Where the platform supports it (the XDG portal),
-// canceling ctx also closes the dialog; the modal Win32 dialog cannot be
-// closed from ace and only returns once the user dismisses it.
+// dialog or ctx is canceled. Canceling ctx also closes the dialog on macOS and
+// Linux; the modal Win32 dialog cannot be closed from ace and only returns once
+// the user dismisses it.
 func (p *filePicker) chooseFile(ctx context.Context, extensions ...string) (string, error) {
 	if p == nil {
 		return "", errFilePickerUnsupported

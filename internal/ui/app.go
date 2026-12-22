@@ -220,6 +220,10 @@ type App struct {
 	// openExternal hands a validated link to the operating system (openURL);
 	// tests replace it so no real handler is launched.
 	openExternal func(rawURL string) error
+	// clipboardImage returns a function that reads the image on the clipboard,
+	// or nil if there is none to attach (see handlePaste). NewApp sets the
+	// platform's; tests replace it.
+	clipboardImage func(*app.Window) func() ([]byte, error)
 	// redraw requests a new frame from any goroutine; it is a no-op until
 	// Run attaches a window.
 	redraw func()
@@ -272,6 +276,7 @@ type App struct {
 	composer        widget.Editor
 	composerPad     gesture.Click // the padding around the composer's text
 	submitting      bool          // a submitComposer send is in flight
+	submitWaiting   bool          // a send waits for the attachments being loaded
 	attachBtn       widget.Clickable
 	attachDelClicks map[uint64]*widget.Clickable
 	sendBtn         widget.Clickable
@@ -346,6 +351,7 @@ func NewApp(eng *engine.Engine) *App {
 		harnessDir:      harnessDir,
 		submitUserInput: eng.SubmitUserInput,
 		openExternal:    openURL,
+		clipboardImage:  clipboardImage,
 		redraw:          func() {},
 		board:           b,
 		telemetry:       tel,
@@ -499,6 +505,7 @@ func (a *App) Run(w *app.Window) error {
 		evt := w.Event()
 		a.picker.listenEvents(evt)
 		icon.listenEvents(evt)
+		colorTitleBar(evt)
 		switch e := evt.(type) {
 		case app.DestroyEvent:
 			// Close a portal file chooser that is still open for this window.
@@ -2945,7 +2952,10 @@ func (a *App) snapshotComposer() composerView {
 		ids:         append([]uint64(nil), a.pendingAttachmentIDs...),
 		picking:     a.pickingFile,
 	}
-	if a.attachLoading > 0 {
+	switch {
+	case a.attachLoading > 0 && a.submitWaiting:
+		v.status = append(v.status, composerStatus{"Attaching, then sending… (Enter again to send without it)", uiPalette.TextMuted})
+	case a.attachLoading > 0:
 		v.status = append(v.status, composerStatus{"Attaching…", uiPalette.TextMuted})
 	}
 	if a.submitting {
@@ -2982,6 +2992,7 @@ func (a *App) layoutComposer(gtx layout.Context, tel engine.Telemetry) layout.Di
 			gtx.Execute(key.FocusCmd{Tag: &a.composer})
 		}
 	}
+	a.handlePaste(gtx)
 	for {
 		ev, ok := a.composer.Update(gtx)
 		if !ok {
@@ -3005,6 +3016,7 @@ func (a *App) layoutComposer(gtx layout.Context, tel engine.Telemetry) layout.Di
 			a.handleComposerFileDrop(de.Open())
 		}
 	}
+	a.submitOnceAttached()
 
 	// Process remove clicks on pending attachment chips using monotonic chip IDs
 	// so deleting chip 0 never aliases chip 1's widget.Clickable on the same frame.
@@ -3431,7 +3443,9 @@ func (a *App) launchAttachmentPicker() {
 // message, inline images included, to the session log and syncs it to disk
 // before accepting it, which must not stall the frame loop. The composer keeps
 // its content until the engine has accepted the message, and a submit while
-// another is in flight is ignored. It runs on the UI goroutine.
+// another is in flight is ignored. While an attachment is being loaded, which
+// can take a moment after a paste, the first submit waits for it and the
+// second doesn't. It runs on the UI goroutine.
 func (a *App) submitComposer() {
 	if a.submitting {
 		return
@@ -3439,6 +3453,12 @@ func (a *App) submitComposer() {
 	raw := a.composer.Text()
 	txt := strings.TrimSpace(raw)
 	a.mu.Lock()
+	if a.attachLoading > 0 && !a.submitWaiting {
+		a.submitWaiting = true
+		a.mu.Unlock()
+		return
+	}
+	a.submitWaiting = false
 	a.syncAttachmentIDsLocked()
 	attachments := append([]session.ContentPart(nil), a.pendingAttachments...)
 	sentIDs := append([]uint64(nil), a.pendingAttachmentIDs...)
@@ -3453,6 +3473,22 @@ func (a *App) submitComposer() {
 		err := submit(txt, attachments)
 		a.postUI(func() { a.finishSubmit(raw, sentIDs, err) }, true)
 	}()
+}
+
+// submitOnceAttached sends the message that was waiting for its attachments
+// once they are loaded. If one failed, the message stays in the composer, next
+// to the error. It runs on the UI goroutine.
+func (a *App) submitOnceAttached() {
+	a.mu.Lock()
+	loading, failed := a.attachLoading > 0, len(a.attachErrs) > 0
+	a.mu.Unlock()
+	if !a.submitWaiting || loading {
+		return
+	}
+	a.submitWaiting = false
+	if !failed {
+		a.submitComposer()
+	}
 }
 
 // finishSubmit applies the outcome of a submission started by submitComposer

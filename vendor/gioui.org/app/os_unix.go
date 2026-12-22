@@ -19,6 +19,12 @@ const (
 	passwordManagerHintValue = "secret"
 )
 
+// ace patch: paste-images
+// clipboardImageTypes are the image types that a clipboard read accepts, in
+// order of preference, when the clipboard holds no text. The type of the
+// resulting transfer.DataEvent says which one it is.
+var clipboardImageTypes = []string{"image/png", "image/jpeg", "image/bmp"}
+
 type X11ViewEvent struct {
 	// Display is a pointer to the X11 Display created by XOpenDisplay.
 	Display unsafe.Pointer

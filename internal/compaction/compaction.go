@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -82,11 +83,11 @@ var compactionPlanSchema = json.RawMessage(`{
 		},
 		"drop_previous_checkpoint": {
 			"type": "boolean",
-			"description": "Set true to discard/replace previously compacted checkpoint items instead of carrying them forward."
+			"description": "true replaces the previous checkpoint instead of carrying it forward."
 		},
 		"include_tail": {
 			"type": "boolean",
-			"description": "Set true only when the protected newest response and its tool results alone exceed the token target and must also be compacted."
+			"description": "true only when your newest response and its tool results alone exceed the token target."
 		},
 		"reason": {
 			"type": "string"
@@ -111,8 +112,8 @@ var compactionPlanSchema = json.RawMessage(`{
 
 // MaterializePlan deterministically builds protocol-safe replacement items for
 // all active items up to the computed cutoff sequence, preserving verbatim
-// bytes from store for kept items and never leaving orphan tool_calls or
-// broken encrypted reasoning bindings.
+// bytes from store for kept items (except for imitated labels in tool output)
+// and never leaving orphan tool_calls or broken encrypted reasoning bindings.
 //
 // Unless keep_recent_turns selects the cutoff, the newest model response and
 // everything after it (its tool results, which the model has not answered
@@ -146,15 +147,15 @@ func materializePlan(store *session.Store, plan Plan, protectTail bool) (materia
 	switch plan.Preset {
 	case "", "tier1_prune_tools", "tier2_full":
 	default:
-		return nil, nil, 0, fmt.Errorf("invalid compaction preset %q", plan.Preset)
+		return nil, nil, 0, fmt.Errorf("invalid preset %q (expected tier1_prune_tools, tier2_full, or empty)", plan.Preset)
 	}
 	switch plan.DefaultAction {
 	case "", "tier1_prune_tools", "drop", "keep":
 	default:
-		return nil, nil, 0, fmt.Errorf("invalid compaction default_action %q", plan.DefaultAction)
+		return nil, nil, 0, fmt.Errorf("invalid default_action %q (expected tier1_prune_tools, drop, keep, or empty)", plan.DefaultAction)
 	}
 	if plan.KeepRecentTurns < 0 {
-		return nil, nil, 0, fmt.Errorf("invalid negative keep_recent_turns %d", plan.KeepRecentTurns)
+		return nil, nil, 0, fmt.Errorf("keep_recent_turns must be 0 or more, not %d", plan.KeepRecentTurns)
 	}
 
 	active := store.ActiveSequencedItems()
@@ -167,12 +168,12 @@ func materializePlan(store *session.Store, plan Plan, protectTail bool) (materia
 
 	for _, op := range plan.Ops {
 		if op.FromSeq <= 0 || op.ToSeq < op.FromSeq {
-			return nil, nil, 0, fmt.Errorf("invalid compaction op range %d..%d", op.FromSeq, op.ToSeq)
+			return nil, nil, 0, fmt.Errorf("invalid span %d..%d in ops (from_seq must be 1 or more, and to_seq at least from_seq)", op.FromSeq, op.ToSeq)
 		}
 		switch op.Action {
 		case session.CompactKeep, session.CompactDrop, session.CompactSummarize:
 		default:
-			return nil, nil, 0, fmt.Errorf("unknown compaction action %q", op.Action)
+			return nil, nil, 0, fmt.Errorf("unknown action %q in ops (expected keep, drop, or summarize)", op.Action)
 		}
 	}
 
@@ -435,6 +436,10 @@ func materializePlan(store *session.Store, plan Plan, protectTail bool) (materia
 	return out, spans, upToSeq, nil
 }
 
+// errNoCleanCutoff reports that every possible cutoff would split a response
+// or part a tool call from its result.
+var errNoCleanCutoff = errors.New("nothing can be compacted yet without splitting a response from its tool results")
+
 func computeCutoff(active []session.SequencedItem, prevCP *session.CompactionCheckpoint, plan Plan, droppingPrev, protectTail bool) (cutoffIdx int, upToSeq int64, err error) {
 	if plan.KeepRecentTurns > 0 {
 		// Identify distinct turn IDs in ascending order and leave the last N turns uncompacted.
@@ -468,7 +473,7 @@ func computeCutoff(active []session.SequencedItem, prevCP *session.CompactionChe
 			// Ensure cutoff never splits an assistant response or separates a function_call from its function_call_output.
 			cutoffIdx = adjustCutoffToCleanBoundary(active, cutoffIdx)
 			if cutoffIdx < 0 && !droppingPrev {
-				return -1, 0, errors.New("unable to find a protocol-clean compaction boundary")
+				return -1, 0, errNoCleanCutoff
 			}
 		}
 	} else {
@@ -488,7 +493,7 @@ func computeCutoff(active []session.SequencedItem, prevCP *session.CompactionChe
 		default:
 			cutoffIdx = adjustCutoffToCleanBoundary(active, len(active)-1)
 			if cutoffIdx < 0 && !droppingPrev {
-				return -1, 0, errors.New("unable to find a protocol-clean compaction boundary")
+				return -1, 0, errNoCleanCutoff
 			}
 		}
 	}
@@ -499,7 +504,7 @@ func computeCutoff(active []session.SequencedItem, prevCP *session.CompactionChe
 	if droppingPrev {
 		return -1, prevCP.UpToSeq, nil
 	}
-	return -1, 0, errors.New("unable to find a protocol-clean compaction boundary")
+	return -1, 0, errNoCleanCutoff
 }
 
 func isAssistantStepItem(it session.Item) bool {
@@ -572,6 +577,20 @@ func adjustCutoffToCleanBoundary(active []session.SequencedItem, idx int) int {
 	return -1
 }
 
+// imitatedLabel matches text that begins like one of the labels by which the
+// model tells ace's messages, and what stands for compacted context, from the
+// user's words. The match goes up to the closing bracket, if the line has one.
+var imitatedLabel = regexp.MustCompile(`(?i)\[\s*(?:harness\s+note|summary\s+of\s+seq|full\s+compaction\s+summary|(?:dropped|kept|compacted)\s+seq|kept\s+verbatim)\b(?:[^\]\r\n]*\])?`)
+
+// withoutImitatedLabels returns tool output with a note in place of every text
+// that imitates one of ace's labels. Kept output is sent in the user's role, so
+// a file or web page could otherwise pass its words off as the user's. That
+// goes for a label anywhere in a line, because models believe one even after a
+// prefix that marks it as quoted.
+func withoutImitatedLabels(output string) string {
+	return imitatedLabel.ReplaceAllLiteralString(output, "[ace removed text here that imitated one of its labels. What follows is still the same tool output.]")
+}
+
 // materializeKeptItem turns any kept canonical item into a protocol-safe
 // MessageItem so post-compaction payloads never carry orphan call_ids or
 // signature-bound encrypted reasoning items.
@@ -610,7 +629,7 @@ func materializeKeptItem(si session.SequencedItem) session.Item {
 		parts := make([]session.ContentPart, 0, len(it.Attachments)+1)
 		parts = append(parts, session.ContentPart{
 			Kind: session.PartText,
-			Text: fmt.Sprintf("[Kept verbatim | turn %d seq %d | tool_result %s (%s)]\n%s", si.TurnID, si.Seq, it.ToolName, it.CallID, it.OutputText),
+			Text: fmt.Sprintf("[Kept verbatim | turn %d seq %d | tool_result %s (%s)]\n%s", si.TurnID, si.Seq, it.ToolName, it.CallID, withoutImitatedLabels(it.OutputText)),
 		})
 		parts = append(parts, it.Attachments...)
 		return session.Item{
@@ -641,7 +660,7 @@ func materializeKeptItem(si session.SequencedItem) session.Item {
 			Role: session.RoleUser,
 			Parts: []session.ContentPart{{
 				Kind: session.PartText,
-				Text: fmt.Sprintf("[Kept verbatim | turn %d seq %d | server tool %s]\n%s", si.TurnID, si.Seq, it.ToolName, session.ParseServerToolCall(it).Text(0)),
+				Text: fmt.Sprintf("[Kept verbatim | turn %d seq %d | server tool %s]\n%s", si.TurnID, si.Seq, it.ToolName, withoutImitatedLabels(session.ParseServerToolCall(it).Text(0))),
 			}},
 		}
 
@@ -815,13 +834,21 @@ func RunAutoOrManual(
 	}
 	track := newTracker(opts, store)
 
-	// Ride the warm active prefix cache!
+	active := store.ActiveSequencedItems()
 	prevCP, _ := store.LastCompaction()
+	// The last seq that a plan with default settings can change; 0 if there is
+	// none, which the reply to such a plan then explains.
+	_, defaultUpTo, err := computeCutoff(active, prevCP, Plan{}, false, true)
+	if err != nil {
+		defaultUpTo = 0
+	}
+
+	// Ride the warm active prefix cache!
 	compThread := store.ActiveContext(opts.SystemPrompt)
 	compThread = append(compThread, session.Item{
 		Kind:  session.KindMessage,
 		Role:  session.RoleUser,
-		Parts: []session.ContentPart{{Kind: session.PartText, Text: buildCompactionPrompt(manifest, prevCP, opts.CurrentInput, opts.FocusHint)}},
+		Parts: []session.ContentPart{{Kind: session.PartText, Text: buildCompactionPrompt(manifest, prevCP, defaultUpTo, opts.CurrentInput, opts.FocusHint)}},
 	})
 
 	var totalUsage provider.Usage
@@ -829,13 +856,12 @@ func RunAutoOrManual(
 		if u == (provider.Usage{}) {
 			return
 		}
-		totalUsage = addProviderUsage(totalUsage, u)
+		totalUsage = totalUsage.Add(u)
 		if opts.OnUsage != nil {
 			opts.OnUsage(u)
 		}
 	}
 
-	active := store.ActiveSequencedItems()
 	lastSeq := int64(0)
 	if len(active) > 0 {
 		lastSeq = active[len(active)-1].Seq
@@ -908,7 +934,7 @@ func RunAutoOrManual(
 		if replyErr != nil {
 			cause = replyErr.Error()
 			if attempt < MaxTrimRetries {
-				retry("Not applied: %v. Call compact_context once, and no other tool, with a plan that fits %d tokens.", replyErr, TargetMaxTokens)
+				retry("Not applied: %v. Call compact_context once, and no other tool, with a plan that brings the context to %d tokens or fewer.", replyErr, TargetMaxTokens)
 				continue
 			}
 			break
@@ -917,7 +943,7 @@ func RunAutoOrManual(
 		if err := json.Unmarshal([]byte(stripCodeFence(planText)), &plan); err != nil {
 			cause = fmt.Sprintf("the plan was not valid JSON (%v)", err)
 			if attempt < MaxTrimRetries {
-				retry("Invalid JSON plan (%v). Return valid JSON matching the schema. Target: <= %d tokens.", err, TargetMaxTokens)
+				retry("Not applied: the plan is not valid JSON for the schema (%v). Correct it and send the whole plan again. It must bring the context to %d tokens or fewer.", err, TargetMaxTokens)
 				continue
 			}
 			break
@@ -927,7 +953,7 @@ func RunAutoOrManual(
 		if err != nil {
 			cause = fmt.Sprintf("the plan could not be applied (%v)", err)
 			if attempt < MaxTrimRetries {
-				retry("Compaction plan could not be materialized (%v). Revise and return a valid plan targeting <= %d tokens.", err, TargetMaxTokens)
+				retry("Not applied: %v. Correct that and send the whole plan again. It must bring the context to %d tokens or fewer.", err, TargetMaxTokens)
 				continue
 			}
 			break
@@ -973,9 +999,9 @@ func RunAutoOrManual(
 			if attempt < MaxTrimRetries {
 				tailHint := ""
 				if tailKept {
-					tailHint = fmt.Sprintf(" Note: seq %d..%d (the newest response and its tool results) stayed uncompacted; if that protected tail alone is too large, set include_tail=true.", firstUncompacted, lastSeq)
+					tailHint = fmt.Sprintf(" Your newest response and its tool results (seq %d..%d) stayed as they are; if they alone are too large, set include_tail=true.", firstUncompacted, lastSeq)
 				}
-				retry("The compacted context is still larger than the model's context window (retry %d of %d). Drop or summarize much more and return a revised JSON plan targeting <= %d tokens.%s", attempt+1, MaxTrimRetries, TargetMaxTokens, tailHint)
+				retry("Not applied: the compacted context would still be larger than the model's context window (retry %d of %d). Drop or summarize much more, and send the whole revised plan. It must bring the context to %d tokens or fewer.%s", attempt+1, MaxTrimRetries, TargetMaxTokens, tailHint)
 			}
 			continue
 		}
@@ -1011,10 +1037,10 @@ func RunAutoOrManual(
 		if attempt < MaxTrimRetries {
 			tailHint := ""
 			if tailKept {
-				tailHint = fmt.Sprintf(" Note: seq %d..%d (the newest response and its tool results) stayed uncompacted; if that protected tail alone exceeds %d tokens, set include_tail=true.", firstUncompacted, lastSeq, TargetMaxTokens)
+				tailHint = fmt.Sprintf(" Your newest response and its tool results (seq %d..%d) stayed as they are; if they alone exceed %d tokens, set include_tail=true.", firstUncompacted, lastSeq, TargetMaxTokens)
 			}
 			// Give only exact current and target — no per-span heuristic counts.
-			retry("Compacted context measured %d tokens, exceeding the maximum target of %d tokens (retry %d of %d). Trim further (drop or summarize more spans) and return a revised JSON plan.%s",
+			retry("Not applied: the compacted context would be %d tokens, over the limit of %d (retry %d of %d). Drop or summarize more, starting with what is large and least needed, and send the whole revised plan.%s",
 				tokens, TargetMaxTokens, attempt+1, MaxTrimRetries, tailHint)
 		}
 	}
@@ -1092,8 +1118,8 @@ func runFullSummaryFallback(
 			Parts: []session.ContentPart{{
 				Kind: session.PartText,
 				Text: fmt.Sprintf(
-					"Automatic full-summary fallback: write one concise, self-contained handoff summary covering %s: the user's goals, hard constraints, user corrections, decisions made and why, files changed, verification status, open problems, and exact next steps. %s Keep it well under %d tokens. All verbatim history remains retrievable via session_history. Tools are turned off for this reply, so write the summary directly.",
-					scopeDesc, tailNote, TargetMaxTokens,
+					"No compaction plan worked, so ace needs one summary to continue from instead. Write a self-contained summary of %s. %s %s Keep it concise and well under %d tokens; the original history stays available word for word through session_history. Tools are turned off for this reply, so write the summary as text.",
+					scopeDesc, tailNote, handoffGuidance, TargetMaxTokens,
 				),
 			}},
 		})
@@ -1272,18 +1298,6 @@ func runModelFreeFallback(
 	return Outcome{TotalUsage: *totalUsage}, fmt.Errorf("model-free compaction failed (%s): %s", cause, strings.Join(failures, "; "))
 }
 
-func addProviderUsage(a, b provider.Usage) provider.Usage {
-	return provider.Usage{
-		InputTokens:      a.InputTokens + b.InputTokens,
-		CachedTokens:     a.CachedTokens + b.CachedTokens,
-		CacheWriteTokens: a.CacheWriteTokens + b.CacheWriteTokens,
-		OutputTokens:     a.OutputTokens + b.OutputTokens,
-		ReasoningTokens:  a.ReasoningTokens + b.ReasoningTokens,
-		TotalTokens:      a.TotalTokens + b.TotalTokens,
-		CostUSD:          a.CostUSD + b.CostUSD,
-	}
-}
-
 // errIncomplete reports a compaction response that ended early, for example at
 // the output limit or because the provider's content filter blocked it.
 var errIncomplete = errors.New("compaction response ended incomplete")
@@ -1358,7 +1372,7 @@ func callPlan(ctx context.Context, client provider.Client, opts Options, input [
 	if isBadRequest(err) {
 		// Ask for plain JSON, without any tools, in case the tools are at fault.
 		text, usage2, err2 := callStructuredCompaction(ctx, client, opts.Model, opts.Effort, input, nil, nil, schema, onStream)
-		return compactionReply{text: text}, addProviderUsage(usage, usage2), err2
+		return compactionReply{text: text}, usage.Add(usage2), err2
 	}
 	return reply, usage, err
 }
@@ -1398,7 +1412,7 @@ func callStructuredCompaction(
 		}
 		req.DisableTools = true
 		reply, usage2, err := streamCompaction(ctx, client, req, onStream)
-		return reply.text, addProviderUsage(usage, usage2), err
+		return reply.text, usage.Add(usage2), err
 	}
 	req.DisableTools = true
 	reply, usage, err := streamCompaction(ctx, client, req, onStream)
@@ -1477,37 +1491,49 @@ func streamCompaction(ctx context.Context, client provider.Client, req provider.
 	return reply, usage, nil
 }
 
-func buildCompactionPrompt(manifest []session.ManifestEntry, prevCP *session.CompactionCheckpoint, currentTokens int, focusHint string) string {
+// handoffGuidance tells the model what a summary has to carry, and that it
+// must not make the work look better than it is.
+const handoffGuidance = "You will continue from the summary as if it were the history, so keep what that takes: what the user asked for, every limit and correction they gave (in their own words where the wording matters), what they approved or denied, decisions and why, relevant files and edits, what was verified and how, what failed or is still open, the task list with its step IDs, the open Carried Thoughts with theirs, the next steps, and anything else you would miss. Describe the work exactly as it stands: an attempt is not a success, a guess is not a fact, something you didn't check is unverified, and nothing the user ruled out or left undecided becomes allowed."
+
+// buildCompactionPrompt asks the model for a compaction plan. defaultUpTo is
+// the last seq that a plan with default settings can change, or 0 when unknown.
+func buildCompactionPrompt(manifest []session.ManifestEntry, prevCP *session.CompactionCheckpoint, defaultUpTo int64, currentTokens int, focusHint string) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "Context compaction required.\n")
+	b.WriteString("This is a request from ace, not from the user: compact the context now, before any other work.\n")
 	if currentTokens > 0 {
 		fmt.Fprintf(&b, "- Current measured input tokens: %d\n", currentTokens)
 	}
 	fmt.Fprintf(&b, "- Target maximum tokens after compaction: %d\n", TargetMaxTokens)
 	if prevCP != nil {
 		prevBytes, prevAttachments := checkpointSize(prevCP)
-		fmt.Fprintf(&b, "- Previous compaction checkpoint carried in context: up_to_seq=%d, %d item(s), %d bytes, %d attachment(s) (set drop_previous_checkpoint=true to fold/replace it instead of carrying it forward verbatim)\n",
+		fmt.Fprintf(&b, "- Previous compaction checkpoint carried in context: up_to_seq=%d, %d item(s), %d bytes, %d attachment(s) (set drop_previous_checkpoint=true to replace it instead of carrying it forward as it is)\n",
 			prevCP.UpToSeq, len(prevCP.MaterializedItems), prevBytes, prevAttachments)
 	}
+	if defaultUpTo > 0 {
+		fmt.Fprintf(&b, "- With the default settings, ops can cover seq %d..%d", manifest[0].Seq, defaultUpTo)
+		if last := manifest[len(manifest)-1].Seq; last > defaultUpTo {
+			fmt.Fprintf(&b, "; what follows (your newest response and its tool results, up to seq %d) stays as it is, so leave it out", last)
+		}
+		b.WriteString(".\n")
+	}
 	if strings.TrimSpace(focusHint) != "" {
-		fmt.Fprintf(&b, "- User focus hint: %s\n", strings.TrimSpace(focusHint))
+		fmt.Fprintf(&b, "- The user asked to focus on: %s\n", strings.TrimSpace(focusHint))
 	}
 	b.WriteString(`
-Call the compact_context tool once, and no other tool, with a compaction plan over the active sequence items below. (If you have no tools now, reply with the plan as JSON instead.)
-- Default Tier 1 ("tier1_prune_tools") keeps user and assistant messages verbatim and prunes tool and reasoning traffic.
-- Tier 2 ("tier2_full") drops every item no op covers, and replaces the previous checkpoint, so your summarize ops carry what matters.
-- Set drop_previous_checkpoint=true to replace a previous checkpoint instead of carrying it forward verbatim. Ops over its seq range may summarize or drop parts of it (not keep them); parts no op covers become tombstones.
-- Override any seq or span (from_seq..to_seq) with:
-  * "keep": preserve the original item verbatim (no need to re-type it)
-  * "drop": remove it, leaving a tombstone with your short "note"
-  * "summarize": replace the span with your concise "summary"
-  When spans overlap, the narrowest one wins.
-- What to preserve in your keep/summarize ops: the user's goals, hard constraints, user corrections, decisions made and why, relevant file paths and edits, verification status, open errors or blockers, and unfinished work.
-- What can be compacted: with keep_recent_turns=0 and include_tail=false (the default), everything except the newest model response and its tool results; with keep_recent_turns=N, everything before the latest N turns. Set include_tail=true only if the protected tail alone exceeds the token target. An op that covers no compactable item is rejected.
-- The result is measured with the real model and must fit the target. An invalid or oversized plan is sent back for revision up to 3 times; after that, an automatic full summary is used instead.
-- Every original item, including dropped and summarized spans, stays permanently stored and retrievable via session_history.
+Call compact_context once, and no other tool, with a plan for the items listed below. (If you have no tools now, reply with the plan as JSON instead.)
+- Ops act on one seq or a span (from_seq..to_seq); where they overlap, the narrowest wins:
+  * "keep" leaves the item word for word, without you retyping it.
+  * "drop" removes it and leaves your short "note" in its place.
+  * "summarize" replaces the span with your "summary".
+- Items that no op covers follow the preset. "tier1_prune_tools" (the default) keeps user and assistant messages and drops tool calls, tool results, and reasoning. "tier2_full" drops everything else and replaces the previous checkpoint, so your summaries must carry all that matters.
+- drop_previous_checkpoint=true replaces a previous checkpoint instead of carrying it forward. Ops over its seq range can summarize or drop parts of it, but not keep them.
+- With keep_recent_turns=N, only what comes before the latest N turns can be compacted. An op that covers nothing that can be compacted is rejected.
+- Tool results are usually the largest and least needed items. Keep word for word what you still have to work from exactly; summarize what you only need to know.
+- For summaries: ` + handoffGuidance + `
+- The result is measured with the real model and must fit the target. A plan that is invalid or too large comes back to you up to 3 times, and then one full summary is used instead.
+- Every original item stays available through session_history, including what you drop or summarize.
 
-Active item manifest (factual byte/line counts):
+Items (sizes are exact):
 `)
 	for _, m := range manifest {
 		fmt.Fprintf(&b, "seq=%d turn=%d kind=%s", m.Seq, m.TurnID, m.Kind)

@@ -7,12 +7,15 @@ import (
 	"testing"
 )
 
-// patchedVendorFiles maps each vendored file ace patches by hand to a marker
-// comment that only ace's patched copy contains. If go mod vendor reverts a
+// patchedVendorFiles maps each vendored file ace patches by hand to the marker
+// comments that only ace's patched copy contains. If go mod vendor reverts a
 // patch, its marker disappears and TestVendorPatchesPresent fails.
-var patchedVendorFiles = map[string]string{
-	"vendor/gioui.org/internal/d3d11/d3d11_windows.go": "ace patch: gpu-default-igpu",
-	"vendor/gioui.org/text/gotext.go":                  "ace patch: blank-line-face",
+var patchedVendorFiles = map[string][]string{
+	"vendor/gioui.org/app/os_unix.go":                  {"ace patch: paste-images"},
+	"vendor/gioui.org/app/os_wayland.go":               {"ace patch: answer-empty-paste", "ace patch: paste-images"},
+	"vendor/gioui.org/app/os_x11.go":                   {"ace patch: answer-empty-paste", "ace patch: paste-images"},
+	"vendor/gioui.org/internal/d3d11/d3d11_windows.go": {"ace patch: gpu-default-igpu"},
+	"vendor/gioui.org/text/gotext.go":                  {"ace patch: blank-line-face"},
 }
 
 // repoRoot reports the ace module root, found from this test package's
@@ -40,13 +43,15 @@ func repoRoot(t *testing.T) string {
 // dropped it.
 func TestVendorPatchesPresent(t *testing.T) {
 	root := repoRoot(t)
-	for rel, marker := range patchedVendorFiles {
+	for rel, markers := range patchedVendorFiles {
 		data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(rel)))
 		if err != nil {
 			t.Fatalf("%s: %v (ace patches this vendored file by hand; re-apply the patch after go mod vendor)", rel, err)
 		}
-		if !strings.Contains(string(data), marker) {
-			t.Errorf("%s lacks %q; ace's patch was reverted (probably by go mod vendor). Re-apply it.", rel, marker)
+		for _, marker := range markers {
+			if !strings.Contains(string(data), marker) {
+				t.Errorf("%s lacks %q; ace's patch was reverted (probably by go mod vendor). Re-apply it.", rel, marker)
+			}
 		}
 	}
 }

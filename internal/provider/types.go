@@ -84,6 +84,19 @@ type Usage struct {
 	CostUSD          float64 `json:"cost_usd"`
 }
 
+// Add returns the sum of u and v.
+func (u Usage) Add(v Usage) Usage {
+	return Usage{
+		InputTokens:      u.InputTokens + v.InputTokens,
+		CachedTokens:     u.CachedTokens + v.CachedTokens,
+		CacheWriteTokens: u.CacheWriteTokens + v.CacheWriteTokens,
+		OutputTokens:     u.OutputTokens + v.OutputTokens,
+		ReasoningTokens:  u.ReasoningTokens + v.ReasoningTokens,
+		TotalTokens:      u.TotalTokens + v.TotalTokens,
+		CostUSD:          u.CostUSD + v.CostUSD,
+	}
+}
+
 // StreamEventType classifies normalized Responses SSE lifecycle events.
 type StreamEventType string
 

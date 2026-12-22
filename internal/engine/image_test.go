@@ -330,7 +330,7 @@ func TestViewAttachmentShrinksLargeImages(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if img, mime, err := DecodeImage(sent, maxImagePixels); err != nil || img.Bounds().Size() != image.Pt(3000, 600) || mime != res.Attachments[0].MIMEType {
+	if img, mime, err := DecodeImage(sent, MaxImagePixels); err != nil || img.Bounds().Size() != image.Pt(3000, 600) || mime != res.Attachments[0].MIMEType {
 		t.Fatalf("sent %s, %v", mime, err)
 	}
 }

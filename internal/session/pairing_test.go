@@ -398,6 +398,42 @@ func TestTopLevelTranscriptIncludesHumanControlInput(t *testing.T) {
 	}
 }
 
+// The user reads the finished summary like a message, so it belongs to the
+// conversation, but only if the board took it.
+func TestTopLevelTranscriptIncludesFinishedSummaries(t *testing.T) {
+	s, err := Create(t.TempDir(), "sess-summary")
+	if err != nil {
+		t.Fatal(err)
+	}
+	update := func(turn int, args string, isError bool) Record {
+		mustAppendItem(t, s, turn, Item{Kind: KindToolCall, CallID: "call_0", ToolName: "update_board", Arguments: args})
+		return mustAppendItem(t, s, turn, Item{Kind: KindToolResult, CallID: "call_0", ToolName: "update_board", OutputText: "Board updated.", IsError: isError})
+	}
+	mustAppendItem(t, s, 1, Item{Kind: KindMessage, Role: RoleUser, Parts: []ContentPart{{Kind: PartText, Text: "clean up"}}})
+	update(1, `{"active_step_id":"look"}`, false)
+	update(1, `{"active_step_id":"finished","finished_summary":"Refused."}`, true)
+	update(1, `{"active_step_id":"finished","finished_summary":"  "}`, false)
+	first := update(1, `{"active_step_id":"finished","finished_summary":"Left for you: delete uploads/."}`, false)
+	mustAppendItem(t, s, 2, Item{Kind: KindMessage, Role: RoleUser, Parts: []ContentPart{{Kind: PartText, Text: "yes, do that"}}})
+	second := update(2, `{"finished_summary":"Deleted."}`, false)
+	mustAppendItem(t, s, 3, Item{Kind: KindToolCall, CallID: "call_0", ToolName: "update_board", Arguments: `{"finished_summary":"Not applied yet."}`})
+
+	want := []TopLevelEntry{
+		{Seq: 1, TurnID: 1, StepID: "s1", Role: RoleUser, Text: "clean up"},
+		{Seq: first.Seq, TurnID: 1, StepID: "s1", Role: RoleAssistant, Via: ViaFinishedSummary, Text: "Left for you: delete uploads/."},
+		{Seq: first.Seq + 1, TurnID: 2, StepID: "s1", Role: RoleUser, Text: "yes, do that"},
+		{Seq: second.Seq, TurnID: 2, StepID: "s1", Role: RoleAssistant, Via: ViaFinishedSummary, Text: "Deleted."},
+	}
+	if got := s.TopLevelTranscript(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("transcript = %+v\nwant %+v", got, want)
+	}
+	for view, wantCount := range map[HistoryView]int{ViewTopLevel: 4, ViewUserOnly: 2} {
+		if res, err := s.QueryHistory(HistoryQuery{View: view}); err != nil || res.Returned != wantCount {
+			t.Errorf("%s returned %d entries (%v), want %d", view, res.Returned, err, wantCount)
+		}
+	}
+}
+
 func TestBoardSnapshotRetentionKeepsLatestPerTurnInMemory(t *testing.T) {
 	s, err := Create(t.TempDir(), "sess-snap")
 	if err != nil {

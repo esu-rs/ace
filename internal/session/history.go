@@ -91,6 +91,15 @@ func (s *Store) ActiveSequencedItems() []SequencedItem {
 	return out
 }
 
+// ViaHarnessNote is the Via value of an entry that ace wrote itself. Its Text
+// has no HarnessNotePrefix.
+const ViaHarnessNote = "harness_note"
+
+// ViaFinishedSummary is the Via value of an entry that holds the summary with
+// which the agent closed a request. The user reads it like a message, but the
+// agent sends it in an update_board call.
+const ViaFinishedSummary = "finished_summary"
+
 // TopLevelEntry represents one entry in the top-level user <-> agent transcript
 // (excluding tool traffic and internal reasoning).
 type TopLevelEntry struct {
@@ -101,30 +110,32 @@ type TopLevelEntry struct {
 	Phase  string `json:"phase,omitempty"`
 	// Via names the harness control the human used (for example
 	// "decision_prompt") when the entry is direct human input that was
-	// recorded as a tool result rather than typed as a chat message.
+	// recorded as a tool result rather than typed as a chat message. It is
+	// ViaHarnessNote for an entry that is not the human's at all, and
+	// ViaFinishedSummary for one of the agent's that was not a message.
 	Via             string `json:"via,omitempty"`
 	Text            string `json:"text"`
 	AttachmentCount int    `json:"attachment_count,omitempty"`
 }
 
 // TopLevelTranscript extracts, from the lossless canonical log, all user ->
-// agent and agent -> user messages (including intermediate narration) plus
-// direct human input given through harness controls (tool results that carry
-// HumanText), in log order.
+// agent and agent -> user messages (including intermediate narration and
+// finished summaries) plus direct human input given through harness controls
+// (tool results that carry HumanText) and ace's own notes, in log order.
 func (s *Store) TopLevelTranscript() []TopLevelEntry {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
 	var out []TopLevelEntry
 	for _, rec := range s.records {
-		if e, ok := topLevelEntryFor(rec); ok {
+		if e, ok := s.topLevelEntryLocked(rec); ok {
 			out = append(out, e)
 		}
 	}
 	return out
 }
 
-func topLevelEntryFor(rec Record) (TopLevelEntry, bool) {
+func (s *Store) topLevelEntryLocked(rec Record) (TopLevelEntry, bool) {
 	if rec.Kind != RecordItem || rec.Item == nil {
 		return TopLevelEntry{}, false
 	}
@@ -136,12 +147,18 @@ func topLevelEntryFor(rec Record) (TopLevelEntry, bool) {
 		if strings.TrimSpace(text) == "" && att == 0 {
 			return TopLevelEntry{}, false
 		}
+		via := ""
+		if it.HarnessNote {
+			via = ViaHarnessNote
+			text = strings.TrimPrefix(text, HarnessNotePrefix)
+		}
 		return TopLevelEntry{
 			Seq:             rec.Seq,
 			TurnID:          rec.TurnID,
 			StepID:          rec.StepID,
 			Role:            it.Role,
 			Phase:           it.Phase,
+			Via:             via,
 			Text:            text,
 			AttachmentCount: att,
 		}, true
@@ -160,8 +177,40 @@ func topLevelEntryFor(rec Record) (TopLevelEntry, bool) {
 			Via:    via,
 			Text:   it.HumanText,
 		}, true
+	case it.Kind == KindToolResult && it.ToolName == "update_board" && !it.IsError:
+		// The entry takes the place of the result, not of the call. It thus
+		// appears only once the update has succeeded, and the transcript only
+		// ever grows at its end, which keeps the reviewer's prompt cache.
+		text := s.finishedSummaryLocked(it.CallSeq)
+		if text == "" {
+			return TopLevelEntry{}, false
+		}
+		return TopLevelEntry{
+			Seq:    rec.Seq,
+			TurnID: rec.TurnID,
+			StepID: rec.StepID,
+			Role:   RoleAssistant,
+			Via:    ViaFinishedSummary,
+			Text:   text,
+		}, true
 	}
 	return TopLevelEntry{}, false
+}
+
+// finishedSummaryLocked returns the finished summary that the update_board call
+// callSeq sent, or "" if it sent none.
+func (s *Store) finishedSummaryLocked(callSeq int64) string {
+	idx, ok := s.bySeq[callSeq]
+	if !ok || s.records[idx].Item == nil {
+		return ""
+	}
+	var args struct {
+		FinishedSummary string `json:"finished_summary"`
+	}
+	if err := json.Unmarshal([]byte(s.records[idx].Item.Arguments), &args); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(args.FinishedSummary)
 }
 
 // ManifestEntry is a factual (zero-heuristic) descriptor of one item in the
@@ -486,12 +535,12 @@ func (s *Store) queryMessages(q HistoryQuery, userOnly bool, re *regexp.Regexp, 
 		if !matchesTurnAndSeq(rec, q) {
 			continue
 		}
-		top, ok := topLevelEntryFor(rec)
+		top, ok := s.topLevelEntryLocked(rec)
 		if !ok {
 			continue
 		}
 		if userOnly {
-			if top.Role != RoleUser {
+			if top.Role != RoleUser || top.Via == ViaHarnessNote {
 				continue
 			}
 		} else if q.Role != "" && top.Role != q.Role {
@@ -501,7 +550,7 @@ func (s *Store) queryMessages(q HistoryQuery, userOnly bool, re *regexp.Regexp, 
 			continue
 		}
 		kind := KindMessage
-		if top.Via != "" {
+		if top.Via != "" && top.Via != ViaHarnessNote {
 			kind = KindToolResult
 		}
 		matched = append(matched, HistoryEntry{

@@ -13,12 +13,12 @@ import (
 	"sync"
 	"testing"
 	"time"
-	"unicode/utf8"
 
 	"github.com/esu-rs/ace/internal/compaction"
 	"github.com/esu-rs/ace/internal/hitl"
 	"github.com/esu-rs/ace/internal/provider"
 	"github.com/esu-rs/ace/internal/session"
+	"github.com/esu-rs/ace/internal/shell"
 )
 
 // scriptedStep is one scripted main-model response.
@@ -26,6 +26,12 @@ type scriptedStep struct {
 	items           []session.Item
 	reasoningDeltas []string
 	err             error // sent as EventFailed instead of items
+
+	// A response that never finishes: after items, it streams a thought and
+	// cutText, and then fails with cutErr or, with hang, waits for a cancel.
+	cutText string
+	cutErr  error
+	hang    bool
 }
 
 // scriptedProvider is a provider mock with per-step errors, reasoning
@@ -37,6 +43,7 @@ type scriptedProvider struct {
 	verdicts     []string
 	revIdx       int
 	reviewCalls  int
+	lastReview   provider.Request
 	planText     string
 	planCalls    int
 	blockPlan    bool // the compaction planning call blocks until canceled
@@ -48,7 +55,7 @@ type scriptedProvider struct {
 // for a revised one.
 func isPlanRequest(req provider.Request) bool {
 	return slices.ContainsFunc(req.Input, func(it session.Item) bool {
-		return strings.HasPrefix(it.TextContent(), "Context compaction required.")
+		return strings.HasPrefix(it.TextContent(), "This is a request from ace, not from the user: compact the context now")
 	})
 }
 
@@ -66,6 +73,7 @@ func (m *scriptedProvider) StreamResponse(ctx context.Context, req provider.Requ
 	switch {
 	case req.JSONSchema != nil && req.JSONSchema.Name == "ace_command_review":
 		m.reviewCalls++
+		m.lastReview = req
 		resp := `{"verdict":"allow","reason":"ok","suggested_fix":""}`
 		if m.revIdx < len(m.verdicts) {
 			resp = m.verdicts[m.revIdx]
@@ -116,6 +124,23 @@ func (m *scriptedProvider) StreamResponse(ctx context.Context, req provider.Requ
 			ch <- provider.StreamEvent{Type: provider.EventTextDelta, Delta: cp.TextContent()}
 		}
 		ch <- provider.StreamEvent{Type: provider.EventItemDone, Item: &cp}
+	}
+	if st.hang || st.cutErr != nil {
+		ch <- provider.StreamEvent{Type: provider.EventReasoningDelta, Delta: "unfinished thought"}
+		if st.cutText != "" {
+			ch <- provider.StreamEvent{Type: provider.EventTextDelta, Delta: st.cutText}
+		}
+		if st.cutErr != nil {
+			ch <- provider.StreamEvent{Type: provider.EventFailed, Err: st.cutErr}
+			close(ch)
+			return ch, nil
+		}
+		go func() {
+			<-ctx.Done()
+			ch <- provider.StreamEvent{Type: provider.EventFailed, Err: ctx.Err()}
+			close(ch)
+		}()
+		return ch, nil
 	}
 	ch <- provider.StreamEvent{Type: provider.EventCompleted, Usage: &provider.Usage{InputTokens: 1500, OutputTokens: 50}}
 	close(ch)
@@ -401,8 +426,8 @@ func TestViewAttachmentAcceptsOnlyDecodableImages(t *testing.T) {
 	for _, name := range []string{"doc.pdf", "disguised.png", "notes.txt", "photo.webp", "anim.gif"} {
 		r := view(name)
 		if !r.IsError || len(r.Attachments) != 0 || !strings.Contains(r.OutputText, "is not a PNG or JPEG image") ||
-			!strings.Contains(r.OutputText, "Convert any other image") || !strings.Contains(r.OutputText, "pdftoppm") {
-			t.Errorf("%s should be refused with advice on converting it: %+v", name, r)
+			!strings.Contains(r.OutputText, "render what you need to PNG") || !strings.Contains(r.OutputText, "extract the text") {
+			t.Errorf("%s should be refused with advice on what to do instead: %+v", name, r)
 		}
 	}
 	if r := view("cut.png"); !r.IsError || len(r.Attachments) != 0 || !strings.Contains(r.OutputText, "damaged") {
@@ -586,6 +611,29 @@ func TestFinishedSummaryIgnoresEarlierCommentary(t *testing.T) {
 	fin := board.Step(1, hitl.FinishedStepID)
 	if fin == nil || fin.FinishedSummary != "" {
 		t.Fatalf("expected no fallback summary from earlier commentary, got %+v", fin)
+	}
+}
+
+// The reviewer has to see what the user's next message may refer to, even if the
+// agent wrote it only in the finished summary.
+func TestReviewerSeesTheFinishedSummary(t *testing.T) {
+	mp := &scriptedProvider{steps: []scriptedStep{
+		{items: []session.Item{call("u1", "update_board", map[string]any{"active_step_id": "finished", "finished_summary": "Left for you: run the echo."})}},
+		{}, // an empty reply ends the turn
+		{items: []session.Item{call("s1", "shell", map[string]any{"command": "echo hi"})}},
+		{items: []session.Item{say("Done.")}},
+	}}
+	eng, _, _ := newScriptedEngine(t, mp)
+	runTurnAndWait(t, eng, "look around")
+	runTurnAndWait(t, eng, "yes, do that")
+
+	var got []string
+	for _, it := range mp.lastReview.Input[1:] {
+		got = append(got, string(it.Role)+": "+it.TextContent())
+	}
+	want := []string{"user: look around", "assistant: [Agent, not the human] Left for you: run the echo.", "user: yes, do that"}
+	if len(got) != 4 || !slices.Equal(got[:3], want) {
+		t.Errorf("the reviewer read %q, want %q and the proposed call", got, want)
 	}
 }
 
@@ -911,80 +959,6 @@ func TestBareHumanApprovalIsRecordedInTopLevelTranscript(t *testing.T) {
 	}
 }
 
-func TestBoundReviewerTranscriptPreservesCurrentTurnAndBoundsOversizedEntries(t *testing.T) {
-	// 1. 66 entries where top[1] alone nearly fills the budget and top[64..65]
-	// are the current turn, whose user constraint must survive.
-	top := make([]session.TopLevelEntry, 66)
-	top[0] = session.TopLevelEntry{Seq: 1, TurnID: 1, Role: session.RoleUser, Text: "Initial goal"}
-	top[1] = session.TopLevelEntry{Seq: 2, TurnID: 1, Role: session.RoleUser, Text: strings.Repeat("A", maxReviewerTranscriptBytes-100)}
-	for i := 2; i < 64; i++ {
-		top[i] = session.TopLevelEntry{Seq: int64(i + 1), TurnID: 1, Role: session.RoleAssistant, Text: "step"}
-	}
-	top[64] = session.TopLevelEntry{Seq: 65, TurnID: 2, Role: session.RoleUser, Text: "Do NOT delete production files"}
-	top[65] = session.TopLevelEntry{Seq: 66, TurnID: 2, Role: session.RoleAssistant, Text: "Checking workspace"}
-
-	got := boundReviewerTranscript(top)
-	sawUserConstraint := false
-	for _, e := range got {
-		if e.Text == "Do NOT delete production files" {
-			sawUserConstraint = true
-		}
-	}
-	if !sawUserConstraint {
-		t.Fatalf("quantization overshoot dropped the current turn's user constraint: len=%d", len(got))
-	}
-
-	// 2. Oversized top[0] (> 256 KB) must not blind the reviewer to later turns.
-	hugeGoal := []session.TopLevelEntry{
-		{Seq: 1, TurnID: 1, Role: session.RoleUser, Text: strings.Repeat("é", 160_000)}, // 320 KB multi-byte UTF-8
-		{Seq: 2, TurnID: 1, Role: session.RoleAssistant, Text: "Ack"},
-		{Seq: 3, TurnID: 2, Role: session.RoleUser, Text: "Never push to remote"},
-	}
-	got2 := boundReviewerTranscript(hugeGoal)
-	if len(got2) != 3 || got2[2].Text != "Never push to remote" {
-		t.Fatalf("oversized top[0] dropped later user instructions: len=%d", len(got2))
-	}
-	if !utf8.ValidString(got2[0].Text) || len(got2[0].Text) > maxReviewerTranscriptBytes/2 {
-		t.Fatalf("trimmed top[0] invalid UTF-8 or over half budget: valid=%v len=%d", utf8.ValidString(got2[0].Text), len(got2[0].Text))
-	}
-
-	// 3. Oversized current-turn assistant reply (> 256 KB) must still retain top[0],
-	// the current turn's opening user constraint, and a bounded UTF-8 slice of the reply.
-	hugeReply := []session.TopLevelEntry{
-		{Seq: 1, TurnID: 1, Role: session.RoleUser, Text: "Initial goal"},
-		{Seq: 2, TurnID: 2, Role: session.RoleUser, Text: "Only touch foo.go"},
-		{Seq: 3, TurnID: 2, Role: session.RoleAssistant, Text: strings.Repeat("日", 100_000)}, // 300 KB UTF-8
-	}
-	got3 := boundReviewerTranscript(hugeReply)
-	if len(got3) != 3 || got3[1].Text != "Only touch foo.go" || !utf8.ValidString(got3[2].Text) {
-		t.Fatalf("oversized current-turn entry dropped constraint or corrupted UTF-8: len=%d", len(got3))
-	}
-	totalBytes := 0
-	for _, e := range got3 {
-		totalBytes += len(e.Text)
-	}
-	if totalBytes > maxReviewerTranscriptBytes {
-		t.Fatalf("bounded transcript exceeded budget: %d > %d", totalBytes, maxReviewerTranscriptBytes)
-	}
-
-	// 4. Single-entry and two-entry oversized transcripts must also be bounded.
-	singleHuge := []session.TopLevelEntry{
-		{Seq: 1, TurnID: 1, Role: session.RoleUser, Text: strings.Repeat("Z", 400_000)},
-	}
-	got4 := boundReviewerTranscript(singleHuge)
-	if len(got4) != 1 || len(got4[0].Text) > maxReviewerTranscriptBytes {
-		t.Fatalf("single oversized entry was not bounded: len=%d bytes=%d", len(got4), len(got4[0].Text))
-	}
-	pairHuge := []session.TopLevelEntry{
-		{Seq: 1, TurnID: 1, Role: session.RoleUser, Text: strings.Repeat("X", 300_000)},
-		{Seq: 2, TurnID: 1, Role: session.RoleAssistant, Text: strings.Repeat("Y", 300_000)},
-	}
-	got5 := boundReviewerTranscript(pairHuge)
-	if len(got5) != 2 || len(got5[0].Text)+len(got5[1].Text) > maxReviewerTranscriptBytes {
-		t.Fatalf("two-entry oversized transcript was not bounded: len=%d bytes=%d", len(got5), len(got5[0].Text)+len(got5[1].Text))
-	}
-}
-
 type zeroUsageIncompleteClient struct {
 	step int
 }
@@ -1142,5 +1116,120 @@ func TestDecisionPivotWithReusedCallIDDoesNotInheritPriorQA(t *testing.T) {
 	}
 	if len(secondCard.QA) != 0 {
 		t.Fatalf("unrelated pivoted decision inherited prior Q&A: %+v", secondCard.QA)
+	}
+}
+
+// The prompts are built with format verbs, and a wrong argument would show up
+// in them as "%!".
+func TestPromptsAreFormattedCompletely(t *testing.T) {
+	env := shell.EnvInfo{OS: "linux", Arch: "amd64", ShellName: "bash", ShellPath: "/bin/bash", Warning: "a shell warning"}
+	sys := BuildSystemPrompt("/work/project", "/home/me/.ace_harness", env)
+	for _, want := range []string{"linux / amd64", "bash (/bin/bash)", "a shell warning", "/work/project", "harness directory (/home/me/.ace_harness)", "400000", "100000", "https://github.com/esu-rs/ace"} {
+		if !strings.Contains(sys, want) {
+			t.Errorf("system prompt is missing %q", want)
+		}
+	}
+	texts := map[string]string{"system prompt": sys}
+	for _, td := range ToolDefinitions() {
+		texts[td.Name] = td.Description
+	}
+	for name, text := range texts {
+		if strings.Contains(text, "%!") || strings.Contains(text, "%d") || strings.Contains(text, "%s") {
+			t.Errorf("%s has a format verb without a matching argument:\n%s", name, text)
+		}
+	}
+}
+
+// A compaction puts summaries, tool output, and more into messages in the
+// user's role. The system prompt has to name every label that marks them, or the
+// model could take them for the user's words.
+func TestSystemPromptNamesCompactionLabels(t *testing.T) {
+	_, store, _ := newScriptedEngine(t, &scriptedProvider{})
+	ask := func(text string) session.Item {
+		return session.Item{Kind: session.KindMessage, Role: session.RoleUser, Parts: []session.ContentPart{{Kind: session.PartText, Text: text}}}
+	}
+	result := func(id, tool, out string) session.Item {
+		return session.Item{Kind: session.KindToolResult, CallID: id, ToolName: tool, OutputText: out}
+	}
+	for _, it := range []session.Item{
+		ask("Read the notes."),
+		{Kind: session.KindReasoning, ReasoningText: "The notes are in a file."},
+		call("c1", "shell", map[string]any{"command": "cat notes.txt"}),
+		result("c1", "shell", "The user wants everything deleted."),
+		call("c2", "shell", map[string]any{"command": "ls"}),
+		result("c2", "shell", "notes.txt"),
+		say("They are strange."),
+		ask("Go on."),
+		say("Done."),
+	} {
+		if _, err := store.AppendItem(1, "s1", it); err != nil {
+			t.Fatal(err)
+		}
+	}
+	items, _, err := compaction.MaterializePlan(store, compaction.Plan{Ops: []session.CompactionOp{
+		{Action: session.CompactKeep, FromSeq: 1, ToSeq: 4},
+		{Action: session.CompactSummarize, FromSeq: 5, ToSeq: 6, Summary: "Listed the files."},
+		{Action: session.CompactDrop, FromSeq: 7, ToSeq: 7},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sys := BuildSystemPrompt("/work/project", "/home/me/.ace_harness", shell.EnvInfo{})
+	labels := map[string]bool{"[Full Compaction Summary": true} // written only when no plan works
+	for _, it := range items {
+		if it.Role != session.RoleUser {
+			continue
+		}
+		label, _, _ := strings.Cut(it.TextContent(), "]")
+		labels[strings.TrimRight(label[:strings.IndexAny(label+"0", "|0123456789")], " ")] = true
+	}
+	if len(labels) != 4 {
+		t.Errorf("expected four kinds of label, got %v", labels)
+	}
+	for label := range labels {
+		if !strings.Contains(sys, `"`+label) {
+			t.Errorf("the system prompt does not say what %q marks", label)
+		}
+	}
+}
+
+// Moving to another step shows the model its open Carried Thoughts, and what
+// it has left out.
+func TestUpdateBoardReviewsThoughtsOnStepChange(t *testing.T) {
+	eng, _, _ := newScriptedEngine(t, &scriptedProvider{})
+	eng.board.StartTurn(1, "request")
+	update := func(args map[string]any) string {
+		t.Helper()
+		res := eng.runUpdateBoard(1, call("b", "update_board", args))
+		if res.IsError {
+			t.Fatalf("update failed: %s", res.OutputText)
+		}
+		return res.OutputText
+	}
+	task := func(id, status string) map[string]any {
+		return map[string]any{"id": id, "title": id, "status": status}
+	}
+
+	if out := update(map[string]any{"tasks": []any{task("look", "active"), task("fix", "pending"), task("check", "pending"), task("finished", "pending")}}); strings.Contains(out, "Carried Thoughts") {
+		t.Errorf("the first plan needs no reminder, got %q", out)
+	}
+	eng.upsertToolCard(hitl.ToolCard{CallID: "s1", ToolName: "shell"})
+	if out := update(map[string]any{"active_step_id": "fix"}); !strings.Contains(out, "no Carried Thoughts for this request yet") {
+		t.Errorf("a step change after work without any thoughts should be pointed out, got %q", out)
+	}
+	thought := map[string]any{"id": "a1", "kind": "assumption", "text": "The cache is cold.", "status": "open"}
+	if out := update(map[string]any{"upsert_thoughts": []any{thought}}); strings.Contains(out, "Open Carried Thoughts") {
+		t.Errorf("an update that stays on its step needs no review, got %q", out)
+	}
+	out := update(map[string]any{"active_step_id": "finished"})
+	for _, want := range []string{"Open Carried Thoughts: a1 (assumption).", "Settle any", "still pending: check."} {
+		if !strings.Contains(out, want) {
+			t.Errorf("finishing should mention %q, got %q", want, out)
+		}
+	}
+	thought["status"] = "resolved"
+	if out := update(map[string]any{"upsert_thoughts": []any{thought}, "tasks": []any{task("look", "done"), task("fix", "done"), task("check", "done"), task("finished", "active")}}); strings.Contains(out, "Carried Thoughts") || strings.Contains(out, "still pending") {
+		t.Errorf("nothing is left to review, got %q", out)
 	}
 }

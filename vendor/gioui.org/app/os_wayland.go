@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -789,7 +790,8 @@ func gio_onDataDeviceSelection(data unsafe.Pointer, dataDev *C.struct_wl_data_de
 	defer s.flushOffers()
 	s.clipboard = nil
 loop:
-	for _, want := range clipboardMimeTypes {
+	// ace patch: paste-images
+	for _, want := range slices.Concat(clipboardMimeTypes, clipboardImageTypes) {
 		for _, got := range s.offers[id] {
 			if want != got {
 				continue
@@ -1068,14 +1070,22 @@ func (w *window) ReadClipboard() {
 	w.disp.readClipClose = make(chan struct{})
 	r, err := w.disp.readClipboard()
 	if r == nil || err != nil {
-		return
+		// ace patch: answer-empty-paste
+		// Every read needs an answer, as on Windows and macOS. Without one, a
+		// paste while the clipboard holds no text would block every later one.
+		r = io.NopCloser(bytes.NewReader(nil))
+	}
+	// ace patch: paste-images
+	typ := "application/text"
+	if s := w.disp.seat; s != nil && s.clipboard != nil && slices.Contains(clipboardImageTypes, s.mimeType) {
+		typ = s.mimeType
 	}
 	// Don't let slow clipboard transfers block event loop.
 	go func() {
 		defer r.Close()
 		data, _ := io.ReadAll(r)
 		e := transfer.DataEvent{
-			Type: "application/text",
+			Type: typ,
 			Open: func() io.ReadCloser {
 				return io.NopCloser(bytes.NewReader(data))
 			},

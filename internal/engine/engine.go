@@ -15,7 +15,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
 	"github.com/esu-rs/ace/internal/compaction"
 	"github.com/esu-rs/ace/internal/config"
@@ -27,17 +26,11 @@ import (
 )
 
 const (
-	maxAttachmentBytes         = 20 * 1000 * 1000 // 20 MB
-	maxShellTimeoutSeconds     = 600
-	deltaBoardEmitMinGap       = 33 * time.Millisecond
-	subscriberSoftQueueCap     = 128
-	subscriberHardQueueCap     = 512
-	maxReviewerTranscriptBytes = 256_000
-	// reviewerTrimStep is the step in which what is left out of an over-long
-	// reviewer transcript grows, in bytes.
-	reviewerTrimStep = 32_000
-	// reviewerNoteBytes is room for the note on what was left out.
-	reviewerNoteBytes = 300
+	maxAttachmentBytes     = 20 * 1000 * 1000 // 20 MB
+	maxShellTimeoutSeconds = 600
+	deltaBoardEmitMinGap   = 33 * time.Millisecond
+	subscriberSoftQueueCap = 128
+	subscriberHardQueueCap = 512
 	// RollingTPSWindowTokens bounds the rolling main-model output TPS window to
 	// the most recent 1,000 generated tokens (with proportional trimming on the
 	// oldest sample so single bursts > 1,000 tokens preserve their exact rate).
@@ -952,6 +945,7 @@ func (e *Engine) runTurn(ctx context.Context, turnID int) {
 		if stepErr != nil {
 			if ctx.Err() != nil {
 				canceled = true
+				e.savePartialResponse(turnID, step, notRunCanceled)
 				return
 			}
 			if provider.IsContextLengthError(stepErr) && !contextRetried {
@@ -972,40 +966,19 @@ func (e *Engine) runTurn(ctx context.Context, turnID int) {
 				stepErr = fmt.Errorf("%w. An image in the context may be the cause; if so, press Compact, which takes out what the provider rejects, and send your message again", stepErr)
 			}
 			hadErr = true
+			if e.savePartialResponse(turnID, step, "Not run: an error cut off the response before ace could run this call.") {
+				e.appendHarnessNote(turnID, fmt.Sprintf("An error cut off your response here (%s). Whatever you had not finished is missing.", oneLine(stepErr.Error(), 300)))
+			}
 			e.recordError(turnID, e.activeStepID(), stepErr)
 			return
 		}
 		contextRetried = false
 
-		// Persist the response's items. If a write fails after any tool call
-		// was persisted, pair each persisted call with an error result so the
-		// log never holds an unanswered call.
-		var calls []pendingCall
-		var responseText []string
-		for idx, it := range step.items {
-			rec, err := e.cfg.Store.AppendItem(turnID, e.activeStepID(), it)
-			if err != nil {
-				if len(calls) > 0 {
-					e.appendSyntheticToolErrors(turnID, calls, "Not run: the session log could not be written.")
-				}
-				hadErr = true
-				e.recordError(turnID, e.activeStepID(), fmt.Errorf("save model output to the session log: %w", err))
-				return
-			}
-			switch it.Kind {
-			case session.KindMessage:
-				if it.Role == session.RoleAssistant {
-					if t := strings.TrimSpace(it.TextContent()); t != "" {
-						responseText = append(responseText, t)
-					}
-				}
-			case session.KindToolCall:
-				calls = append(calls, pendingCall{item: it, seq: rec.Seq})
-			case session.KindServerTool:
-				if ref, ok := step.serverCards[idx]; ok {
-					e.assignServerToolCallSeq(ref, rec.Seq)
-				}
-			}
+		calls, responseText, err := e.saveResponse(turnID, step)
+		if err != nil {
+			hadErr = true
+			e.recordError(turnID, e.activeStepID(), err)
+			return
 		}
 
 		if len(calls) == 0 {
@@ -1098,6 +1071,57 @@ func (e *Engine) runTurn(ctx context.Context, turnID int) {
 	}
 }
 
+// saveResponse writes a response's items to the session log. It returns its
+// tool calls, each of which then needs a paired result, and the text of its
+// messages. If a write fails, the calls already written get an error result,
+// so the log never holds an unanswered call.
+func (e *Engine) saveResponse(turnID int, step modelStep) (calls []pendingCall, text []string, err error) {
+	for idx, it := range step.items {
+		rec, err := e.cfg.Store.AppendItem(turnID, e.activeStepID(), it)
+		if err != nil {
+			e.appendSyntheticToolErrors(turnID, calls, "Not run: the session log could not be written.")
+			return nil, nil, fmt.Errorf("save model output to the session log: %w", err)
+		}
+		switch it.Kind {
+		case session.KindMessage:
+			if it.Role == session.RoleAssistant {
+				if t := strings.TrimSpace(it.TextContent()); t != "" {
+					text = append(text, t)
+				}
+			}
+		case session.KindToolCall:
+			calls = append(calls, pendingCall{item: it, seq: rec.Seq})
+		case session.KindServerTool:
+			if ref, ok := step.serverCards[idx]; ok {
+				e.assignServerToolCallSeq(ref, rec.Seq)
+			}
+		}
+	}
+	return calls, text, nil
+}
+
+// savePartialResponse keeps what a response had produced when it was stopped
+// or failed: the text shown so far and every finished item. Its tool calls
+// never run, so each gets the result notRun. It reports whether there was
+// anything but reasoning, which is of no use without what it led to.
+func (e *Engine) savePartialResponse(turnID int, step modelStep, notRun string) bool {
+	calls, text, err := e.saveResponse(turnID, step)
+	if err != nil {
+		e.recordError(turnID, e.activeStepID(), err)
+		return false
+	}
+	e.appendSyntheticToolErrors(turnID, calls, notRun)
+	return len(calls) > 0 || len(text) > 0 || len(step.serverCards) > 0
+}
+
+// appendHarnessNote tells the model something that neither it nor the user
+// said.
+func (e *Engine) appendHarnessNote(turnID int, text string) {
+	if _, err := e.cfg.Store.AppendItem(turnID, e.activeStepID(), session.NewHarnessNote(text)); err != nil {
+		e.recordError(turnID, e.activeStepID(), fmt.Errorf("save a note for the model to the session log: %w", err))
+	}
+}
+
 // contextHasImage reports whether the active context holds an image.
 func (e *Engine) contextHasImage() bool {
 	isImage := func(p session.ContentPart) bool { return p.Kind == session.PartImage }
@@ -1152,7 +1176,7 @@ type serverCardRef struct {
 	order int
 }
 
-// modelStep is one finished model response.
+// modelStep is one model response.
 type modelStep struct {
 	items []session.Item
 	// serverCards maps the index of each KindServerTool item in items to its
@@ -1170,6 +1194,10 @@ func (e *Engine) turnHasFinishedSummary(turnID int) bool {
 	return fin != nil && fin.FinishedSummary != ""
 }
 
+// streamModelStep streams one model response, showing it as it arrives. If the
+// response is stopped or fails partway, it returns, along with the error, what
+// is worth keeping of it: the finished items and the text shown so far, but
+// not unfinished reasoning or calls.
 func (e *Engine) streamModelStep(ctx context.Context, turnID int) (modelStep, error) {
 	e.setPhase("thinking")
 	req := provider.Request{
@@ -1233,6 +1261,9 @@ func (e *Engine) streamModelStep(ctx context.Context, turnID int) (modelStep, er
 		textBuf        strings.Builder
 		pendingReasons []reasonRef
 		reasonBuf      strings.Builder
+		// unfinishedText is the text streamed so far of a message whose
+		// finished item has not arrived.
+		unfinishedText strings.Builder
 	)
 	activeReasonLocked := func() (reasonRef, bool) {
 		if len(pendingReasons) == 0 {
@@ -1276,6 +1307,7 @@ func (e *Engine) streamModelStep(ctx context.Context, turnID int) (modelStep, er
 
 		case provider.EventTextDelta:
 			markGenerating(len(ev.Delta))
+			unfinishedText.WriteString(ev.Delta)
 			e.mu.Lock()
 			endReasoningLocked()
 			if st := e.board.ActiveStep(); st != nil {
@@ -1326,6 +1358,7 @@ func (e *Engine) streamModelStep(ctx context.Context, turnID int) (modelStep, er
 					serverCardByItem[itemIdx] = ref
 				}
 			case session.KindMessage:
+				unfinishedText.Reset()
 				e.mu.Lock()
 				endReasoningLocked()
 				if textIndex < 0 {
@@ -1476,10 +1509,15 @@ func (e *Engine) streamModelStep(ctx context.Context, turnID int) (modelStep, er
 	} else {
 		e.settleServerToolCards("error")
 	}
-	if streamErr != nil {
-		return modelStep{}, streamErr
+	step := modelStep{items: items, serverCards: serverCardByItem, cutOff: cutOff}
+	if streamErr != nil && strings.TrimSpace(unfinishedText.String()) != "" {
+		step.items = append(step.items, session.Item{
+			Kind:  session.KindMessage,
+			Role:  session.RoleAssistant,
+			Parts: []session.ContentPart{{Kind: session.PartText, Text: unfinishedText.String()}},
+		})
 	}
-	return modelStep{items: items, serverCards: serverCardByItem, cutOff: cutOff}, nil
+	return step, streamErr
 }
 
 // executeToolCall runs one tool call and reports how the batch should
@@ -1795,10 +1833,8 @@ func (e *Engine) isHarnessProtectedPath(paths ...string) bool {
 // imageGuidance is returned when view_attachment is asked to open anything but
 // a PNG or JPEG image.
 const imageGuidance = "view_attachment opens only PNG and JPEG images (it checks the content, not the name). " +
-	"Convert any other image (such as GIF, WebP, HEIC, or SVG) to PNG or JPEG with the shell tool, or render the PDF pages you need to PNG, then call view_attachment on the result. " +
-	"For example, `magick input.webp <scratch-dir>/input.png`, or `pdftoppm -png -r 110 -f 1 -l 3 input.pdf <scratch-dir>/page`, which writes one PNG for each of pages 1 to 3. " +
-	"Check which tools are installed first (such as magick, ffmpeg, pdftoppm, mutool, or a Python library such as Pillow or PyMuPDF); if none is, ask the user before installing anything. " +
-	"Write the images to a scratch directory, not next to the user's files. Read text files with the shell tool."
+	"If how it looks could matter (another kind of image, or the figures, layout, or scans in a PDF, slide deck, or other document), render what you need to PNG in a temporary directory with a tool that is already installed, then view that. " +
+	"If the text is clearly enough, read or extract the text with the shell instead."
 
 func (e *Engine) runReviewedViewAttachment(ctx context.Context, turnID int, call pendingCall) (session.Item, bool) {
 	tc := call.item
@@ -1986,118 +2022,10 @@ func (e *Engine) runReviewedViewAttachment(ctx context.Context, turnID int, call
 	}, false
 }
 
-func trimReviewerEntry(entry session.TopLevelEntry, maxBytes int) session.TopLevelEntry {
-	if maxBytes <= 0 || len(entry.Text) <= maxBytes {
-		return entry
-	}
-	const marker = reviewer.TruncationMarker
-	if maxBytes <= len(marker)+16 {
-		end := maxBytes
-		for step := 0; end > 0 && step < utf8.UTFMax-1 && !utf8.RuneStart(entry.Text[end]); step++ {
-			end--
-		}
-		entry.Text = entry.Text[:end]
-		return entry
-	}
-	avail := maxBytes - len(marker)
-	headMax := avail / 2
-	tailMax := avail - headMax
-
-	headEnd := headMax
-	for step := 0; headEnd > 0 && step < utf8.UTFMax-1 && !utf8.RuneStart(entry.Text[headEnd]); step++ {
-		headEnd--
-	}
-	tailStart := len(entry.Text) - tailMax
-	for step := 0; tailStart < len(entry.Text) && step < utf8.UTFMax-1 && !utf8.RuneStart(entry.Text[tailStart]); step++ {
-		tailStart++
-	}
-	entry.Text = entry.Text[:headEnd] + marker + entry.Text[tailStart:]
-	return entry
-}
-
-// boundReviewerTranscript fits the transcript into maxReviewerTranscriptBytes.
-// It first cuts the middle out of very long entries. It then leaves out the
-// agent's oldest messages and, only if that is not enough, the human's oldest
-// ones, with a note on how many are missing. The first entry (the human's
-// initial request), the one that opens the current turn, and the newest one
-// always stay.
-//
-// What is left out grows in steps of reviewerTrimStep bytes, so the result
-// keeps the same beginning, and with it the reviewer's prompt cache, over many
-// calls.
-func boundReviewerTranscript(top []session.TopLevelEntry) []session.TopLevelEntry {
-	total := 0
-	for _, entry := range top {
-		total += len(entry.Text)
-	}
-	if total <= maxReviewerTranscriptBytes {
-		return top
-	}
-
-	const budget = maxReviewerTranscriptBytes - reviewerNoteBytes
-	kept := slices.Clone(top)
-	total = 0
-	for i := range kept {
-		// The three entries that always stay fit the budget together.
-		limit := budget / 4
-		if i == 0 {
-			limit = budget / 2
-		}
-		kept[i] = trimReviewerEntry(kept[i], limit)
-		total += len(kept[i].Text)
-	}
-	newest := len(kept) - 1
-	opening := newest
-	for opening > 0 && kept[opening-1].TurnID == kept[newest].TurnID {
-		opening--
-	}
-
-	over := total - budget
-	omitted := make(map[session.Role]int)
-	leaveOut := make([]bool, len(kept))
-	for _, role := range []session.Role{session.RoleAssistant, session.RoleUser} {
-		if over <= 0 {
-			break
-		}
-		goal := (over + reviewerTrimStep - 1) / reviewerTrimStep * reviewerTrimStep
-		for i, entry := range kept {
-			if goal <= 0 {
-				break
-			}
-			if i == 0 || i == opening || i == newest || entry.Role != role {
-				continue
-			}
-			leaveOut[i] = true
-			omitted[role]++
-			goal -= len(entry.Text)
-			over -= len(entry.Text)
-		}
-	}
-	if len(omitted) == 0 {
-		return kept
-	}
-	out := make([]session.TopLevelEntry, 0, len(kept)+1)
-	for i, entry := range kept {
-		if !leaveOut[i] {
-			out = append(out, entry)
-		}
-		if i == 0 {
-			out = append(out, session.TopLevelEntry{
-				Role: session.RoleUser,
-				Via:  reviewer.ViaOmission,
-				Text: fmt.Sprintf("To fit the review budget, %d of the agent's messages and %d of the human's messages were left out of the conversation that follows, oldest first.", omitted[session.RoleAssistant], omitted[session.RoleUser]),
-			})
-		}
-	}
-	return out
-}
-
 func (e *Engine) gateWithReviewer(ctx context.Context, turnID int, prop reviewer.Proposal) gateResult {
 	e.setPhase("reviewing " + prop.ToolName)
-	top := boundReviewerTranscript(e.cfg.Store.TopLevelTranscript())
-
 	revStart := time.Now()
-	dec, err := e.cfg.Reviewer.Review(ctx, top, prop)
+	dec, err := e.cfg.Reviewer.Review(ctx, e.cfg.Store.TopLevelTranscript(), prop)
 	if err != nil {
 		e.recordReviewerUsage(dec.Usage, time.Since(revStart))
 		if ctx.Err() != nil {
@@ -2194,6 +2122,8 @@ func (e *Engine) gateWithReviewer(ctx context.Context, turnID int, prop reviewer
 		if reply.Feedback != "" {
 			msg += " Their feedback: " + reply.Feedback
 			human += "\nHuman feedback: " + reply.Feedback
+		} else {
+			msg += " Don't look for another way to the same effect; change course, or ask them."
 		}
 		return gateResult{denyText: msg, humanText: human}
 	}
@@ -2342,11 +2272,15 @@ func (e *Engine) runUpdateBoard(turnID int, tc session.Item) session.Item {
 		snap   hitl.TurnSnapshot
 		snapOK bool
 		tasks  []hitl.TaskItem
+		review string
 	)
 	if err == nil {
 		snap, snapOK = e.board.SnapshotTurn(turnID)
 		if tb := e.board.CurrentTurn(); tb != nil {
 			tasks = append(tasks, tb.Tasks...)
+			if flipped {
+				review = reviewBoard(tb, e.board.LiveThoughts, len(upd.UpsertThoughts)+len(upd.RemoveThoughts) > 0)
+			}
 		}
 	}
 	activeID := e.board.ActiveStepID
@@ -2369,12 +2303,51 @@ func (e *Engine) runUpdateBoard(turnID int, tc session.Item) session.Item {
 			}
 		}
 	}
+	b.WriteString(review)
 	return session.Item{
 		Kind:       session.KindToolResult,
 		CallID:     tc.CallID,
 		ToolName:   "update_board",
 		OutputText: b.String(),
 	}
+}
+
+// reviewBoard is what the model reads after it moved to another step: the
+// Carried Thoughts that are still open, and what it seems to have forgotten.
+// thoughtsChanged reports whether the same update changed any thought.
+func reviewBoard(tb *hitl.TurnBoard, thoughts []hitl.CarriedThought, thoughtsChanged bool) string {
+	var open, pending []string
+	for _, th := range thoughts {
+		if th.Status == hitl.ThoughtOpen {
+			open = append(open, fmt.Sprintf("%s (%s)", th.ID, th.Kind))
+		}
+	}
+	worked, finished := false, false
+	for _, t := range tb.Tasks {
+		st := tb.Steps[t.ID]
+		worked = worked || (st != nil && len(st.Tools) > 0)
+		switch {
+		case t.ID == hitl.FinishedStepID:
+			finished = t.Status == hitl.TaskActive
+		case t.Status == hitl.TaskPending:
+			pending = append(pending, t.ID)
+		}
+	}
+
+	var b strings.Builder
+	switch {
+	case len(open) > 0:
+		fmt.Fprintf(&b, "\nOpen Carried Thoughts: %s.", strings.Join(open, ", "))
+		if !thoughtsChanged {
+			b.WriteString(" Settle any that the last step answered, and add anything new that it taught you.")
+		}
+	case len(thoughts) == 0 && worked:
+		b.WriteString("\nThere are no Carried Thoughts for this request yet. Record what you have assumed, found, or left open.")
+	}
+	if finished && len(pending) > 0 {
+		fmt.Fprintf(&b, "\nThese steps are still pending: %s. Do what is still needed, and mark each one done or skipped accordingly.", strings.Join(pending, ", "))
+	}
+	return b.String()
 }
 
 func (e *Engine) runPresentVisual(turnID int, call pendingCall) session.Item {
@@ -2899,6 +2872,7 @@ func (e *Engine) finishTurnState(ctx context.Context, op opKind, canceled bool, 
 			Kind:    session.AuditCancel,
 			Summary: "Turn canceled by user",
 		})
+		e.appendHarnessNote(turnID, "The user stopped you here. Whatever you had not finished, such as a sentence or a command, was cut short.")
 		e.appendNotice(turnID, "Turn canceled by user.")
 		e.emit(Event{Kind: EventTurnCanceled, TurnID: turnID, StepID: stepID})
 	}
@@ -3025,8 +2999,11 @@ func (e *Engine) drainSteering(turnID int) bool {
 	return persisted > 0
 }
 
+// notRunCanceled is the result of a call that a Cancel kept from running.
+const notRunCanceled = "Not run: the user canceled the turn."
+
 func (e *Engine) appendCanceledRemaining(turnID int, remaining []pendingCall) {
-	e.appendSyntheticToolErrors(turnID, remaining, "Not run: the user canceled the turn.")
+	e.appendSyntheticToolErrors(turnID, remaining, notRunCanceled)
 }
 
 // appendSyntheticToolErrors pairs each call with an error result explaining
