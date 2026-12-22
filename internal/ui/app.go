@@ -504,6 +504,7 @@ func (a *App) Run(w *app.Window) error {
 		evt := w.Event()
 		a.picker.listenEvents(evt)
 		icon.listenEvents(evt)
+		colorTitleBar(evt)
 		switch e := evt.(type) {
 		case app.DestroyEvent:
 			// Close a portal file chooser that is still open for this window.
