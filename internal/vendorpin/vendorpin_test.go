@@ -11,6 +11,8 @@ import (
 // comment that only ace's patched copy contains. If go mod vendor reverts a
 // patch, its marker disappears and TestVendorPatchesPresent fails.
 var patchedVendorFiles = map[string]string{
+	"vendor/gioui.org/app/os_wayland.go":               "ace patch: answer-empty-paste",
+	"vendor/gioui.org/app/os_x11.go":                   "ace patch: answer-empty-paste",
 	"vendor/gioui.org/internal/d3d11/d3d11_windows.go": "ace patch: gpu-default-igpu",
 	"vendor/gioui.org/text/gotext.go":                  "ace patch: blank-line-face",
 }

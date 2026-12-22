@@ -1068,7 +1068,10 @@ func (w *window) ReadClipboard() {
 	w.disp.readClipClose = make(chan struct{})
 	r, err := w.disp.readClipboard()
 	if r == nil || err != nil {
-		return
+		// ace patch: answer-empty-paste
+		// Every read needs an answer, as on Windows and macOS. Without one, a
+		// paste while the clipboard holds no text would block every later one.
+		r = io.NopCloser(bytes.NewReader(nil))
 	}
 	// Don't let slow clipboard transfers block event loop.
 	go func() {

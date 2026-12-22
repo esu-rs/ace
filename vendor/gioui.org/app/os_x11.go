@@ -756,22 +756,19 @@ func (h *x11EventHandler) handleEvents() bool {
 		case C.SelectionNotify:
 			cevt := (*C.XSelectionEvent)(unsafe.Pointer(xev))
 			prop := w.atoms.clipboardContent
-			if cevt.property != prop {
-				break
-			}
 			if cevt.selection != w.atoms.clipboard {
 				break
 			}
+			// ace patch: answer-empty-paste
+			// Every read needs an answer, as on Windows and macOS. Without one, a
+			// paste while the clipboard holds no text would block every later one.
+			// So str stays empty if there is no UTF-8 text.
+			var str string
 			var text C.XTextProperty
-			if st := C.XGetTextProperty(w.x, w.xw, &text, prop); st == 0 {
-				// Failed; ignore.
-				break
+			if cevt.property == prop && C.XGetTextProperty(w.x, w.xw, &text, prop) != 0 &&
+				text.format == 8 && text.encoding == w.atoms.utf8string {
+				str = C.GoStringN((*C.char)(unsafe.Pointer(text.value)), C.int(text.nitems))
 			}
-			if text.format != 8 || text.encoding != w.atoms.utf8string {
-				// Ignore non-utf-8 encoded strings.
-				break
-			}
-			str := C.GoStringN((*C.char)(unsafe.Pointer(text.value)), C.int(text.nitems))
 			w.ProcessEvent(transfer.DataEvent{
 				Type: "application/text",
 				Open: func() io.ReadCloser {

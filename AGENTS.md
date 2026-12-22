@@ -18,9 +18,10 @@ Before you answer questions about, plan, review, or change anything in this repo
 - Exclude it from file listings and searches, for example `git ls-files -- ':!vendor'`, `git grep -e <pattern> -- ':!vendor'`, or `rg -g '!vendor/' <pattern>`. Plain `git ls-files`, `git grep`, `rg`, `find`, and `ls -R` include it.
 - Don't read, review, or summarize it as part of the codebase.
 - Don't edit it by hand. To change a dependency, update `go.mod` and `go.sum`, run `go mod vendor` again, and commit the result.
-- **Approved exceptions:** two patches to Gio are applied by hand and committed in `vendor/`. `internal/vendorpin` fails if `go mod vendor` reverts either. Re-apply them after any Gio update, and keep both the marker comments and the test.
+- **Approved exceptions:** three patches to Gio are applied by hand and committed in `vendor/`. `internal/vendorpin` fails if `go mod vendor` reverts any of them. Re-apply them after any Gio update, and keep both the marker comments and the test.
 	- `vendor/gioui.org/internal/d3d11/d3d11_windows.go` (marker `ace patch: gpu-default-igpu`) makes Gio prefer the integrated GPU by default on hybrid laptops.
 	- `vendor/gioui.org/text/gotext.go` (marker `ace patch: blank-line-face`) keeps blank lines from being drawn as a missing-glyph box.
+	- `vendor/gioui.org/app/os_wayland.go` and `vendor/gioui.org/app/os_x11.go` (marker `ace patch: answer-empty-paste`) keep pasting working on Linux after a paste while the clipboard holds no text.
 
 ## Tests and QA
 
