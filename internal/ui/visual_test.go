@@ -421,7 +421,7 @@ func TestTableGridPadsRaggedRows(t *testing.T) {
 	var ops op.Ops
 	var r input.Router
 	gtx := layout.Context{Ops: &ops, Source: r.Source(), Metric: unit.Metric{PxPerDp: 1, PxPerSp: 1}, Constraints: layout.Constraints{Max: image.Pt(500, 1000)}}
-	d := a.layoutTableNode(gtx, nil, hitl.UINode{Type: "table", Columns: []string{"a"}, Rows: [][]string{{"1", "2", "3"}, {}}})
+	d := a.layoutTableNode(gtx, &rowCache{}, nil, hitl.UINode{Type: "table", Columns: []string{"a"}, Rows: [][]string{{"1", "2", "3"}, {}}})
 	if d.Size.X <= 0 || d.Size.Y <= 0 {
 		t.Fatalf("ragged table layout size %v", d.Size)
 	}

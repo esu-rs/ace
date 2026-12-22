@@ -35,10 +35,15 @@ type PartKind string
 const (
 	PartText  PartKind = "text"
 	PartImage PartKind = "image"
-	PartFile  PartKind = "file"
 )
 
-// ContentPart represents a text, image, or file block.
+// The MIME types of an image part.
+const (
+	MIMEPNG  = "image/png"
+	MIMEJPEG = "image/jpeg"
+)
+
+// ContentPart represents a text or image block.
 type ContentPart struct {
 	Kind       PartKind `json:"kind"`
 	Text       string   `json:"text,omitempty"`
@@ -112,7 +117,7 @@ func (it Item) TextContent() string {
 	return string(out)
 }
 
-// AttachmentCount returns the number of non-text attachments on the item.
+// AttachmentCount returns the number of images on the item.
 func (it Item) AttachmentCount() int {
 	n := 0
 	for _, p := range it.Parts {
@@ -164,7 +169,6 @@ const (
 	AuditReviewer      AuditKind = "reviewer"
 	AuditHumanApproval AuditKind = "human_approval"
 	AuditUsage         AuditKind = "usage"
-	AuditTLS           AuditKind = "tls"
 	AuditError         AuditKind = "error"
 	AuditRetry         AuditKind = "retry"
 	AuditCancel        AuditKind = "cancel"

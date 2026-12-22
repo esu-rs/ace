@@ -83,7 +83,7 @@ func (p *filePickerOS) chooseFile(_ context.Context, extensions ...string) (stri
 
 		pathUTF16 := make([]uint16, maxWin32PathUTF16)
 		filterUTF16 := buildWin32FileFilter(extensions)
-		titleUTF16, _ := windows.UTF16FromString("Attach File")
+		titleUTF16, _ := windows.UTF16FromString("Attach Image")
 
 		ofn := openFileNameW{
 			StructSize: uint32(unsafe.Sizeof(openFileNameW{})),
@@ -143,8 +143,8 @@ func buildWin32FileFilter(extensions []string) []uint16 {
 	if len(globs) == 0 {
 		return nil
 	}
-	desc := fmt.Sprintf("Supported Attachments (%s)", strings.Join(labels, ", "))
+	desc := fmt.Sprintf("PNG and JPEG images (%s)", strings.Join(labels, ", "))
 	spec := strings.Join(globs, ";")
-	rawFilter := desc + "\x00" + spec + "\x00All Files (*.*)\x00*.*\x00\x00"
+	rawFilter := desc + "\x00" + spec + "\x00\x00"
 	return utf16.Encode([]rune(rawFilter))
 }

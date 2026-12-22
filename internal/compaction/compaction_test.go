@@ -65,8 +65,7 @@ func (p *scriptedProvider) ProbeInputTokens(ctx context.Context, req provider.Re
 	return provider.Usage{InputTokens: tokens, OutputTokens: 2, CostUSD: 0.001}, nil
 }
 
-func (p *scriptedProvider) SetTLSDowngradePolicy(provider.TLSDowngradePolicy) {}
-func (p *scriptedProvider) LastTLSStatus() provider.TLSStatus                 { return provider.TLSStatus{} }
+func (p *scriptedProvider) LastTLSStatus() provider.TLSStatus { return provider.TLSStatus{} }
 
 func seedSession(t *testing.T) *session.Store {
 	t.Helper()
@@ -513,7 +512,7 @@ func TestKeepRecentTurnsValidationAndFullSummaryFallbackRejectsUnverifiedOrIncom
 	}
 
 	// Full-summary fallback must reject probe failures rather than committing AfterTokens=0,
-	// and must reject EventIncomplete truncated summaries.
+	// and must never commit an EventIncomplete truncated summary.
 	planJSON, _ := json.Marshal(Plan{DefaultAction: "keep"})
 	fpProbeErr := &scriptedProvider{
 		streamReplies: []string{string(planJSON), string(planJSON), string(planJSON), string(planJSON), "Summary text"},
@@ -529,8 +528,13 @@ func TestKeepRecentTurnsValidationAndFullSummaryFallbackRejectsUnverifiedOrIncom
 		streamIncompletes: []bool{false, false, false, false, true},
 		probeCounts:       []int{150_000, 150_000, 150_000, 150_000, 40_000},
 	}
-	if _, err := RunAutoOrManual(context.Background(), fpIncomplete, store, Options{Model: "m", Effort: "low", TurnID: 1}); err == nil {
-		t.Fatal("expected RunAutoOrManual to reject EventIncomplete truncated full summary")
+	cutStore := seedSession(t)
+	cut, err := RunAutoOrManual(context.Background(), fpIncomplete, cutStore, Options{Model: "m", Effort: "low", TurnID: 1})
+	if err != nil {
+		t.Fatalf("expected a truncated full summary to end in the model-free fallback, got %v", err)
+	}
+	if !strings.Contains(cut.Checkpoint.Reason, "cut off or blocked") || strings.Contains(joinedText(cut.Checkpoint.MaterializedItems), "Truncated summary") {
+		t.Fatalf("the truncated summary must not be committed, got %+v", cut.Checkpoint)
 	}
 
 	// ToolChoice="none" 400 fallback to DisableTools=true in callStructuredCompaction:

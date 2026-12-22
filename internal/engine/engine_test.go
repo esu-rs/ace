@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"image"
 	"image/color"
-	"image/gif"
 	"image/png"
 	"math"
 	"os"
@@ -29,8 +28,6 @@ type mockEngineProvider struct {
 	mainIdx      int
 	revDecisions []string
 	revIdx       int
-	tlsBlocked   bool
-	policy       provider.TLSDowngradePolicy
 }
 
 func (m *mockEngineProvider) StreamResponse(ctx context.Context, req provider.Request) (<-chan provider.StreamEvent, error) {
@@ -38,15 +35,6 @@ func (m *mockEngineProvider) StreamResponse(ctx context.Context, req provider.Re
 	defer m.mu.Unlock()
 
 	ch := make(chan provider.StreamEvent, 16)
-	if m.tlsBlocked && !m.policy.AllowNonPQC {
-		ch <- provider.StreamEvent{
-			Type: provider.EventFailed,
-			Err:  &provider.TLSDowngradeError{Reason: "mock no PQC"},
-		}
-		close(ch)
-		return ch, nil
-	}
-
 	// Reviewer call has JSONSchema set.
 	if req.JSONSchema != nil && req.JSONSchema.Name == "ace_command_review" {
 		resp := `{"verdict":"allow","reason":"safe read-only check","suggested_fix":""}`
@@ -60,8 +48,9 @@ func (m *mockEngineProvider) StreamResponse(ctx context.Context, req provider.Re
 		return ch, nil
 	}
 
-	// Tier 2 compaction summarization call disables tools (ToolChoice == "none").
-	if req.ToolChoice == "none" {
+	// A compaction plan request, which this unusable reply fails, or the full
+	// summary request that follows (ToolChoice == "none").
+	if isPlanRequest(req) || req.ToolChoice == "none" {
 		summary := "Compacted summary of prior context."
 		msg := session.Item{
 			Kind:  session.KindMessage,
@@ -100,14 +89,8 @@ func (m *mockEngineProvider) ProbeInputTokens(ctx context.Context, req provider.
 	return provider.Usage{InputTokens: 5000, OutputTokens: 2}, nil
 }
 
-func (m *mockEngineProvider) SetTLSDowngradePolicy(p provider.TLSDowngradePolicy) {
-	m.mu.Lock()
-	m.policy = p
-	m.mu.Unlock()
-}
-
 func (m *mockEngineProvider) LastTLSStatus() provider.TLSStatus {
-	return provider.TLSStatus{VersionName: "TLS 1.3", CurveName: "X25519MLKEM768", PQCVerified: true}
+	return provider.TLSStatus{VersionName: "TLS 1.3", CurveName: "X25519MLKEM768", CipherName: "TLS_AES_256_GCM_SHA384"}
 }
 
 func TestEngineFullHITLPreDecisionQAAndWallClockExclusion(t *testing.T) {
@@ -214,12 +197,12 @@ func TestEngineFullHITLPreDecisionQAAndWallClockExclusion(t *testing.T) {
 					tWait := time.Now()
 					time.Sleep(350 * time.Millisecond)
 					humanBlocked += time.Since(tWait)
-					eng.AskDecisionClarification("c-dec-1", "How much RAM does Fast use?", map[string]any{"mode": "fast"})
+					eng.AskDecisionClarification(ev.Decision.CallSeq, "How much RAM does Fast use?", map[string]any{"mode": "fast"})
 				} else if ev.Decision.CallID == "c-dec-2" {
 					if len(ev.Decision.QA) == 1 && strings.Contains(ev.Decision.QA[0].Answer, "20 MB") {
 						sawPopulatedAnswer = true
 					}
-					eng.SubmitDecision("c-dec-2", map[string]any{"mode": "fast"}, "Go with fast.")
+					eng.SubmitDecision(ev.Decision.CallSeq, map[string]any{"mode": "fast"}, "Go with fast.")
 				}
 			case EventTurnFinished:
 				done = true
@@ -232,7 +215,7 @@ func TestEngineFullHITLPreDecisionQAAndWallClockExclusion(t *testing.T) {
 	}
 
 	totalElapsed := time.Since(totalStart)
-	board, tel, _, _, _ := eng.Snapshot()
+	board, tel, _, _ := eng.Snapshot()
 	if !sawPopulatedAnswer {
 		t.Fatal("expected pre-decision Q&A answer to be populated on re-presented DecisionCard")
 	}
@@ -368,62 +351,6 @@ func TestEngineRepeatedReviewerRejectsAreReturnedToModel(t *testing.T) {
 	}
 }
 
-func TestEngineTLSDowngradeApprovalFlow(t *testing.T) {
-	harnessDir := t.TempDir()
-	store, err := session.Create(harnessDir, "sess-tls")
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	mp := &mockEngineProvider{
-		tlsBlocked: true,
-		mainSteps: [][]session.Item{
-			{{Kind: session.KindMessage, Role: session.RoleAssistant, Parts: []session.ContentPart{{Kind: session.PartText, Text: "Connected after approval."}}}},
-		},
-	}
-	eng, err := New(Config{
-		WorkspaceDir:   t.TempDir(),
-		HarnessDir:     harnessDir,
-		MainModel:      "test/main",
-		MainEffort:     "low",
-		ReviewerModel:  "test/rev",
-		ReviewerEffort: "low",
-		Client:         mp,
-		Store:          store,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	events := eng.Subscribe()
-	if err := eng.SubmitUserInput("hello", nil); err != nil {
-		t.Fatal(err)
-	}
-
-	sawTLS := false
-	done := false
-	timeout := time.After(10 * time.Second)
-	for !done {
-		select {
-		case ev := <-events:
-			switch ev.Kind {
-			case EventTLSDowngrade:
-				sawTLS = true
-				eng.ResolveTLSDowngrade(true, false)
-			case EventTurnFinished:
-				done = true
-			case EventError:
-				t.Fatalf("unexpected error: %v", ev.Err)
-			}
-		case <-timeout:
-			t.Fatal("timed out waiting for TLS approval flow")
-		}
-	}
-	if !sawTLS {
-		t.Fatal("expected EventTLSDowngrade before proceeding")
-	}
-}
-
 func TestEngineBlocksHarnessDirViewAttachmentAndPairsCanceledBatch(t *testing.T) {
 	harnessDir := t.TempDir()
 	workDir := t.TempDir()
@@ -513,23 +440,17 @@ func TestEngineBlocksHarnessDirViewAttachmentAndPairsCanceledBatch(t *testing.T)
 	}
 }
 
-type probeTLSMock struct {
+type probeMock struct {
 	mockEngineProvider
-	probeTLSOnce bool
 }
 
-func (p *probeTLSMock) ProbeInputTokens(ctx context.Context, req provider.Request) (provider.Usage, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.probeTLSOnce && !p.policy.AllowNonPQC {
-		return provider.Usage{}, &provider.TLSDowngradeError{Reason: "mid-session probe no PQC"}
-	}
+func (p *probeMock) ProbeInputTokens(context.Context, provider.Request) (provider.Usage, error) {
 	return provider.Usage{InputTokens: 12000, OutputTokens: 2}, nil
 }
 
-func TestEngineAgentCompactHandlesTLSDowngradeAndSpillPagination(t *testing.T) {
+func TestEngineAgentCompactAndSpillPagination(t *testing.T) {
 	harnessDir := t.TempDir()
-	store, err := session.Create(harnessDir, "sess-compact-tls")
+	store, err := session.Create(harnessDir, "sess-compact")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -541,14 +462,13 @@ func TestEngineAgentCompactHandlesTLSDowngradeAndSpillPagination(t *testing.T) {
 		"default_action": "tier1_prune_tools",
 		"reason":         "clean up",
 	})
-	mp := &probeTLSMock{
+	mp := &probeMock{
 		mockEngineProvider: mockEngineProvider{
 			mainSteps: [][]session.Item{
 				{{Kind: session.KindToolCall, CallID: "c-comp", ToolName: "compact_context", Arguments: string(compactArgs)}},
 				{{Kind: session.KindMessage, Role: session.RoleAssistant, Parts: []session.ContentPart{{Kind: session.PartText, Text: "Compacted."}}}},
 			},
 		},
-		probeTLSOnce: true,
 	}
 
 	eng, err := New(Config{
@@ -575,39 +495,12 @@ func TestEngineAgentCompactHandlesTLSDowngradeAndSpillPagination(t *testing.T) {
 		t.Fatalf("unexpected spill page 2: %+v err=%v", p2, err)
 	}
 
-	// Verify compact_context probe hitting TLS downgrade pauses cleanly for approval and succeeds.
-	events := eng.Subscribe()
-	if err := eng.SubmitUserInput("Compact now", nil); err != nil {
-		t.Fatal(err)
-	}
-	sawTLS := false
-	done := false
-	timeout := time.After(10 * time.Second)
-	for !done {
-		select {
-		case ev := <-events:
-			if ev.Kind == EventTLSDowngrade {
-				sawTLS = true
-				eng.ResolveTLSDowngrade(true, false)
-			}
-			if ev.Kind == EventTurnFinished {
-				done = true
-			}
-			if ev.Kind == EventError {
-				t.Fatalf("unexpected error: %v", ev.Err)
-			}
-		case <-timeout:
-			t.Fatal("timed out waiting for compact_context TLS flow")
-		}
-	}
-	if !sawTLS {
-		t.Fatal("expected EventTLSDowngrade during compact_context probe")
-	}
+	runTurnAndWait(t, eng, "Compact now")
 	cp, _ := store.LastCompaction()
 	if cp == nil || cp.AfterTokens != 12000 {
 		t.Fatalf("expected committed compaction checkpoint with AfterTokens=12000, got %+v", cp)
 	}
-	_, tel, _, _, _ := eng.Snapshot()
+	_, tel, _, _ := eng.Snapshot()
 	if tel.CurrentInputTokens != 1500 {
 		t.Fatalf("expected subsequent step usage input_tokens=1500, got %d", tel.CurrentInputTokens)
 	}
@@ -861,13 +754,13 @@ func TestEngineShellHarnessCWDGuardManualCompactSteeringAndPreDecisionWatermark(
 			switch ev.Kind {
 			case EventDecisionRequested:
 				if ev.Decision.CallID == "c-dec-a" {
-					eng.AskDecisionClarification("c-dec-a", "What is SQLite write concurrency?", map[string]any{"db": "sq", "stale_key": "drop_me"})
+					eng.AskDecisionClarification(ev.Decision.CallSeq, "What is SQLite write concurrency?", map[string]any{"db": "sq", "stale_key": "drop_me"})
 				} else if ev.Decision.CallID == "c-dec-b" {
 					rePresentedQA = ev.Decision.QA
 					if _, leaked := ev.Decision.Answers["stale_key"]; leaked {
 						t.Fatalf("expected unknown stale draft answer key filtered out, got %+v", ev.Decision.Answers)
 					}
-					eng.SubmitDecision("c-dec-b", map[string]any{"db": "sq"}, "SQLite chosen.")
+					eng.SubmitDecision(ev.Decision.CallSeq, map[string]any{"db": "sq"}, "SQLite chosen.")
 				}
 			case EventTurnFinished:
 				done = true
@@ -882,7 +775,7 @@ func TestEngineShellHarnessCWDGuardManualCompactSteeringAndPreDecisionWatermark(
 	if len(rePresentedQA) != 1 || rePresentedQA[0].Answer != "" {
 		t.Fatalf("expected Q&A preserved across step flip WITHOUT hijacking pre-ask narration, got %+v", rePresentedQA)
 	}
-	board, _, _, _, _ := eng.Snapshot()
+	board, _, _, _ := eng.Snapshot()
 	if stPrep := board.Step(1, "prep"); stPrep != nil && len(stPrep.Decisions) != 0 {
 		t.Fatalf("expected migrated unsubmitted DecisionCard removed from old prep step, got %+v", stPrep.Decisions)
 	}
@@ -890,7 +783,7 @@ func TestEngineShellHarnessCWDGuardManualCompactSteeringAndPreDecisionWatermark(
 		t.Fatalf("expected submitted DecisionCard on decide step, got %+v", stDecide)
 	}
 
-	// Verify ValidateAttachmentFile and sniffMIME magic-byte + charset stripping behavior.
+	// Verify that ValidateAttachmentFile guards the harness directory.
 	cfgPath := filepath.Join(harnessDir, config.ConfigFileName)
 	if err := os.WriteFile(cfgPath, []byte(`{"api_key":"secret"}`), 0o600); err != nil {
 		t.Fatal(err)
@@ -912,25 +805,6 @@ func TestEngineShellHarnessCWDGuardManualCompactSteeringAndPreDecisionWatermark(
 	}
 	if err := eng.ValidateAttachmentFile(regPath, regInfo); err != nil {
 		t.Fatalf("expected ValidateAttachmentFile to accept regular workspace file, got %v", err)
-	}
-	var gifBuf bytes.Buffer
-	if err := gif.Encode(&gifBuf, image.NewPaletted(image.Rect(0, 0, 3, 2), color.Palette{color.Black, color.White}), nil); err != nil {
-		t.Fatal(err)
-	}
-	if mime, cfg, ok := DetectImage(gifBuf.Bytes()); !ok || mime != "image/gif" || cfg.Width != 3 || cfg.Height != 2 {
-		t.Fatalf("expected content-detected 3x2 GIF, got %q %+v ok=%v", mime, cfg, ok)
-	}
-	if _, _, ok := DetectImage([]byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F'}); ok {
-		t.Fatal("expected bare JPEG magic bytes without a decodable header to be rejected")
-	}
-	if _, _, ok := DetectImage([]byte(`<svg xmlns="http://www.w3.org/2000/svg"/>`)); ok {
-		t.Fatal("expected SVG to be rejected as an image")
-	}
-	if part := ComposerAttachmentPart(`C:\docs\report.pdf`, []byte("%PDF-1.7 ...")); part.Kind != session.PartText || part.Text != `[User attached file: C:\docs\report.pdf]` || part.DataBase64 != "" {
-		t.Fatalf("expected a PDF to be sent as a path reference without bytes, got %+v", part)
-	}
-	if part := ComposerAttachmentPart("/tmp/pic.dat", gifBuf.Bytes()); part.Kind != session.PartImage || part.MIMEType != "image/gif" || part.Filename != "pic.dat" {
-		t.Fatalf("expected an image detected by content regardless of name, got %+v", part)
 	}
 }
 
@@ -988,7 +862,7 @@ func TestViewAttachmentPopulatesInlineImageBytesAndRehydratesOnSessionReload(t *
 		t.Fatal("timed out waiting for view_attachment turn")
 	}
 
-	board, _, _, _, _ := eng.Snapshot()
+	board, _, _, _ := eng.Snapshot()
 	st := board.Step(1, "step-1")
 	if st == nil || len(st.Tools) != 1 {
 		t.Fatalf("expected 1 view_attachment tool card on step-1, got %+v", st)
@@ -1025,7 +899,7 @@ func TestViewAttachmentPopulatesInlineImageBytesAndRehydratesOnSessionReload(t *
 	if err != nil {
 		t.Fatal(err)
 	}
-	reloadedBoard, _, _, _, _ := engReloaded.Snapshot()
+	reloadedBoard, _, _, _ := engReloaded.Snapshot()
 	rst := reloadedBoard.Step(1, "step-1")
 	if rst == nil || len(rst.Tools) != 1 || rst.Tools[0].ImageMIME != "image/png" || !bytes.Equal(rst.Tools[0].ImageBytes, pngBytes) {
 		t.Fatalf("expected reloaded session to rehydrate inline PNG bytes on ToolCard, got %+v", rst)

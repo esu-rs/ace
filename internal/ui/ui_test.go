@@ -52,9 +52,8 @@ func (noopClient) StreamResponse(context.Context, provider.Request) (<-chan prov
 func (noopClient) ProbeInputTokens(context.Context, provider.Request) (provider.Usage, error) {
 	return provider.Usage{}, nil
 }
-func (noopClient) SetTLSDowngradePolicy(provider.TLSDowngradePolicy) {}
 func (noopClient) LastTLSStatus() provider.TLSStatus {
-	return provider.TLSStatus{Version: 0x0304, VersionName: "TLS 1.3", CurveName: "X25519MLKEM768", PQCVerified: true}
+	return provider.TLSStatus{VersionName: "TLS 1.3", CurveName: "X25519MLKEM768", CipherName: "TLS_AES_256_GCM_SHA384"}
 }
 
 func TestAppLayoutRendersAllFourPanelsDynamicVisualsAndTimeTravel(t *testing.T) {
@@ -597,7 +596,7 @@ func TestVisualBoundsInPlaceResyncDecisionDraftRestoreAndAttachmentGuards(t *tes
 		t.Fatal("mutating submitted _visual_state leaked back into UI panelRuntime state")
 	}
 
-	// 4. Composer file attachment validation must block ~/.ace_harness files and attach non-images as path references (PartText).
+	// 4. Composer file attachment validation must block ~/.ace_harness files and refuse everything but PNG and JPEG images.
 	cfgPath := filepath.Join(harnessDir, config.ConfigFileName)
 	if err := os.WriteFile(cfgPath, []byte(`{"api_key":"sk-secret"}`), 0o600); err != nil {
 		t.Fatal(err)
@@ -605,22 +604,31 @@ func TestVisualBoundsInPlaceResyncDecisionDraftRestoreAndAttachmentGuards(t *tes
 	if _, err := appUI.loadAttachmentFromPath(cfgPath); err == nil || !strings.Contains(err.Error(), "~/.ace_harness") || !strings.Contains(err.Error(), "prohibited") {
 		t.Fatalf("expected loadAttachmentFromPath to fail with the ~/.ace_harness rejection, got %v", err)
 	}
-	// Anything that does not decode as PNG, JPEG, GIF, or WebP (SVG, PDF, or
-	// bytes merely named .png) is attached as a path reference, never as bytes.
+	// Only the content counts, so bytes merely named .png are refused too.
 	otherDir := t.TempDir()
 	for name, content := range map[string]string{
 		"diagram.svg": `<svg xmlns="http://www.w3.org/2000/svg"></svg>`,
 		"paper.pdf":   "%PDF-1.7\n%%EOF\n",
 		"fake.png":    "fake-png-bytes",
+		"anim.gif":    "GIF89a\x01\x00\x01\x00",
+		"photo.webp":  "RIFF\x1a\x00\x00\x00WEBPVP8L",
+		"notes.txt":   "hello",
 	} {
 		p := filepath.Join(otherDir, name)
 		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		got, err := appUI.loadAttachmentFromPath(p)
-		if err != nil || got.Kind != session.PartText || got.Text != "[User attached file: "+p+"]" || got.DataBase64 != "" || got.Filename != name {
-			t.Fatalf("expected %s attached as a path reference, got %+v err=%v", name, got, err)
+		if err == nil || !strings.Contains(err.Error(), "not a PNG or JPEG image") || !strings.Contains(err.Error(), "put its path in your message") {
+			t.Errorf("expected %s to be refused with advice, got %+v err=%v", name, got, err)
 		}
+	}
+	cut := filepath.Join(otherDir, "cut.png")
+	if err := os.WriteFile(cut, encodePNG(t, 4, 3)[:40], 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := appUI.loadAttachmentFromPath(cut); err == nil || !strings.Contains(err.Error(), "damaged") {
+		t.Errorf("expected an image cut off after its header to be refused, got %+v err=%v", got, err)
 	}
 }
 
@@ -1252,7 +1260,7 @@ func TestBottomBarRollingTPSAndFileDropURIValidation(t *testing.T) {
 	// Verify file:// URI drop accepts regular workspace PNGs (including literal "%20" in filename
 	// and file://localhost/... authority) without double-unescaping, and rejects ~/.ace_harness files.
 	validPath := filepath.Join(workDir, "drop 100%20zoom.png")
-	if err := os.WriteFile(validPath, []byte("\x89PNG\r\n\x1a\nfake"), 0o600); err != nil {
+	if err := os.WriteFile(validPath, encodePNG(t, 4, 3), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	secretPath := filepath.Join(harnessDir, config.ConfigFileName)
@@ -1286,5 +1294,34 @@ func TestBottomBarRollingTPSAndFileDropURIValidation(t *testing.T) {
 	}
 	if len(gotErrs) != 1 || !strings.HasPrefix(gotErrs[0], config.ConfigFileName+": ") || !strings.Contains(gotErrs[0], "prohibited") {
 		t.Fatalf("expected protected ~/.ace_harness drop rejected with a prohibited error naming the file, got %q", gotErrs)
+	}
+}
+
+func TestTruncateRunes(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		max  int
+		want string
+	}{
+		{"", 5, ""},
+		{"  \n ", 5, ""},
+		{"short", 5, "short"},
+		{" a\n\tb  ", 5, "a b"},
+		{"longer", 5, "longe..."},
+		{"four five", 4, "four..."},
+		{"four five", 5, "four ..."},
+		{"four  ", 4, "four"},
+		{"çé世界!", 4, "çé世界..."},
+	} {
+		if got := truncateRunes(tc.in, tc.max); got != tc.want {
+			t.Errorf("truncateRunes(%q, %d) = %q, want %q", tc.in, tc.max, got, tc.want)
+		}
+	}
+}
+
+func TestPanickingImageDecoderFailsOnlyThePreview(t *testing.T) {
+	res := loadPreview(func() decodedPreview { panic("index out of range") })
+	if res.err == nil || !strings.Contains(res.err.Error(), "index out of range") {
+		t.Fatalf("expected a failed preview, got %+v", res)
 	}
 }

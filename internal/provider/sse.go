@@ -13,7 +13,13 @@ import (
 	"time"
 )
 
-const maxSSEEventBytes = 32 * 1024 * 1024 // 32 MiB cap per SSE line and event payload
+const (
+	maxSSEEventBytes = 32 * 1024 * 1024 // 32 MiB cap per SSE line and event payload
+	// defaultStallTimeout bounds how long a stream may carry nothing but
+	// keepalive comments, which reset the idle timeout. It is long because a
+	// model can reason for minutes without sending an event.
+	defaultStallTimeout = 15 * time.Minute
+)
 
 type sseMessage struct {
 	Event string
@@ -22,6 +28,7 @@ type sseMessage struct {
 
 var (
 	errStreamIdleTimeout = errors.New("stream idle read timeout exceeded")
+	errStreamStalled     = errors.New("the provider kept the connection alive but sent nothing for too long")
 	errSSEEventTooLarge  = fmt.Errorf("SSE frame exceeded %d-byte safety limit", maxSSEEventBytes)
 )
 
@@ -91,13 +98,17 @@ func (ir *idleTimeoutReader) Read(p []byte) (int, error) {
 // enforcing a 32 MiB line/event memory cap, ignoring comment lines (such as
 // ": OPENROUTER PROCESSING"), and discarding uncommitted partial frames at EOF.
 func readSSE(ctx context.Context, body io.ReadCloser, idleTimeout time.Duration, onMsg func(sseMessage) error) error {
-	return readSSEWithAbort(ctx, body, idleTimeout, nil, onMsg)
+	return readSSEWithAbort(ctx, body, idleTimeout, defaultStallTimeout, nil, onMsg)
 }
 
+// readSSEWithAbort is readSSE with an explicit way to abort the request, and
+// with stallTimeout as the longest time that keepalive comments alone may keep
+// the stream open (it then returns errStreamStalled).
 func readSSEWithAbort(
 	ctx context.Context,
 	body io.ReadCloser,
 	idleTimeout time.Duration,
+	stallTimeout time.Duration,
 	abort func(),
 	onMsg func(sseMessage) error,
 ) error {
@@ -111,6 +122,7 @@ func readSSEWithAbort(
 		eventName string
 		hasData   bool
 		dataBuf   bytes.Buffer
+		lastEvent = time.Now()
 	)
 
 	flush := func() error {
@@ -128,7 +140,9 @@ func readSSEWithAbort(
 		if data == "" {
 			return nil
 		}
-		return onMsg(msg)
+		err := onMsg(msg)
+		lastEvent = time.Now()
+		return err
 	}
 
 	for {
@@ -146,7 +160,11 @@ func readSSEWithAbort(
 				if cbErr := flush(); cbErr != nil {
 					return cbErr
 				}
-			} else if !strings.HasPrefix(line, ":") {
+			} else if strings.HasPrefix(line, ":") {
+				if time.Since(lastEvent) > stallTimeout {
+					return errStreamStalled
+				}
+			} else {
 				field, val, hasColon := strings.Cut(line, ":")
 				if hasColon && strings.HasPrefix(val, " ") {
 					val = val[1:]

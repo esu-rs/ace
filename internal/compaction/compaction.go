@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -39,8 +40,8 @@ type Options struct {
 	SystemPrompt string
 	Tools        []provider.ToolDefinition
 	// ServerTools are the main model's server tools. Compaction requests carry
-	// them (never running them) so the tool definitions, and with them the
-	// prompt cache, match the main model's requests.
+	// them so the tool definitions, and with them the prompt cache, match the
+	// main model's requests. Only a plan request could run one.
 	ServerTools  []provider.ServerTool
 	CurrentInput int    // exact input size of the active context, or 0 when unknown
 	FocusHint    string // optional user focus hint for manual compaction
@@ -59,6 +60,9 @@ type Outcome struct {
 	UsedFallback bool
 }
 
+// compactionPlanSchema is the strict output schema of a plan. It uses no
+// numeric limits, which some providers reject in a strict schema;
+// materializePlan checks the ranges.
 var compactionPlanSchema = json.RawMessage(`{
 	"type": "object",
 	"additionalProperties": false,
@@ -74,7 +78,7 @@ var compactionPlanSchema = json.RawMessage(`{
 		},
 		"keep_recent_turns": {
 			"type": "integer",
-			"minimum": 0
+			"description": "0 or more."
 		},
 		"drop_previous_checkpoint": {
 			"type": "boolean",
@@ -95,8 +99,8 @@ var compactionPlanSchema = json.RawMessage(`{
 				"required": ["action", "from_seq", "to_seq", "note", "summary"],
 				"properties": {
 					"action": { "type": "string", "enum": ["keep", "drop", "summarize"] },
-					"from_seq": { "type": "integer", "minimum": 1 },
-					"to_seq": { "type": "integer", "minimum": 1 },
+					"from_seq": { "type": "integer", "description": "1 or more." },
+					"to_seq": { "type": "integer", "description": "from_seq or more." },
 					"note": { "type": "string" },
 					"summary": { "type": "string" }
 				}
@@ -720,13 +724,6 @@ func probeCandidate(ctx context.Context, client provider.Client, opts Options, c
 	return u.InputTokens, u, nil
 }
 
-// isFatalCompactionErr reports errors that must end compaction at once:
-// cancellation and TLS downgrades (which need the human).
-func isFatalCompactionErr(ctx context.Context, err error) bool {
-	var tlsErr *provider.TLSDowngradeError
-	return ctx.Err() != nil || errors.As(err, &tlsErr)
-}
-
 // VerifyAndCommitAgentPlan materializes and exact-probes a plan submitted via
 // the agent's compact_context tool. If it fits within TargetMaxTokens (100k),
 // it commits the checkpoint immediately; otherwise it returns committed=false
@@ -758,7 +755,7 @@ func VerifyAndCommitAgentPlan(
 		opts.OnUsage(probeUsage)
 	}
 	if err != nil {
-		if provider.IsContextLengthError(err) && !isFatalCompactionErr(ctx, err) {
+		if provider.IsContextLengthError(err) && ctx.Err() == nil {
 			track.overWindow()
 			// Still larger than the context window: signal over-window without
 			// fabricating a token count.
@@ -791,15 +788,18 @@ func VerifyAndCommitAgentPlan(
 	return true, afterTokens, probeUsage, cp, nil
 }
 
-// RunAutoOrManual runs agent-authored compaction riding the warm active prefix
-// cache using the pinned main model, verifies with ProbeInputTokens (zero
-// heuristics), retries up to MaxTrimRetries (3) times if over 100k tokens, and
-// falls back automatically to a Tier 2 full summary if still over budget.
+// RunAutoOrManual asks the pinned main model for a plan, as a compact_context
+// call or as JSON text, on top of the active context, so the request reuses
+// its prompt cache. It verifies the plan with ProbeInputTokens (zero
+// heuristics), sends an unusable or oversized one back up to MaxTrimRetries (3)
+// times, and then falls back to a Tier 2 full summary.
 //
-// When the context is too large for any model call (the provider rejects
-// the planning or summary call as longer than the context window), it falls
-// back to model-free compaction instead: the Tier 1 default, then dropping
-// everything compactable with tombstones, each verified by the token probe.
+// When the provider rejects every model call on the context (because it is
+// longer than the context window, or holds something that the model does not
+// accept, such as an image), or the model's summary is empty, cut off, or
+// blocked, it falls back to model-free compaction instead: the Tier 1 default,
+// then dropping everything compactable with tombstones, each verified by the
+// token probe.
 func RunAutoOrManual(
 	ctx context.Context,
 	client provider.Client,
@@ -850,15 +850,10 @@ func RunAutoOrManual(
 			detail = retryDetail("The model revises its plan", cause)
 		}
 		track.begin(StageWrite, MethodPlan, attempts, MaxTrimRetries+1, detail)
-		planText, u, err := callStructuredCompaction(ctx, client, opts.Model, opts.Effort, compThread, opts.Tools, opts.ServerTools, &provider.JSONSchemaFormat{
-			Name:        "ace_compaction_plan",
-			Description: "Declarative keep/drop/summarize compaction plan",
-			Schema:      compactionPlanSchema,
-			Strict:      true,
-		}, track.stream)
+		reply, u, err := callPlan(ctx, client, opts, compThread, track.stream)
 		addUsage(u)
 		if err != nil {
-			if isFatalCompactionErr(ctx, err) {
+			if ctx.Err() != nil {
 				return Outcome{TotalUsage: totalUsage}, err
 			}
 			if provider.IsContextLengthError(err) {
@@ -874,20 +869,50 @@ func RunAutoOrManual(
 		}
 		track.stage(StageApply)
 
-		// Append assistant plan reply to keep warm prefix cache on any trim retry.
-		compThread = append(compThread, session.Item{
-			Kind:  session.KindMessage,
-			Role:  session.RoleAssistant,
-			Parts: []session.ContentPart{{Kind: session.PartText, Text: planText}},
-		})
-		retry := func(format string, args ...any) {
+		// Append the model's reply to keep the prefix cache warm on any retry,
+		// which answers each tool call with a result, as the protocol requires.
+		calls := reply.toolCalls()
+		planText, replyErr := reply.plan()
+		switch {
+		case len(calls) > 0:
+			compThread = append(compThread, reply.items...)
+		case planText != "":
+			// An empty reply is left out: providers can reject an empty message.
 			compThread = append(compThread, session.Item{
 				Kind:  session.KindMessage,
-				Role:  session.RoleUser,
-				Parts: []session.ContentPart{{Kind: session.PartText, Text: fmt.Sprintf(format, args...)}},
+				Role:  session.RoleAssistant,
+				Parts: []session.ContentPart{{Kind: session.PartText, Text: planText}},
 			})
 		}
+		retry := func(format string, args ...any) {
+			text := fmt.Sprintf(format, args...)
+			if len(calls) == 0 {
+				compThread = append(compThread, session.Item{
+					Kind:  session.KindMessage,
+					Role:  session.RoleUser,
+					Parts: []session.ContentPart{{Kind: session.PartText, Text: text}},
+				})
+				return
+			}
+			for _, call := range calls {
+				compThread = append(compThread, session.Item{
+					Kind:       session.KindToolResult,
+					CallID:     call.CallID,
+					ToolName:   call.ToolName,
+					OutputText: text,
+					IsError:    true,
+				})
+			}
+		}
 
+		if replyErr != nil {
+			cause = replyErr.Error()
+			if attempt < MaxTrimRetries {
+				retry("Not applied: %v. Call compact_context once, and no other tool, with a plan that fits %d tokens.", replyErr, TargetMaxTokens)
+				continue
+			}
+			break
+		}
 		var plan Plan
 		if err := json.Unmarshal([]byte(stripCodeFence(planText)), &plan); err != nil {
 			cause = fmt.Sprintf("the plan was not valid JSON (%v)", err)
@@ -932,7 +957,7 @@ func RunAutoOrManual(
 		tokens, probeUsage, err := probeCandidate(ctx, client, opts, candidate)
 		addUsage(probeUsage)
 		if err != nil {
-			if isFatalCompactionErr(ctx, err) {
+			if ctx.Err() != nil {
 				return Outcome{TotalUsage: totalUsage}, err
 			}
 			if !provider.IsContextLengthError(err) {
@@ -1067,7 +1092,7 @@ func runFullSummaryFallback(
 			Parts: []session.ContentPart{{
 				Kind: session.PartText,
 				Text: fmt.Sprintf(
-					"Automatic full-summary fallback: write one concise, self-contained handoff summary covering %s: the user's goals, hard constraints, user corrections, decisions made and why, files changed, verification status, open problems, and exact next steps. %s Keep it well under %d tokens. All verbatim history remains retrievable via session_history.",
+					"Automatic full-summary fallback: write one concise, self-contained handoff summary covering %s: the user's goals, hard constraints, user corrections, decisions made and why, files changed, verification status, open problems, and exact next steps. %s Keep it well under %d tokens. All verbatim history remains retrievable via session_history. Tools are turned off for this reply, so write the summary directly.",
 					scopeDesc, tailNote, TargetMaxTokens,
 				),
 			}},
@@ -1082,16 +1107,27 @@ func runFullSummaryFallback(
 		summaryText, u, err := callStructuredCompaction(ctx, client, opts.Model, opts.Effort, fallbackThread, opts.Tools, opts.ServerTools, nil, track.stream)
 		addUsage(u)
 		if err != nil {
-			if !isFatalCompactionErr(ctx, err) && provider.IsContextLengthError(err) {
-				return runModelFreeFallback(ctx, client, store, opts, track, totalUsage, addUsage, retries+1,
-					"the context is too large for a model call to write a summary")
+			if ctx.Err() == nil {
+				switch {
+				case provider.IsContextLengthError(err):
+					return runModelFreeFallback(ctx, client, store, opts, track, totalUsage, addUsage, retries+1,
+						"the context is too large for a model call to write a summary")
+				case provider.IsRequestRejectedError(err):
+					return runModelFreeFallback(ctx, client, store, opts, track, totalUsage, addUsage, retries+1,
+						fmt.Sprintf("the provider rejects the context (%v)", err))
+				case errors.Is(err, errIncomplete):
+					return runModelFreeFallback(ctx, client, store, opts, track, totalUsage, addUsage, retries+1,
+						fmt.Sprintf("the summary was cut off or blocked (%v)", err))
+				}
 			}
 			return Outcome{TotalUsage: *totalUsage}, fmt.Errorf("automatic full-summary fallback failed: %w", err)
 		}
 
 		summaryText = strings.TrimSpace(summaryText)
 		if summaryText == "" {
-			summaryText = fmt.Sprintf("Session history seq %d..%d compacted; query exact records via session_history.", spanStart, upToSeq)
+			// Committing an empty summary would silently drop the context.
+			return runModelFreeFallback(ctx, client, store, opts, track, totalUsage, addUsage, retries+1,
+				"the model returned an empty summary")
 		}
 
 		materialized := []session.Item{
@@ -1110,7 +1146,7 @@ func runFullSummaryFallback(
 		tokens, probeU, probeErr := probeCandidate(ctx, client, opts, candidate)
 		addUsage(probeU)
 		if probeErr != nil {
-			if isFatalCompactionErr(ctx, probeErr) {
+			if ctx.Err() != nil {
 				return Outcome{TotalUsage: *totalUsage}, probeErr
 			}
 			if provider.IsContextLengthError(probeErr) {
@@ -1158,11 +1194,12 @@ func runFullSummaryFallback(
 	return runModelFreeFallback(ctx, client, store, opts, track, totalUsage, addUsage, retries+1, cause)
 }
 
-// runModelFreeFallback compacts without any model call, for a context too
-// large for one. It tries, in order, until one fits TargetMaxTokens: the
+// runModelFreeFallback compacts without any model call, for a context that is
+// too large for one, that the provider rejects, or that the model returned no
+// complete summary of. It tries, in order, until one fits TargetMaxTokens: the
 // Tier 1 default (prune tool traffic and reasoning, keep messages), dropping
-// everything compactable with tombstones, and the same without protecting
-// the newest model response. Originals stay retrievable via session_history.
+// everything compactable with tombstones, and the same without protecting the
+// newest model response. Originals stay retrievable via session_history.
 func runModelFreeFallback(
 	ctx context.Context,
 	client provider.Client,
@@ -1197,12 +1234,17 @@ func runModelFreeFallback(
 		tokens, u, err := probeCandidate(ctx, client, opts, candidate)
 		addUsage(u)
 		if err != nil {
-			if isFatalCompactionErr(ctx, err) {
+			if ctx.Err() != nil {
 				return Outcome{TotalUsage: *totalUsage}, err
 			}
 			if provider.IsContextLengthError(err) {
 				track.overWindow()
 				failures = append(failures, st.desc+": still larger than the context window")
+				continue
+			}
+			if provider.IsRequestRejectedError(err) {
+				// What the provider rejects is still in the context.
+				failures = append(failures, fmt.Sprintf("%s: %v", st.desc, err))
 				continue
 			}
 			return Outcome{TotalUsage: *totalUsage}, fmt.Errorf("verify model-free compaction token budget: %w", err)
@@ -1242,9 +1284,95 @@ func addProviderUsage(a, b provider.Usage) provider.Usage {
 	}
 }
 
-// callStructuredCompaction asks the model for a compaction plan or summary and
-// returns its text. onStream receives the number of reasoning bytes and the
-// answer streamed so far, each time more arrives.
+// errIncomplete reports a compaction response that ended early, for example at
+// the output limit or because the provider's content filter blocked it.
+var errIncomplete = errors.New("compaction response ended incomplete")
+
+// planTool is the tool whose arguments are a compaction plan. The model writes
+// a requested plan as a call to it, as it does for a compaction of its own.
+const planTool = "compact_context"
+
+// compactionReply is the model's reply to a compaction request.
+type compactionReply struct {
+	text  string         // its final text
+	items []session.Item // its finished items, in order
+}
+
+func (r compactionReply) toolCalls() []session.Item {
+	var calls []session.Item
+	for _, it := range r.items {
+		if it.Kind == session.KindToolCall {
+			calls = append(calls, it)
+		}
+	}
+	return calls
+}
+
+// plan returns the JSON plan in r: the arguments of its compact_context call,
+// or else its text, which is how a model without tools (or one that prefers
+// to write the plan out) replies.
+func (r compactionReply) plan() (string, error) {
+	calls := r.toolCalls()
+	for _, call := range calls {
+		if call.ToolName == planTool {
+			return call.Arguments, nil
+		}
+	}
+	switch {
+	case len(calls) > 0:
+		return "", fmt.Errorf("the model called %s instead of %s", calls[0].ToolName, planTool)
+	case r.text == "":
+		return "", errors.New("the model returned an empty reply")
+	default:
+		return r.text, nil
+	}
+}
+
+// callPlan asks the model for a compaction plan, which comes back as a
+// compact_context call or as text. The request offers the tools exactly as a
+// normal step does, so it reuses the prompt cache of tools, system prompt, and
+// history. Forbidding tool calls instead costs some models that cache, and
+// others then reply with nothing, because they still try to call the tool.
+// onStream receives the number of reasoning bytes and the plan streamed so
+// far, each time more arrives.
+func callPlan(ctx context.Context, client provider.Client, opts Options, input []session.Item, onStream func(reasoningBytes int, text string)) (compactionReply, provider.Usage, error) {
+	schema := &provider.JSONSchemaFormat{
+		Name:        "ace_compaction_plan",
+		Description: "Declarative keep/drop/summarize compaction plan",
+		Schema:      compactionPlanSchema,
+		Strict:      true,
+	}
+	if !slices.ContainsFunc(opts.Tools, func(t provider.ToolDefinition) bool { return t.Name == planTool }) {
+		text, usage, err := callStructuredCompaction(ctx, client, opts.Model, opts.Effort, input, opts.Tools, opts.ServerTools, schema, onStream)
+		return compactionReply{text: text}, usage, err
+	}
+	reply, usage, err := streamCompaction(ctx, client, provider.Request{
+		Model:       opts.Model,
+		Effort:      opts.Effort,
+		Input:       input,
+		Tools:       opts.Tools,
+		ServerTools: opts.ServerTools,
+		// A retry replays this reply, and a tool call needs its reasoning.
+		IncludeEncryptedReasoning: true,
+	}, onStream)
+	if isBadRequest(err) {
+		// Ask for plain JSON, without any tools, in case the tools are at fault.
+		text, usage2, err2 := callStructuredCompaction(ctx, client, opts.Model, opts.Effort, input, nil, nil, schema, onStream)
+		return compactionReply{text: text}, addProviderUsage(usage, usage2), err2
+	}
+	return reply, usage, err
+}
+
+// isBadRequest reports whether err is an HTTP 400 other than for a request
+// that is too long, which would fail again in any form.
+func isBadRequest(err error) bool {
+	var apiErr *provider.APIError
+	return errors.As(err, &apiErr) && apiErr.StatusCode == 400 && !provider.IsContextLengthError(err)
+}
+
+// callStructuredCompaction asks the model for a summary, or for a plan as
+// text, and returns its text. onStream receives the number of reasoning bytes
+// and the answer streamed so far, each time more arrives.
 func callStructuredCompaction(
 	ctx context.Context,
 	client provider.Client,
@@ -1255,100 +1383,98 @@ func callStructuredCompaction(
 	schema *provider.JSONSchemaFormat,
 	onStream func(reasoningBytes int, text string),
 ) (string, provider.Usage, error) {
-	// Keep identical tool definitions (function and server tools) with
-	// tool_choice="none" so upstream prompt caches over [tools + system +
-	// active history] stay hot during compaction and no tool runs; fall back
-	// to DisableTools only if a provider rejects tool_choice="none" (400).
+	// Keep the same tool definitions (function and server tools), with
+	// tool_choice="none" so that no tool runs: many providers then still reuse
+	// the prompt cache of tools, system prompt, and history. Leave the tools
+	// out only if a provider rejects tool_choice="none" (400).
 	hasTools := len(tools) > 0 || len(serverTools) > 0
-	runOnce := func(disableTools bool) (string, provider.Usage, error) {
-		req := provider.Request{
-			Model:        model,
-			Effort:       effort,
-			Input:        input,
-			DisableTools: disableTools,
-			JSONSchema:   schema,
+	req := provider.Request{Model: model, Effort: effort, Input: input, JSONSchema: schema}
+	if hasTools {
+		withTools := req
+		withTools.Tools, withTools.ServerTools, withTools.ToolChoice = tools, serverTools, "none"
+		reply, usage, err := streamCompaction(ctx, client, withTools, onStream)
+		if !isBadRequest(err) {
+			return reply.text, usage, err
 		}
-		if !disableTools && hasTools {
-			req.Tools = tools
-			req.ServerTools = serverTools
-			req.ToolChoice = "none"
-		}
-		ch, err := client.StreamResponse(ctx, req)
-		if err != nil {
-			return "", provider.Usage{}, err
-		}
-		var (
-			buf              strings.Builder
-			reasoningBytes   int
-			finalText        string
-			usage            provider.Usage
-			completed        bool
-			incomplete       bool
-			incompleteReason string
-			streamErr        error
-		)
-		for ev := range ch {
-			switch ev.Type {
-			case provider.EventReasoningDelta:
-				reasoningBytes += len(ev.Delta)
-				onStream(reasoningBytes, buf.String())
-			case provider.EventTextDelta:
-				buf.WriteString(ev.Delta)
-				onStream(reasoningBytes, buf.String())
-			case provider.EventItemDone:
-				if ev.Item != nil && ev.Item.Kind == session.KindMessage {
-					if t := ev.Item.TextContent(); t != "" {
-						finalText = t
+		req.DisableTools = true
+		reply, usage2, err := streamCompaction(ctx, client, req, onStream)
+		return reply.text, addProviderUsage(usage, usage2), err
+	}
+	req.DisableTools = true
+	reply, usage, err := streamCompaction(ctx, client, req, onStream)
+	return reply.text, usage, err
+}
+
+// streamCompaction sends one compaction request and collects the reply.
+func streamCompaction(ctx context.Context, client provider.Client, req provider.Request, onStream func(reasoningBytes int, text string)) (compactionReply, provider.Usage, error) {
+	ch, err := client.StreamResponse(ctx, req)
+	if err != nil {
+		return compactionReply{}, provider.Usage{}, err
+	}
+	var (
+		reply            compactionReply
+		buf, planBuf     strings.Builder
+		reasoningBytes   int
+		usage            provider.Usage
+		completed        bool
+		incomplete       bool
+		incompleteReason string
+		streamErr        error
+	)
+	for ev := range ch {
+		switch ev.Type {
+		case provider.EventReasoningDelta:
+			reasoningBytes += len(ev.Delta)
+			onStream(reasoningBytes, buf.String())
+		case provider.EventTextDelta:
+			buf.WriteString(ev.Delta)
+			onStream(reasoningBytes, buf.String())
+		case provider.EventToolCallDelta:
+			if ev.ToolName == planTool {
+				planBuf.WriteString(ev.Delta)
+				onStream(reasoningBytes, planBuf.String())
+			}
+		case provider.EventItemDone:
+			if ev.Item != nil {
+				reply.items = append(reply.items, *ev.Item)
+				if ev.Item.Kind == session.KindMessage {
+					if t := strings.TrimSpace(ev.Item.TextContent()); t != "" {
+						reply.text = t
 					}
 				}
-			case provider.EventCompleted:
-				completed = true
-				if ev.Usage != nil {
-					usage = *ev.Usage
-				}
-			case provider.EventIncomplete:
-				incomplete = true
-				incompleteReason = ev.IncompleteReason
-				if ev.Usage != nil {
-					usage = *ev.Usage
-				}
-			case provider.EventFailed:
-				streamErr = ev.Err
 			}
-		}
-		if streamErr != nil {
-			return "", usage, streamErr
-		}
-		if ctx.Err() != nil {
-			return "", usage, ctx.Err()
-		}
-		if incomplete {
-			if incompleteReason == "" {
-				incompleteReason = "incomplete"
+		case provider.EventCompleted:
+			completed = true
+			if ev.Usage != nil {
+				usage = *ev.Usage
 			}
-			return "", usage, fmt.Errorf("compaction response ended incomplete (%s)", incompleteReason)
-		}
-		if !completed {
-			return "", usage, errors.New("compaction stream ended before response.completed")
-		}
-		text := strings.TrimSpace(finalText)
-		if text == "" {
-			text = strings.TrimSpace(buf.String())
-		}
-		return text, usage, nil
-	}
-
-	text, usage, err := runOnce(!hasTools)
-	if err != nil && hasTools {
-		var apiErr *provider.APIError
-		// A 400 may mean the provider rejects tool_choice="none"; retry without
-		// tools, unless the request was simply too long, which would fail again.
-		if errors.As(err, &apiErr) && apiErr.StatusCode == 400 && !provider.IsContextLengthError(err) {
-			text2, usage2, err2 := runOnce(true)
-			return text2, addProviderUsage(usage, usage2), err2
+		case provider.EventIncomplete:
+			incomplete = true
+			incompleteReason = ev.IncompleteReason
+			if ev.Usage != nil {
+				usage = *ev.Usage
+			}
+		case provider.EventFailed:
+			streamErr = ev.Err
 		}
 	}
-	return text, usage, err
+	switch {
+	case streamErr != nil:
+		return compactionReply{}, usage, streamErr
+	case ctx.Err() != nil:
+		return compactionReply{}, usage, ctx.Err()
+	case incomplete:
+		if incompleteReason == "" {
+			incompleteReason = "incomplete"
+		}
+		return compactionReply{}, usage, fmt.Errorf("%w (%s)", errIncomplete, incompleteReason)
+	case !completed:
+		return compactionReply{}, usage, errors.New("compaction stream ended before response.completed")
+	}
+	if reply.text == "" {
+		reply.text = strings.TrimSpace(buf.String())
+	}
+	return reply, usage, nil
 }
 
 func buildCompactionPrompt(manifest []session.ManifestEntry, prevCP *session.CompactionCheckpoint, currentTokens int, focusHint string) string {
@@ -1367,7 +1493,7 @@ func buildCompactionPrompt(manifest []session.ManifestEntry, prevCP *session.Com
 		fmt.Fprintf(&b, "- User focus hint: %s\n", strings.TrimSpace(focusHint))
 	}
 	b.WriteString(`
-Return a JSON compaction plan over the active sequence items below.
+Call the compact_context tool once, and no other tool, with a compaction plan over the active sequence items below. (If you have no tools now, reply with the plan as JSON instead.)
 - Default Tier 1 ("tier1_prune_tools") keeps user and assistant messages verbatim and prunes tool and reasoning traffic.
 - Tier 2 ("tier2_full") drops every item no op covers, and replaces the previous checkpoint, so your summarize ops carry what matters.
 - Set drop_previous_checkpoint=true to replace a previous checkpoint instead of carrying it forward verbatim. Ops over its seq range may summarize or drop parts of it (not keep them); parts no op covers become tombstones.

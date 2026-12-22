@@ -229,9 +229,6 @@ type scriptedClient struct {
 	mainSteps [][]session.Item
 	mainIdx   int
 	verdict   string
-	tlsErr    *provider.TLSDowngradeError
-	policy    provider.TLSDowngradePolicy
-	policies  []provider.TLSDowngradePolicy
 }
 
 func (c *scriptedClient) StreamResponse(_ context.Context, req provider.Request) (<-chan provider.StreamEvent, error) {
@@ -239,10 +236,6 @@ func (c *scriptedClient) StreamResponse(_ context.Context, req provider.Request)
 	defer c.mu.Unlock()
 	ch := make(chan provider.StreamEvent, 16)
 	defer close(ch)
-	if c.tlsErr != nil && !c.policy.AllowNonPQC {
-		ch <- provider.StreamEvent{Type: provider.EventFailed, Err: c.tlsErr}
-		return ch, nil
-	}
 	if req.JSONSchema != nil && req.JSONSchema.Name == "ace_command_review" {
 		ch <- provider.StreamEvent{Type: provider.EventTextDelta, Delta: c.verdict}
 		ch <- provider.StreamEvent{Type: provider.EventCompleted, Usage: &provider.Usage{InputTokens: 100, OutputTokens: 10}}
@@ -268,15 +261,8 @@ func (c *scriptedClient) ProbeInputTokens(context.Context, provider.Request) (pr
 	return provider.Usage{InputTokens: 1000}, nil
 }
 
-func (c *scriptedClient) SetTLSDowngradePolicy(p provider.TLSDowngradePolicy) {
-	c.mu.Lock()
-	c.policy = p
-	c.policies = append(c.policies, p)
-	c.mu.Unlock()
-}
-
 func (c *scriptedClient) LastTLSStatus() provider.TLSStatus {
-	return provider.TLSStatus{Version: 0x0304, VersionName: "TLS 1.3", CurveName: "X25519MLKEM768", PQCVerified: true}
+	return provider.TLSStatus{VersionName: "TLS 1.3", CurveName: "X25519MLKEM768", CipherName: "TLS_AES_256_GCM_SHA384"}
 }
 
 // --- Composer submission (items 1 and 7) ---
@@ -284,8 +270,8 @@ func (c *scriptedClient) LastTLSStatus() provider.TLSStatus {
 func TestSubmitComposerKeepsAttachmentAddedDuringSubmit(t *testing.T) {
 	env := newTestEnv(t, noopClient{})
 	a := env.app
-	early := session.ContentPart{Kind: session.PartFile, MIMEType: "application/pdf", Filename: "early.pdf", DataBase64: "AA=="}
-	late := session.ContentPart{Kind: session.PartFile, MIMEType: "application/pdf", Filename: "late.pdf", DataBase64: "AQ=="}
+	early := session.ContentPart{Kind: session.PartImage, MIMEType: session.MIMEPNG, Filename: "early.png", DataBase64: "AA=="}
+	late := session.ContentPart{Kind: session.PartImage, MIMEType: session.MIMEPNG, Filename: "late.png", DataBase64: "AQ=="}
 	a.mu.Lock()
 	a.addPendingAttachmentLocked(early)
 	a.mu.Unlock()
@@ -309,13 +295,13 @@ func TestSubmitComposerKeepsAttachmentAddedDuringSubmit(t *testing.T) {
 	a.submitComposer()
 	waitForUI(t, a, func() bool { return !a.submitting })
 
-	if len(sent) != 1 || sent[0].Filename != "early.pdf" {
-		t.Fatalf("expected only early.pdf to be submitted, got %+v", sent)
+	if len(sent) != 1 || sent[0].Filename != "early.png" {
+		t.Fatalf("expected only early.png to be submitted, got %+v", sent)
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if len(a.pendingAttachments) != 1 || a.pendingAttachments[0].Filename != "late.pdf" || len(a.pendingAttachmentIDs) != 1 {
-		t.Fatalf("expected late.pdf to stay pending for the next message, got %+v ids=%v", a.pendingAttachments, a.pendingAttachmentIDs)
+	if len(a.pendingAttachments) != 1 || a.pendingAttachments[0].Filename != "late.png" || len(a.pendingAttachmentIDs) != 1 {
+		t.Fatalf("expected late.png to stay pending for the next message, got %+v ids=%v", a.pendingAttachments, a.pendingAttachmentIDs)
 	}
 	if a.composer.Text() != "" {
 		t.Fatalf("expected composer cleared after submit, got %q", a.composer.Text())
@@ -1026,63 +1012,6 @@ func TestDecisionClickFlowSubmitsAnswersAndResetsDrafts(t *testing.T) {
 	if !ok || !strings.Contains(out, `"mode":"lean"`) || !strings.Contains(out, `"note":"lean is enough"`) {
 		t.Fatalf("expected the engine to receive the decision for c-dec, got %q (found=%v)", out, ok)
 	}
-}
-
-func TestTLSDowngradeCardClickFlows(t *testing.T) {
-	downgrade := func() *provider.TLSDowngradeError {
-		return &provider.TLSDowngradeError{
-			Observed: provider.TLSStatus{Version: 0x0303, VersionName: "TLS 1.2", CurveName: "X25519"},
-			Reason:   "server refused TLS 1.3 \u202Eedarg",
-		}
-	}
-
-	t.Run("approve", func(t *testing.T) {
-		client := &scriptedClient{tlsErr: downgrade()}
-		env := newTestEnv(t, client)
-		a := env.app
-		events := env.eng.Subscribe()
-		if err := env.eng.SubmitUserInput("hello", nil); err != nil {
-			t.Fatal(err)
-		}
-		pumpEvents(t, a, events, func(ev engine.Event) bool { return ev.Kind == engine.EventTLSDowngrade })
-		var h frameHarness
-		h.frame(a)
-		if _, ok := labelContaining(h.labels(), "server refused TLS 1.3 ‹U+202E›edarg"); !ok {
-			t.Fatalf("expected the escaped TLS reason, got %q", h.labels())
-		}
-		a.tlsApproveBtn.Click()
-		h.frame(a)
-		pumpEvents(t, a, events, func(ev engine.Event) bool { return ev.Kind == engine.EventTurnFinished })
-		client.mu.Lock()
-		defer client.mu.Unlock()
-		if len(client.policies) == 0 || client.policies[len(client.policies)-1] != (provider.TLSDowngradePolicy{AllowNonPQC: true, AllowTLS12: true}) {
-			t.Fatalf("expected approval of the observed TLS 1.2 session, got policies %+v", client.policies)
-		}
-	})
-
-	t.Run("abort", func(t *testing.T) {
-		client := &scriptedClient{tlsErr: downgrade()}
-		env := newTestEnv(t, client)
-		a := env.app
-		events := env.eng.Subscribe()
-		if err := env.eng.SubmitUserInput("hello", nil); err != nil {
-			t.Fatal(err)
-		}
-		pumpEvents(t, a, events, func(ev engine.Event) bool { return ev.Kind == engine.EventTLSDowngrade })
-		var h frameHarness
-		h.frame(a)
-		a.tlsAbortBtn.Click()
-		h.frame(a)
-		pumpEvents(t, a, events, func(ev engine.Event) bool { return ev.Kind == engine.EventTLSDowngradeCleared })
-		if !env.eng.WaitIdle(10 * time.Second) {
-			t.Fatal("expected the turn to end after aborting")
-		}
-		client.mu.Lock()
-		defer client.mu.Unlock()
-		if len(client.policies) != 0 {
-			t.Fatalf("aborting must not relax the TLS policy, got %+v", client.policies)
-		}
-	})
 }
 
 // --- External links ---

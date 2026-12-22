@@ -61,43 +61,34 @@ type ApprovalPrompt struct {
 	FailClosed   bool
 }
 
-// TLSDowngradePrompt requests explicit user approval to proceed without TLS 1.3 + PQC.
-type TLSDowngradePrompt struct {
-	Observed provider.TLSStatus
-	Reason   string
-}
-
 // EventKind identifies typed engine events sent to GUI/CLI/test subscribers.
 type EventKind string
 
 const (
-	EventSnapshot            EventKind = "snapshot"
-	EventTelemetry           EventKind = "telemetry"
-	EventApprovalRequested   EventKind = "approval_requested"
-	EventApprovalCleared     EventKind = "approval_cleared"
-	EventDecisionRequested   EventKind = "decision_requested"
-	EventDecisionCleared     EventKind = "decision_cleared"
-	EventTLSDowngrade        EventKind = "tls_downgrade"
-	EventTLSDowngradeCleared EventKind = "tls_downgrade_cleared"
-	EventStepFlipped         EventKind = "step_flipped"
-	EventNotice              EventKind = "notice"
-	EventError               EventKind = "error"
-	EventTurnStarted         EventKind = "turn_started"
-	EventTurnFinished        EventKind = "turn_finished"
-	EventTurnCanceled        EventKind = "turn_canceled"
+	EventSnapshot          EventKind = "snapshot"
+	EventTelemetry         EventKind = "telemetry"
+	EventApprovalRequested EventKind = "approval_requested"
+	EventApprovalCleared   EventKind = "approval_cleared"
+	EventDecisionRequested EventKind = "decision_requested"
+	EventDecisionCleared   EventKind = "decision_cleared"
+	EventStepFlipped       EventKind = "step_flipped"
+	EventNotice            EventKind = "notice"
+	EventError             EventKind = "error"
+	EventTurnStarted       EventKind = "turn_started"
+	EventTurnFinished      EventKind = "turn_finished"
+	EventTurnCanceled      EventKind = "turn_canceled"
 )
 
 // Event is pushed asynchronously to UI subscribers. Board is read-only: its
 // turns before the current one are shared with other events.
 type Event struct {
-	Kind         EventKind
-	TurnID       int
-	StepID       string
-	Message      string
-	Err          error
-	Board        *hitl.Board
-	Telemetry    *Telemetry
-	Approval     *ApprovalPrompt
-	Decision     *hitl.DecisionCard
-	TLSDowngrade *TLSDowngradePrompt
+	Kind      EventKind
+	TurnID    int
+	StepID    string
+	Message   string
+	Err       error
+	Board     *hitl.Board
+	Telemetry *Telemetry
+	Approval  *ApprovalPrompt
+	Decision  *hitl.DecisionCard
 }

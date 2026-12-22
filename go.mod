@@ -1,6 +1,6 @@
 module github.com/esu-rs/ace
 
-go 1.26.0
+go 1.26.12
 
 require (
 	gioui.org v0.10.4-0.20261216103207-e415f0533582

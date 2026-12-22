@@ -7,7 +7,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/esu-rs/ace/internal/compaction"
 	"github.com/esu-rs/ace/internal/hitl"
@@ -24,7 +23,6 @@ type serverToolProvider struct {
 	mainReqs  []provider.Request
 	probeReqs []provider.Request
 	planCalls int
-	policy    provider.TLSDowngradePolicy
 	// probe returns the result of the n-th probe (0-based).
 	probe func(n int) (provider.Usage, error)
 }
@@ -43,7 +41,7 @@ func (p *serverToolProvider) StreamResponse(ctx context.Context, req provider.Re
 	case req.JSONSchema != nil && req.JSONSchema.Name == "ace_command_review":
 		reply(`{"verdict":"allow","reason":"ok","suggested_fix":""}`)
 		return ch, nil
-	case req.JSONSchema != nil && req.JSONSchema.Name == "ace_compaction_plan":
+	case isPlanRequest(req):
 		p.planCalls++
 		reply(`{"preset":"tier2_full","default_action":"","keep_recent_turns":0,"drop_previous_checkpoint":false,"reason":"test","ops":[]}`)
 		return ch, nil
@@ -78,14 +76,8 @@ func (p *serverToolProvider) ProbeInputTokens(ctx context.Context, req provider.
 	return provider.Usage{InputTokens: 50_000}, nil
 }
 
-func (p *serverToolProvider) SetTLSDowngradePolicy(pol provider.TLSDowngradePolicy) {
-	p.mu.Lock()
-	p.policy = pol
-	p.mu.Unlock()
-}
-
 func (p *serverToolProvider) LastTLSStatus() provider.TLSStatus {
-	return provider.TLSStatus{VersionName: "TLS 1.3", CurveName: "X25519MLKEM768", PQCVerified: true}
+	return provider.TLSStatus{VersionName: "TLS 1.3", CurveName: "X25519MLKEM768", CipherName: "TLS_AES_256_GCM_SHA384"}
 }
 
 const (
@@ -182,7 +174,7 @@ func TestServerToolCallsShowAsCardsAndPersistForReplay(t *testing.T) {
 	if len(p.mainReqs) == 0 || len(p.mainReqs[0].ServerTools) != len(provider.DefaultServerTools()) {
 		t.Fatalf("the main request must offer the server tools, got %+v", p.mainReqs)
 	}
-	board, tel, _, _, _ := eng.Snapshot()
+	board, tel, _, _ := eng.Snapshot()
 	cards := serverCards(board, 1)
 	if len(cards) != 1 {
 		t.Fatalf("expected one server tool card (started and done are one call), got %+v", cards)
@@ -218,13 +210,13 @@ func TestServerToolCallsShowAsCardsAndPersistForReplay(t *testing.T) {
 	if !replayed {
 		t.Fatal("the server tool item must be replayed to the model")
 	}
-	if _, tel, _, _, _ = eng.Snapshot(); tel.CurrentInputTokens != 900 || tel.InputTokensUpperBound {
+	if _, tel, _, _ = eng.Snapshot(); tel.CurrentInputTokens != 900 || tel.InputTokensUpperBound {
 		t.Fatalf("expected an exact size after a response without server tools, got %d (upper bound %v)", tel.CurrentInputTokens, tel.InputTokensUpperBound)
 	}
 
 	// A new engine on the same log restores the card with its output.
 	restored := newServerToolEngine(t, &serverToolProvider{}, store)
-	rb, _, _, _, _ := restored.Snapshot()
+	rb, _, _, _ := restored.Snapshot()
 	if rc := serverCards(rb, 1); len(rc) != 1 || rc[0].Status != "done" || !strings.Contains(rc[0].Output, "https://gioui.org/doc/learn") {
 		t.Fatalf("expected the restored card to show the search, got %+v", rc)
 	}
@@ -238,7 +230,7 @@ func TestServerToolCardSettlesWhenTheResponseFails(t *testing.T) {
 	eng := newServerToolEngine(t, p, nil)
 	runTurnAndWait(t, eng, "fetch example.com")
 
-	board, _, _, _, _ := eng.Snapshot()
+	board, _, _, _ := eng.Snapshot()
 	cards := serverCards(board, 1)
 	if len(cards) != 1 || cards[0].Status != "error" || cards[0].Summary != "fetch: https://example.com" {
 		t.Fatalf("expected the unfinished fetch card marked as an error, got %+v", cards)
@@ -272,7 +264,7 @@ func TestServerToolCardSettlesWhenTheResponseIsIncomplete(t *testing.T) {
 			eng := newServerToolEngine(t, p, nil)
 			runTurnAndWait(t, eng, "fetch example.com")
 
-			board, _, _, _, _ := eng.Snapshot()
+			board, _, _, _ := eng.Snapshot()
 			cards := serverCards(board, 1)
 			if len(cards) != 1 || cards[0].Status != "error" || cards[0].Summary != "fetch: https://example.com" {
 				t.Fatalf("expected the unfinished fetch card settled as an error after response.incomplete, got %+v", cards)
@@ -310,7 +302,7 @@ func TestServerToolReusedCallIDPreservesDistinctCardsAndRestoresOutput(t *testin
 	store := eng.cfg.Store
 	runTurnAndWait(t, eng, "search then fetch")
 
-	board, _, _, _, _ := eng.Snapshot()
+	board, _, _, _ := eng.Snapshot()
 	cards := serverCards(board, 1)
 	if len(cards) != 2 {
 		t.Fatalf("expected two distinct server tool cards for reused CallID, got %+v", cards)
@@ -326,7 +318,7 @@ func TestServerToolReusedCallIDPreservesDistinctCardsAndRestoresOutput(t *testin
 
 	// Restoring via persisted CallSeq pairs each card with its own log record.
 	restored := newServerToolEngine(t, &serverToolProvider{}, store)
-	rb, _, _, _, _ := restored.Snapshot()
+	rb, _, _, _ := restored.Snapshot()
 	rc := serverCards(rb, 1)
 	if len(rc) != 2 ||
 		rc[0].ToolName != session.ServerToolWebSearch || !strings.Contains(rc[0].Output, "https://gioui.org/doc/learn") ||
@@ -354,105 +346,12 @@ func TestServerToolReusedCallIDPreservesDistinctCardsAndRestoresOutput(t *testin
 		t.Fatal(err)
 	}
 	legacyRestored := newServerToolEngine(t, &serverToolProvider{}, store)
-	lb, _, _, _, _ := legacyRestored.Snapshot()
+	lb, _, _, _ := legacyRestored.Snapshot()
 	lc := serverCards(lb, 1)
 	if len(lc) != 2 ||
 		lc[0].ToolName != session.ServerToolWebSearch || !strings.Contains(lc[0].Output, "https://gioui.org/doc/learn") ||
 		lc[1].ToolName != session.ServerToolWebFetch || !strings.Contains(lc[1].Output, "Fetched body") {
 		t.Fatalf("unexpected restored cards (legacy FIFO fallback): %+v", lc)
-	}
-}
-
-func TestMeasureActiveContextHandlesTLSDowngrade(t *testing.T) {
-	overThreshold := compaction.AutoCompactThreshold + 50_000
-	ranTools := []provider.StreamEvent{serverStarted("st_1", searchStartedRaw), serverDone("st_1", searchDoneRaw)}
-	tlsErr := &provider.TLSDowngradeError{
-		Reason:   "mock no PQC",
-		Observed: provider.TLSStatus{Version: 0x0304, VersionName: "TLS 1.3", CurveName: "X25519"},
-	}
-
-	for _, tc := range []struct {
-		name    string
-		approve bool
-	}{
-		{"approved retries probe and skips unnecessary compaction", true},
-		{"denied ends turn without compaction or duplicate prompt", false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			p := &serverToolProvider{
-				responses: [][]provider.StreamEvent{finalReply("Found it.", overThreshold, ranTools)},
-			}
-			p.probe = func(int) (provider.Usage, error) {
-				if !p.policy.AllowNonPQC {
-					return provider.Usage{}, tlsErr
-				}
-				return provider.Usage{InputTokens: 120_000}, nil
-			}
-			eng := newServerToolEngine(t, p, nil)
-			runTurnAndWait(t, eng, "search something")
-
-			events := eng.Subscribe()
-			defer eng.Unsubscribe(events)
-			if err := eng.SubmitUserInput("next", nil); err != nil {
-				t.Fatal(err)
-			}
-
-			tlsPrompts := 0
-			finished := false
-			var gotErr error
-			timeout := time.After(15 * time.Second)
-			for !finished && gotErr == nil {
-				select {
-				case ev := <-events:
-					switch ev.Kind {
-					case EventTLSDowngrade:
-						tlsPrompts++
-						eng.ResolveTLSDowngrade(tc.approve, false)
-					case EventTurnFinished:
-						finished = true
-					case EventError:
-						gotErr = ev.Err
-					}
-				case <-timeout:
-					t.Fatal("timed out waiting for turn outcome after TLS downgrade in probe")
-				}
-			}
-			if !eng.WaitIdle(15 * time.Second) {
-				t.Fatal("timed out waiting for engine idle")
-			}
-			for draining := true; draining; {
-				select {
-				case ev := <-events:
-					if ev.Kind == EventTLSDowngrade {
-						tlsPrompts++
-					}
-				default:
-					draining = false
-				}
-			}
-			if tlsPrompts != 1 {
-				t.Fatalf("expected 1 TLS downgrade prompt, got %d", tlsPrompts)
-			}
-			if p.planCalls != 0 {
-				t.Fatalf("expected no compaction, got planCalls=%d", p.planCalls)
-			}
-			if tc.approve {
-				if !finished || gotErr != nil {
-					t.Fatalf("expected turn to finish cleanly after TLS approval, finished=%v err=%v", finished, gotErr)
-				}
-				if len(p.probeReqs) != 2 || len(p.mainReqs) != 2 {
-					t.Fatalf("expected 2 probes and 2 main requests, got probes=%d main=%d", len(p.probeReqs), len(p.mainReqs))
-				}
-			} else {
-				var gotTLS *provider.TLSDowngradeError
-				if finished || !errors.As(gotErr, &gotTLS) {
-					t.Fatalf("expected TLS downgrade error after denial, finished=%v err=%v", finished, gotErr)
-				}
-				if len(p.probeReqs) != 1 || len(p.mainReqs) != 1 {
-					t.Fatalf("expected turn to stop after denied probe, got probes=%d main=%d", len(p.probeReqs), len(p.mainReqs))
-				}
-			}
-		})
 	}
 }
 
@@ -501,7 +400,7 @@ func TestUpperBoundInputIsMeasuredBeforeAutoCompaction(t *testing.T) {
 				t.Fatalf("compacted=%v, want %v", compacted, tc.wantCompact)
 			}
 			if !tc.wantCompact {
-				_, tel, _, _, _ := eng.Snapshot()
+				_, tel, _, _ := eng.Snapshot()
 				if tel.InputTokensUpperBound {
 					t.Fatal("a response without server tools leaves an exact size")
 				}
@@ -515,7 +414,7 @@ func TestServerToolNoticesAndLateCost(t *testing.T) {
 	runTurnAndWait(t, eng, "hello")
 
 	eng.NoteServerToolBlocked(session.ServerToolWebFetch)
-	board, before, _, _, _ := eng.Snapshot()
+	board, before, _, _ := eng.Snapshot()
 	found := false
 	for _, tb := range board.Turns {
 		for _, st := range tb.Steps {
@@ -532,7 +431,7 @@ func TestServerToolNoticesAndLateCost(t *testing.T) {
 
 	eng.RecordLateUsage(provider.Usage{})
 	eng.RecordLateUsage(provider.Usage{CostUSD: 0.25})
-	_, after, _, _, _ := eng.Snapshot()
+	_, after, _, _ := eng.Snapshot()
 	if got := after.TotalCostUSD - before.TotalCostUSD; got < 0.2499 || got > 0.2501 {
 		t.Fatalf("expected the late cost added once, got %+v", got)
 	}

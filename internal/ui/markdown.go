@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -54,8 +55,9 @@ const (
 	// maxMDImageHeight caps the rendered height of a Markdown image.
 	maxMDImageHeight = unit.Dp(480)
 	// maxTableCols and maxTableCells bound a pipe table rendered as a grid,
-	// which lays out every cell on every frame; a larger table renders as
-	// its source lines in a code block instead, so no content is lost.
+	// which lays out every cell when it is first shown and whenever its width
+	// changes; a larger table renders as its source lines in a code block
+	// instead, so no content is lost.
 	maxTableCols  = 64
 	maxTableCells = 5000
 )
@@ -75,6 +77,7 @@ type mdBlock struct {
 	TableHead  [][]mdSpan   // table header cells
 	TableRows  [][][]mdSpan // table body rows -> cells -> spans
 	TableAlign []text.Alignment
+	tableRows  *rowCache // measured body rows; set by parseMarkdownCached
 }
 
 type mdListItem struct {
@@ -135,8 +138,9 @@ type mdThemeOpts struct {
 
 	// OpenLink, when non-nil, makes links whose URL scheme is http, https,
 	// or mailto clickable and is called with the destination when one is
-	// clicked. Other links render styled but inert, followed by their URL in
-	// muted text when it differs from the label.
+	// clicked. Such a link is followed by the site it leads to, in muted text,
+	// unless its label names it (see linkTarget). Other links render styled
+	// but inert, followed by their URL when it differs from the label.
 	OpenLink func(url string)
 	// Image, when non-nil, resolves local image destinations (relative or
 	// absolute paths and file: URLs), passed as written in the Markdown
@@ -272,6 +276,7 @@ func (a *App) parseMarkdownCached(key, raw string) *cachedMarkdown {
 		}
 	}
 	entry := &cachedMarkdown{raw: raw, doc: parseMarkdown(raw)}
+	addRowCaches(entry.doc.Blocks)
 	entry.sizes = make([]image.Point, len(entry.doc.Blocks))
 	if key != "" {
 		if len(a.mdCache) >= 512 {
@@ -280,6 +285,16 @@ func (a *App) parseMarkdownCached(key, raw string) *cachedMarkdown {
 		a.mdCache[key] = entry
 	}
 	return entry
+}
+
+// addRowCaches gives every table in blocks a cache for its rows.
+func addRowCaches(blocks []mdBlock) {
+	for i := range blocks {
+		if blocks[i].Kind == mdBlockTable {
+			blocks[i].tableRows = &rowCache{}
+		}
+		addRowCaches(blocks[i].Quote)
+	}
 }
 
 // hasImage reports whether b shows an image, whose size can change once it
@@ -299,14 +314,14 @@ func (b mdBlock) hasImage() bool {
 			return true
 		}
 	}
-	for _, row := range b.TableRows {
-		for _, cell := range row {
-			if slices.ContainsFunc(cell, image) {
-				return true
-			}
-		}
-	}
-	return false
+	return slices.ContainsFunc(b.TableRows, rowHasImage)
+}
+
+// rowHasImage reports whether a table row shows an image.
+func rowHasImage(row [][]mdSpan) bool {
+	return slices.ContainsFunc(row, func(cell []mdSpan) bool {
+		return slices.ContainsFunc(cell, func(sp mdSpan) bool { return sp.Image })
+	})
 }
 
 // layoutMarkdown renders the Markdown subset parseMarkdown recognizes using
@@ -662,37 +677,36 @@ func (a *App) layoutMDTable(gtx layout.Context, blockKey string, b mdBlock, opts
 		rows = append(rows, layout.Rigid(drawDividerH))
 	}
 
-	for ri, row := range b.TableRows {
-		rIdx, rCells := ri, row
-		alt := ri%2 == 1
-		rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+	rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+		volatile := func(i int) bool { return rowHasImage(b.TableRows[i]) }
+		return a.layoutRows(gtx, b.tableRows, len(b.TableRows), cellSize, volatile, func(gtx layout.Context, rIdx int) layout.Dimensions {
+			rCells := b.TableRows[rIdx]
 			return layout.Stack{}.Layout(gtx,
 				layout.Expanded(func(gtx layout.Context) layout.Dimensions {
-					if alt {
+					if rIdx%2 == 1 {
 						fillRect(gtx, gtx.Constraints.Min, opts.CodeBg)
 					}
 					return layout.Dimensions{Size: gtx.Constraints.Min}
 				}),
 				layout.Stacked(func(gtx layout.Context) layout.Dimensions {
 					cols := make([]layout.FlexChild, numCols)
-					for ci := 0; ci < numCols; ci++ {
-						colIdx := ci
+					for ci := range numCols {
 						var cellSpans []mdSpan
-						if colIdx < len(rCells) {
-							cellSpans = rCells[colIdx]
+						if ci < len(rCells) {
+							cellSpans = rCells[ci]
 						}
-						cellKey := fmt.Sprintf("%s:r%d:c%d", blockKey, rIdx, colIdx)
+						cellKey := fmt.Sprintf("%s:r%d:c%d", blockKey, rIdx, ci)
 						cols[ci] = layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 							return layout.UniformInset(unit.Dp(6)).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-								return a.layoutMDText(gtx, cellKey, cellSpans, cellSize, opts.TextColor, opts, colAlign(colIdx))
+								return a.layoutMDText(gtx, cellKey, cellSpans, cellSize, opts.TextColor, opts, colAlign(ci))
 							})
 						})
 					}
 					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Start}.Layout(gtx, cols...)
 				}),
 			)
-		}))
-	}
+		})
+	}))
 
 	return fillRoundedCard(gtx, uiPalette.Bg, uiPalette.Border, unit.Dp(6), unit.Dp(4), func(gtx layout.Context) layout.Dimensions {
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx, rows...)
@@ -816,10 +830,18 @@ func (a *App) layoutMDImage(gtx layout.Context, key string, sp mdSpan, opts mdTh
 		area.Pop()
 		return layout.Dimensions{Size: size}
 	}
-	if sp.Link && opts.linkClickable(sp.URL) {
-		return a.layoutMDLinkArea(gtx, "mdlink:"+key, sp.URL, opts, draw)
+	if !sp.Link || !opts.linkClickable(sp.URL) {
+		return draw(gtx)
 	}
-	return draw(gtx)
+	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			return a.layoutMDLinkArea(gtx, "mdlink:"+key, sp.URL, opts, draw)
+		}),
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			site := []mdSpan{{Text: "Links to " + linkTarget(sp.URL, ""), Muted: true}}
+			return a.layoutRichSpans(gtx, key+":site", site, opts.BaseSize*0.9, opts.TextColor, opts, text.Start)
+		}),
+	)
 }
 
 // mdImageDisplaySize scales a natural pixel size down to fit within maxW by
@@ -848,8 +870,9 @@ func (a *App) layoutMDLinkArea(gtx layout.Context, clickKey, url string, opts md
 }
 
 // prepareRichSpans expands tabs in inline code, gives image chips without
-// alt text a label, and appends the destination of each link that is not
-// clickable, in muted text, when it differs from the link's label.
+// alt text a label, and appends in muted text where each link leads when its
+// label does not say so: the site of a clickable link, and the whole
+// destination of any other.
 func prepareRichSpans(spans []mdSpan, opts mdThemeOpts) []mdSpan {
 	out := make([]mdSpan, 0, len(spans)+1)
 	var label strings.Builder
@@ -870,14 +893,53 @@ func prepareRichSpans(spans []mdSpan, opts mdThemeOpts) []mdSpan {
 		}
 		lbl := strings.TrimSpace(label.String())
 		label.Reset()
-		if sp.URL == "" || opts.linkClickable(sp.URL) {
-			continue
+		target := sp.URL
+		if opts.linkClickable(sp.URL) {
+			target = linkTarget(sp.URL, lbl)
+		} else if sp.URL == lbl || sp.URL == "mailto:"+lbl {
+			target = ""
 		}
-		if sp.URL != lbl && sp.URL != "mailto:"+lbl {
-			out = append(out, mdSpan{Text: " (" + sp.URL + ")", Muted: true})
+		if target != "" {
+			out = append(out, mdSpan{Text: " (" + target + ")", Muted: true})
 		}
 	}
 	return out
+}
+
+// linkTarget returns the site that a clickable link opens, or its mail address,
+// to show next to a label that names neither. It returns "" for a label that
+// does. Characters that could pass for others, such as Cyrillic letters in a
+// host name, are always shown, as escapes.
+func linkTarget(dest, label string) string {
+	target := linkSite(dest)
+	if escaped := strings.Trim(strconv.QuoteToASCII(target), `"`); escaped != target {
+		return escaped
+	}
+	if strings.EqualFold(strings.TrimPrefix(label, "mailto:"), target) {
+		return ""
+	}
+	// A label like https://example.com@other.com names other.com, but does not
+	// look like it.
+	if !strings.Contains(label, "@") && (strings.EqualFold(linkSite(label), target) || strings.EqualFold(linkSite("https://"+label), target)) {
+		return ""
+	}
+	return target
+}
+
+// linkSite returns the host of a web address, the address of a mailto link, or
+// raw itself if it is neither.
+func linkSite(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	switch {
+	case err != nil:
+		return raw
+	case strings.EqualFold(u.Scheme, "mailto"):
+		return u.Opaque
+	case u.Host != "":
+		return u.Host
+	default:
+		return raw
+	}
 }
 
 // --- Multi-span rich text layout using gioui.org/text ---
@@ -1912,11 +1974,8 @@ func parseTableHeader(headerLine, delimLine string) ([]string, []text.Alignment,
 	return headCells, aligns, true
 }
 
-// splitTableRow splits a pipe table row into trimmed cell texts. A pipe
-// splits cells unless it is escaped as \| (which becomes |, also inside code
-// spans) or lies inside a code span. A backtick run opens a code span only
-// when a run of the same length closes it later in the row, so a stray
-// backtick never hides the remaining pipes.
+// hasOddTrailingBackslashes reports whether s ends in an odd number of
+// backslashes, which escape the character after it.
 func hasOddTrailingBackslashes(s string) bool {
 	n := 0
 	for i := len(s) - 1; i >= 0 && s[i] == '\\'; i-- {
@@ -1925,6 +1984,11 @@ func hasOddTrailingBackslashes(s string) bool {
 	return n%2 == 1
 }
 
+// splitTableRow splits a pipe table row into trimmed cell texts. A pipe
+// splits cells unless it is escaped as \| (which becomes |, also inside code
+// spans) or lies inside a code span. A backtick run opens a code span only
+// when a run of the same length closes it later in the row, so a stray
+// backtick never hides the remaining pipes.
 func splitTableRow(line string) []string {
 	s := strings.TrimPrefix(strings.TrimSpace(line), "|")
 	if strings.HasSuffix(s, "|") && !hasOddTrailingBackslashes(s[:len(s)-1]) {

@@ -26,7 +26,7 @@ type gatedReasoningProvider struct {
 
 func (p *gatedReasoningProvider) StreamResponse(ctx context.Context, req provider.Request) (<-chan provider.StreamEvent, error) {
 	p.mu.Lock()
-	first := !p.started && req.JSONSchema == nil && req.ToolChoice != "none"
+	first := !p.started && req.JSONSchema == nil && req.ToolChoice != "none" && !isPlanRequest(req)
 	p.started = p.started || first
 	p.mu.Unlock()
 	if !first {
@@ -94,7 +94,7 @@ func TestReasoningTraceIsMarkedStreamingUntilItEnds(t *testing.T) {
 
 			deadline := time.Now().Add(15 * time.Second)
 			for {
-				b, _, _, _, _ := eng.Snapshot()
+				b, _, _, _ := eng.Snapshot()
 				if rs := reasoningEntries(b); len(rs) == 1 && rs[0].Streaming {
 					break
 				}
@@ -109,7 +109,7 @@ func TestReasoningTraceIsMarkedStreamingUntilItEnds(t *testing.T) {
 			if !eng.WaitIdle(30 * time.Second) {
 				t.Fatal("timed out waiting for the turn to finish")
 			}
-			b, _, _, _, _ := eng.Snapshot()
+			b, _, _, _ := eng.Snapshot()
 			rs := reasoningEntries(b)
 			if len(rs) != 1 || rs[0].Streaming || rs[0].Text != "Weighing the options" {
 				t.Fatalf("expected one finished trace, got %+v", rs)
@@ -135,7 +135,7 @@ type noReasoningDoneProvider struct {
 
 func (p *noReasoningDoneProvider) StreamResponse(ctx context.Context, req provider.Request) (<-chan provider.StreamEvent, error) {
 	p.mu.Lock()
-	first := !p.started && req.JSONSchema == nil && req.ToolChoice != "none"
+	first := !p.started && req.JSONSchema == nil && req.ToolChoice != "none" && !isPlanRequest(req)
 	p.started = p.started || first
 	p.mu.Unlock()
 	if !first {
@@ -180,7 +180,7 @@ func TestReasoningTraceStopsStreamingWhenReplyStartsWithoutItemDone(t *testing.T
 		t.Helper()
 		deadline := time.Now().Add(15 * time.Second)
 		for {
-			b, _, _, _, _ := eng.Snapshot()
+			b, _, _, _ := eng.Snapshot()
 			if cond(reasoningEntries(b)) {
 				return
 			}
@@ -213,7 +213,7 @@ func TestReasoningTraceStopsStreamingWhenReplyStartsWithoutItemDone(t *testing.T
 	if !eng.WaitIdle(30 * time.Second) {
 		t.Fatal("timed out waiting for the turn to finish")
 	}
-	b, _, _, _, _ := eng.Snapshot()
+	b, _, _, _ := eng.Snapshot()
 	rs := reasoningEntries(b)
 	if len(rs) != 1 || rs[0].Streaming || rs[0].Text != "Weighing the options." {
 		t.Fatalf("expected fallback KindReasoning item to update the single trace in place, got %+v", rs)
@@ -232,7 +232,7 @@ func TestInterleavedReasoningWithoutItemDoneStartsFreshTrace(t *testing.T) {
 	eng := newServerToolEngine(t, p, nil)
 	runTurnAndWait(t, eng, "think, search, think")
 
-	b, _, _, _, _ := eng.Snapshot()
+	b, _, _, _ := eng.Snapshot()
 	st := b.Step(1, "step-1")
 	if st == nil {
 		t.Fatal("expected step-1")
@@ -268,7 +268,7 @@ func TestInterleavedReasoningDeferredFallbackMatchesTracesInOrder(t *testing.T) 
 	eng := newServerToolEngine(t, p, nil)
 	runTurnAndWait(t, eng, "think, search, think, finalize")
 
-	b, _, _, _, _ := eng.Snapshot()
+	b, _, _, _ := eng.Snapshot()
 	st := b.Step(1, "step-1")
 	if st == nil {
 		t.Fatal("expected step-1")
@@ -323,7 +323,7 @@ func TestSilentEncryptedReasoningDoesNotStealDeferredSlot(t *testing.T) {
 			eng := newServerToolEngine(t, p, nil)
 			runTurnAndWait(t, eng, "search then think")
 
-			b, _, _, _, _ := eng.Snapshot()
+			b, _, _, _ := eng.Snapshot()
 			st := b.Step(1, "step-1")
 			if st == nil {
 				t.Fatal("expected step-1")

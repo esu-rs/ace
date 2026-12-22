@@ -8,6 +8,7 @@ import (
 	"image/png"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -43,6 +44,14 @@ type scriptedProvider struct {
 	mainRequests int
 }
 
+// isPlanRequest reports whether req asks the model for a compaction plan, or
+// for a revised one.
+func isPlanRequest(req provider.Request) bool {
+	return slices.ContainsFunc(req.Input, func(it session.Item) bool {
+		return strings.HasPrefix(it.TextContent(), "Context compaction required.")
+	})
+}
+
 func (m *scriptedProvider) StreamResponse(ctx context.Context, req provider.Request) (<-chan provider.StreamEvent, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -64,7 +73,7 @@ func (m *scriptedProvider) StreamResponse(ctx context.Context, req provider.Requ
 		m.revIdx++
 		done(resp)
 		return ch, nil
-	case req.JSONSchema != nil && req.JSONSchema.Name == "ace_compaction_plan":
+	case isPlanRequest(req):
 		m.planCalls++
 		if m.blockPlan {
 			go func() {
@@ -78,7 +87,9 @@ func (m *scriptedProvider) StreamResponse(ctx context.Context, req provider.Requ
 		if plan == "" {
 			plan = `{"preset":"tier1_prune_tools","default_action":"","keep_recent_turns":0,"drop_previous_checkpoint":false,"reason":"test","ops":[]}`
 		}
-		done(plan)
+		ch <- provider.StreamEvent{Type: provider.EventItemDone, Item: &session.Item{Kind: session.KindToolCall, CallID: "c-plan", ToolName: "compact_context", Arguments: plan}}
+		ch <- provider.StreamEvent{Type: provider.EventCompleted, Usage: &provider.Usage{InputTokens: 100, OutputTokens: 10}}
+		close(ch)
 		return ch, nil
 	case req.ToolChoice == "none":
 		done("Summary of earlier context.")
@@ -121,10 +132,8 @@ func (m *scriptedProvider) ProbeInputTokens(ctx context.Context, req provider.Re
 	return provider.Usage{InputTokens: n}, nil
 }
 
-func (m *scriptedProvider) SetTLSDowngradePolicy(provider.TLSDowngradePolicy) {}
-
 func (m *scriptedProvider) LastTLSStatus() provider.TLSStatus {
-	return provider.TLSStatus{VersionName: "TLS 1.3", CurveName: "X25519MLKEM768", PQCVerified: true}
+	return provider.TLSStatus{VersionName: "TLS 1.3", CurveName: "X25519MLKEM768", CipherName: "TLS_AES_256_GCM_SHA384"}
 }
 
 func newScriptedEngine(t *testing.T, mp *scriptedProvider) (*Engine, *session.Store, string) {
@@ -255,7 +264,7 @@ func TestDecisionPromptEndsBatchAndRecordsReadableDecision(t *testing.T) {
 	go func() {
 		for ev := range events {
 			if ev.Kind == EventDecisionRequested {
-				eng.SubmitDecision(ev.Decision.CallID, map[string]any{"db": "pg"}, "keep it simple")
+				eng.SubmitDecision(ev.Decision.CallSeq, map[string]any{"db": "pg"}, "keep it simple")
 			}
 		}
 	}()
@@ -277,6 +286,16 @@ func TestDecisionPromptEndsBatchAndRecordsReadableDecision(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("the decision should appear in the reviewer's top-level transcript")
+	}
+}
+
+// The reviewer sees all of an answer the human typed, however long.
+func TestReviewerSeesTheWholeTypedAnswer(t *testing.T) {
+	spec := hitl.DecisionSpec{Title: "Scope", Questions: []hitl.DecisionQuestion{{ID: "q", Prompt: "What may I change?", Kind: "text"}}}
+	answer := strings.Repeat("Refactor the parser as you see fit. ", 30) + "But never touch\nthe release branch."
+	got := describeDecision(spec, map[string]any{"q": answer}, "")
+	if !strings.Contains(got, "But never touch the release branch.") {
+		t.Fatalf("the end of the human's answer is missing:\n%s", got)
 	}
 }
 
@@ -336,7 +355,7 @@ func TestPresentVisualDefaultIDsDoNotOverwrite(t *testing.T) {
 	eng, store, _ := newScriptedEngine(t, mp)
 	runTurnAndWait(t, eng, "show")
 
-	board, _, _, _, _ := eng.Snapshot()
+	board, _, _, _ := eng.Snapshot()
 	st := board.Step(1, "step-1")
 	if st == nil || len(st.Visuals) != 2 || st.Visuals[0].ID == st.Visuals[1].ID {
 		t.Fatalf("expected two panels with distinct ids, got %+v", st)
@@ -347,8 +366,8 @@ func TestPresentVisualDefaultIDsDoNotOverwrite(t *testing.T) {
 	}
 }
 
-// view_attachment refuses PDFs before review and non-images after reading;
-// an image is recognized by content regardless of its name.
+// view_attachment opens PNG and JPEG images only, recognized by content
+// regardless of the name, and tells the model how to convert anything else.
 func TestViewAttachmentAcceptsOnlyDecodableImages(t *testing.T) {
 	mp := &scriptedProvider{}
 	eng, _, workDir := newScriptedEngine(t, mp)
@@ -361,6 +380,9 @@ func TestViewAttachmentAcceptsOnlyDecodableImages(t *testing.T) {
 		"doc.pdf":       []byte("%PDF-1.7\n"),
 		"disguised.png": []byte("%PDF-1.7\n"),
 		"notes.txt":     []byte("hello"),
+		"photo.webp":    []byte("RIFF\x1a\x00\x00\x00WEBPVP8L"),
+		"anim.gif":      []byte("GIF89a\x01\x00\x01\x00"),
+		"cut.png":       buf.Bytes()[:40],
 		"image.bin":     buf.Bytes(),
 	}
 	for name, data := range files {
@@ -376,14 +398,15 @@ func TestViewAttachmentAcceptsOnlyDecodableImages(t *testing.T) {
 		return res
 	}
 
-	if r := view("doc.pdf"); !r.IsError || !strings.Contains(r.OutputText, "pdftoppm") || mp.reviewCalls != 0 {
-		t.Fatalf("a .pdf path should be refused before review with rendering guidance: %+v (reviews %d)", r, mp.reviewCalls)
+	for _, name := range []string{"doc.pdf", "disguised.png", "notes.txt", "photo.webp", "anim.gif"} {
+		r := view(name)
+		if !r.IsError || len(r.Attachments) != 0 || !strings.Contains(r.OutputText, "is not a PNG or JPEG image") ||
+			!strings.Contains(r.OutputText, "Convert any other image") || !strings.Contains(r.OutputText, "pdftoppm") {
+			t.Errorf("%s should be refused with advice on converting it: %+v", name, r)
+		}
 	}
-	if r := view("disguised.png"); !r.IsError || !strings.Contains(r.OutputText, "does not open PDFs") {
-		t.Fatalf("PDF content under an image name should be refused: %+v", r)
-	}
-	if r := view("notes.txt"); !r.IsError || !strings.Contains(r.OutputText, "not a PNG, JPEG, GIF, or WebP image") {
-		t.Fatalf("a text file should be refused: %+v", r)
+	if r := view("cut.png"); !r.IsError || len(r.Attachments) != 0 || !strings.Contains(r.OutputText, "damaged") {
+		t.Errorf("an image cut off after its header should be refused: %+v", r)
 	}
 	r := view("image.bin")
 	if r.IsError || len(r.Attachments) != 1 || r.Attachments[0].MIMEType != "image/png" || !strings.Contains(r.OutputText, "4x3") {
@@ -405,7 +428,7 @@ func TestApprovalNoteReachesModel(t *testing.T) {
 	go func() {
 		for ev := range events {
 			if ev.Kind == EventApprovalRequested {
-				eng.ResolveApproval(ev.Approval.CallID, true, "only this once")
+				eng.ResolveApproval(ev.Approval.CallSeq, true, "only this once")
 			}
 		}
 	}()
@@ -436,7 +459,7 @@ func TestApprovalNoteOnCardIsSeparateFromOutput(t *testing.T) {
 	go func() {
 		for ev := range events {
 			if ev.Kind == EventApprovalRequested {
-				eng.ResolveApproval(ev.Approval.CallID, true, "only this once")
+				eng.ResolveApproval(ev.Approval.CallSeq, true, "only this once")
 			}
 		}
 	}()
@@ -450,7 +473,7 @@ func TestApprovalNoteOnCardIsSeparateFromOutput(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, e := range map[string]*Engine{"live": eng, "restarted": restarted} {
-		board, _, _, _, _ := e.Snapshot()
+		board, _, _, _ := e.Snapshot()
 		st := board.Step(1, "work")
 		if st == nil || len(st.Tools) != 1 {
 			t.Fatalf("%s: expected one card, got %+v", name, st)
@@ -475,7 +498,7 @@ func TestApprovalDenialReachesModelAndReviewer(t *testing.T) {
 	go func() {
 		for ev := range events {
 			if ev.Kind == EventApprovalRequested {
-				eng.ResolveApproval(ev.Approval.CallID, false, "Stop retrying")
+				eng.ResolveApproval(ev.Approval.CallSeq, false, "Stop retrying")
 			}
 		}
 	}()
@@ -520,7 +543,7 @@ func TestCompactionProgressEndsWithTheCompaction(t *testing.T) {
 			}
 			if ev.Kind == EventDecisionRequested {
 				stuck <- eng.Telemetry().CompactionProgress != nil
-				eng.SubmitDecision(ev.Decision.CallID, map[string]any{"q": "a"}, "")
+				eng.SubmitDecision(ev.Decision.CallSeq, map[string]any{"q": "a"}, "")
 			}
 		}
 	}()
@@ -559,7 +582,7 @@ func TestFinishedSummaryIgnoresEarlierCommentary(t *testing.T) {
 	}}
 	eng, _, _ := newScriptedEngine(t, mp)
 	runTurnAndWait(t, eng, "go")
-	board, _, _, _, _ := eng.Snapshot()
+	board, _, _, _ := eng.Snapshot()
 	fin := board.Step(1, hitl.FinishedStepID)
 	if fin == nil || fin.FinishedSummary != "" {
 		t.Fatalf("expected no fallback summary from earlier commentary, got %+v", fin)
@@ -575,7 +598,7 @@ func TestReasoningNarrationUsesFinishedSummary(t *testing.T) {
 	}}
 	eng, _, _ := newScriptedEngine(t, mp)
 	runTurnAndWait(t, eng, "go")
-	board, _, _, _, _ := eng.Snapshot()
+	board, _, _, _ := eng.Snapshot()
 	st := board.Step(1, "step-1")
 	if st == nil {
 		t.Fatal("missing step-1")
@@ -617,7 +640,7 @@ func TestRestoredBoardRefillsToolOutputBySeq(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	board, _, _, _, _ := eng2.Snapshot()
+	board, _, _, _ := eng2.Snapshot()
 	first := board.Step(1, "work")
 	second := board.Step(2, "step-1")
 	if first == nil || len(first.Tools) != 1 || !strings.Contains(first.Tools[0].Output, "first-output") || first.Tools[0].CallSeq == 0 {
@@ -872,7 +895,7 @@ func TestBareHumanApprovalIsRecordedInTopLevelTranscript(t *testing.T) {
 	go func() {
 		for ev := range events {
 			if ev.Kind == EventApprovalRequested {
-				eng.ResolveApproval(ev.Approval.CallID, true, "")
+				eng.ResolveApproval(ev.Approval.CallSeq, true, "")
 			}
 		}
 	}()
@@ -889,11 +912,11 @@ func TestBareHumanApprovalIsRecordedInTopLevelTranscript(t *testing.T) {
 }
 
 func TestBoundReviewerTranscriptPreservesCurrentTurnAndBoundsOversizedEntries(t *testing.T) {
-	// 1. Quantization overshoot: 66 entries where top[1] is 250 KB and top[64..65]
-	// are the current turn. Quantizing startIdx=2 up to 65 must NOT drop top[64].
+	// 1. 66 entries where top[1] alone nearly fills the budget and top[64..65]
+	// are the current turn, whose user constraint must survive.
 	top := make([]session.TopLevelEntry, 66)
 	top[0] = session.TopLevelEntry{Seq: 1, TurnID: 1, Role: session.RoleUser, Text: "Initial goal"}
-	top[1] = session.TopLevelEntry{Seq: 2, TurnID: 1, Role: session.RoleUser, Text: strings.Repeat("A", 250_000)}
+	top[1] = session.TopLevelEntry{Seq: 2, TurnID: 1, Role: session.RoleUser, Text: strings.Repeat("A", maxReviewerTranscriptBytes-100)}
 	for i := 2; i < 64; i++ {
 		top[i] = session.TopLevelEntry{Seq: int64(i + 1), TurnID: 1, Role: session.RoleAssistant, Text: "step"}
 	}
@@ -982,8 +1005,7 @@ func (c *zeroUsageIncompleteClient) StreamResponse(context.Context, provider.Req
 func (c *zeroUsageIncompleteClient) ProbeInputTokens(context.Context, provider.Request) (provider.Usage, error) {
 	return provider.Usage{InputTokens: 5000}, nil
 }
-func (c *zeroUsageIncompleteClient) SetTLSDowngradePolicy(provider.TLSDowngradePolicy) {}
-func (c *zeroUsageIncompleteClient) LastTLSStatus() provider.TLSStatus                 { return provider.TLSStatus{} }
+func (c *zeroUsageIncompleteClient) LastTLSStatus() provider.TLSStatus { return provider.TLSStatus{} }
 
 func TestStreamZeroInputTokensDoesNotClobberCurrentInputTokens(t *testing.T) {
 	harnessDir := t.TempDir()
@@ -1102,10 +1124,10 @@ func TestDecisionPivotWithReusedCallIDDoesNotInheritPriorQA(t *testing.T) {
 			if ev.Kind == EventDecisionRequested && ev.Decision != nil {
 				seenDecisions++
 				if seenDecisions == 1 {
-					eng.AskDecisionClarification(ev.Decision.CallID, "Why Postgres?", map[string]any{"db": "pg"})
+					eng.AskDecisionClarification(ev.Decision.CallSeq, "Why Postgres?", map[string]any{"db": "pg"})
 				} else {
 					secondCard = ev.Decision
-					eng.SubmitDecision(ev.Decision.CallID, map[string]any{"lic": "mit"}, "")
+					eng.SubmitDecision(ev.Decision.CallSeq, map[string]any{"lic": "mit"}, "")
 				}
 			}
 		case <-deadline:

@@ -133,6 +133,42 @@ func (v *itemView) child(y, h, childH int) itemView {
 	return itemView{windowed: true, top: v.top - y, bottom: v.bottom - y, height: childH + max(0, v.height-h)}
 }
 
+// rowCache remembers the size of each row of a tall widget, so that rows out of
+// view keep their place without being laid out. Whoever owns it replaces it
+// when the rows' content changes.
+type rowCache struct {
+	sizes  []image.Point // zero means not measured yet
+	layout mdLayoutKey
+}
+
+// layoutRows stacks n rows vertically, laying out only those that can be seen,
+// those that rc has no size for, and those that volatile reports can change
+// size by themselves. textSize is the text size that the caller varies, if any.
+func (a *App) layoutRows(gtx layout.Context, rc *rowCache, n int, textSize unit.Sp, volatile func(i int) bool, row func(gtx layout.Context, i int) layout.Dimensions) layout.Dimensions {
+	gtx.Constraints.Min.Y = 0
+	key := mdLayoutKey{minW: gtx.Constraints.Min.X, maxW: gtx.Constraints.Max.X, size: textSize, metric: gtx.Metric}
+	if rc.layout != key || len(rc.sizes) != n {
+		rc.layout, rc.sizes = key, make([]image.Point, n)
+	}
+	total := 0
+	for _, sz := range rc.sizes {
+		total += sz.Y
+	}
+	lo, hi := a.view.span(total)
+	size := image.Point{X: gtx.Constraints.Min.X}
+	for i, sz := range rc.sizes {
+		if sz.Y == 0 || (size.Y < hi && size.Y+sz.Y > lo) || (volatile != nil && volatile(i)) {
+			off := op.Offset(image.Pt(0, size.Y)).Push(gtx.Ops)
+			sz = row(gtx, i).Size
+			off.Pop()
+			rc.sizes[i] = sz
+		}
+		size.X = max(size.X, sz.X)
+		size.Y += sz.Y
+	}
+	return layout.Dimensions{Size: size}
+}
+
 // placedItem is where a list pass assumed an item to be: its top, in pixels
 // from the pane's top, and its height.
 type placedItem struct {

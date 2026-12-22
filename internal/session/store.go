@@ -642,7 +642,7 @@ func (s *Store) WriteSpill(callID string, data []byte) (string, error) {
 		}
 		finalPath = filepath.Join(s.outputsDir, fmt.Sprintf("%s-%d.log", stem, suffix))
 	}
-	if err := os.Rename(tmpPath, finalPath); err != nil {
+	if err := renameNewFile(tmpPath, finalPath); err != nil {
 		_ = os.Remove(tmpPath)
 		return "", fmt.Errorf("commit spill file: %w", err)
 	}
@@ -655,6 +655,18 @@ func (s *Store) WriteSpill(callID string, data []byte) (string, error) {
 		s.mu.Unlock()
 	}
 	return finalPath, nil
+}
+
+// renameNewFile renames a file that was just written. On Windows it retries for
+// up to about half a second, because antivirus and indexing programs briefly
+// open new files, which blocks renaming them.
+func renameNewFile(from, to string) error {
+	err := os.Rename(from, to)
+	for wait := 10 * time.Millisecond; err != nil && runtime.GOOS == "windows" && wait < 500*time.Millisecond; wait *= 2 {
+		time.Sleep(wait)
+		err = os.Rename(from, to)
+	}
+	return err
 }
 
 func sanitizeCallID(id string) string {

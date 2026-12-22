@@ -220,81 +220,6 @@ func newInMemoryTLSServer(t *testing.T, curves []tls.CurveID, minVer, maxVer uin
 	}
 }
 
-func TestTLSPQCEnforcementBlocksBeforeSendingCredentials(t *testing.T) {
-	var handlerHit atomic.Bool
-	srv := newInMemoryTLSServer(
-		t,
-		[]tls.CurveID{tls.X25519}, // Classical TLS 1.3 only (no PQC)
-		tls.VersionTLS13,
-		tls.VersionTLS13,
-		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			handlerHit.Store(true)
-			w.Header().Set("Content-Type", "text/event-stream")
-			_, _ = fmt.Fprint(w, "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":5,\"output_tokens\":1,\"total_tokens\":6}}}\n\n")
-		}),
-	)
-
-	client, err := NewOpenRouterClient(Options{
-		BaseURL:     srv.BaseURL,
-		APIKey:      "sk-secret-must-not-leak",
-		RootCAs:     srv.Pool,
-		DialContext: srv.DialContext,
-		MaxRetries:  1,
-		BaseBackoff: time.Millisecond,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	ch, err := client.StreamResponse(context.Background(), Request{
-		Model: "deepseek/deepseek-v4.1-flash",
-		Input: []session.Item{{Kind: session.KindMessage, Role: session.RoleUser, Parts: []session.ContentPart{{Kind: session.PartText, Text: "hi"}}}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	var gotErr error
-	for ev := range ch {
-		if ev.Type == EventFailed {
-			gotErr = ev.Err
-		}
-	}
-	var downgrade *TLSDowngradeError
-	if !errors.As(gotErr, &downgrade) {
-		t.Fatalf("expected *TLSDowngradeError, got %v", gotErr)
-	}
-	if handlerHit.Load() {
-		t.Fatal("HTTP handler was invoked despite TLS PQC failure — API key would have leaked!")
-	}
-	if downgrade.Observed.CurveID != tls.X25519 || downgrade.Observed.PQCVerified {
-		t.Fatalf("unexpected observed TLS downgrade status: %+v", downgrade.Observed)
-	}
-
-	// After explicit user downgrade approval, the connection succeeds and records DowngradeApproved.
-	client.SetTLSDowngradePolicy(TLSDowngradePolicy{AllowNonPQC: true})
-	ch2, err := client.StreamResponse(context.Background(), Request{
-		Model: "deepseek/deepseek-v4.1-flash",
-		Input: []session.Item{{Kind: session.KindMessage, Role: session.RoleUser, Parts: []session.ContentPart{{Kind: session.PartText, Text: "hi"}}}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	completed := false
-	for ev := range ch2 {
-		if ev.Type == EventCompleted {
-			completed = true
-		}
-	}
-	if !completed || !handlerHit.Load() {
-		t.Fatal("expected request to succeed after explicit downgrade approval")
-	}
-	st := client.LastTLSStatus()
-	if !st.DowngradeApproved || st.PQCVerified {
-		t.Fatalf("unexpected TLS status after approval: %+v", st)
-	}
-}
-
 func TestOpenRouterWireContractPQCStreamingAndHeaders(t *testing.T) {
 	var (
 		capturedHeaders http.Header
@@ -386,9 +311,9 @@ func TestOpenRouterWireContractPQCStreamingAndHeaders(t *testing.T) {
 		}
 	}
 
-	st := client.LastTLSStatus()
-	if !st.PQCVerified || st.CurveID != tls.X25519MLKEM768 {
-		t.Fatalf("expected PQC X25519MLKEM768 verified, got %+v", st)
+	want := TLSStatus{VersionName: "TLS 1.3", CurveName: "X25519MLKEM768", CipherName: "TLS_AES_256_GCM_SHA384"}
+	if st := client.LastTLSStatus(); st != want {
+		t.Fatalf("TLS status = %+v, want %+v", st, want)
 	}
 
 	mu.Lock()
@@ -403,8 +328,16 @@ func TestOpenRouterWireContractPQCStreamingAndHeaders(t *testing.T) {
 	}
 
 	prov, _ := capturedBody["provider"].(map[string]any)
-	if prov["zdr"] != true || prov["data_collection"] != "deny" || prov["allow_fallbacks"] != true || prov["require_parameters"] != false {
+	if prov["zdr"] != true || prov["data_collection"] != "deny" || prov["allow_fallbacks"] != true || prov["require_parameters"] != true {
 		t.Fatalf("unexpected provider routing block: %+v", prov)
+	}
+	// With require_parameters, naming this parameter would rule out every
+	// provider that does not list it, which is all of them for Claude.
+	if _, ok := capturedBody["parallel_tool_calls"]; ok {
+		t.Fatal("parallel_tool_calls must not be sent")
+	}
+	if len(capturedHeaders.Get("X-Session-Id")) < 20 {
+		t.Fatalf("expected a random session ID for sticky routing, got %q", capturedHeaders.Get("X-Session-Id"))
 	}
 	cc, _ := capturedBody["cache_control"].(map[string]any)
 	if cc["type"] != "ephemeral" {
@@ -598,103 +531,6 @@ func TestStreamFallbackWhenOutputItemDoneOmitted(t *testing.T) {
 	}
 	if len(items) != 1 || items[0].TextContent() != "Done!" {
 		t.Fatalf("expected fallback item extracted from response.completed, got %+v", items)
-	}
-}
-
-func TestTLS12DowngradeBlocksBeforeCredentialsAndAllowsExplicitApproval(t *testing.T) {
-	var handlerHit atomic.Bool
-	srv := newInMemoryTLSServer(
-		t,
-		[]tls.CurveID{tls.X25519},
-		tls.VersionTLS12,
-		tls.VersionTLS12, // TLS 1.2 only server
-		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			handlerHit.Store(true)
-			w.Header().Set("Content-Type", "text/event-stream")
-			_, _ = io.WriteString(w, `data: {"type":"response.completed","response":{"usage":{"input_tokens":5,"output_tokens":1,"total_tokens":6}}}`+"\n\n")
-		}),
-	)
-
-	client, err := NewOpenRouterClient(Options{
-		BaseURL:     srv.BaseURL,
-		APIKey:      "sk-secret-tls12",
-		RootCAs:     srv.Pool,
-		DialContext: srv.DialContext,
-		MaxRetries:  1,
-		BaseBackoff: time.Millisecond,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	ch, err := client.StreamResponse(context.Background(), Request{
-		Model: "test/model",
-		Input: []session.Item{{Kind: session.KindMessage, Role: session.RoleUser, Parts: []session.ContentPart{{Kind: session.PartText, Text: "hi"}}}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var gotErr error
-	for ev := range ch {
-		if ev.Type == EventFailed {
-			gotErr = ev.Err
-		}
-	}
-	var downgrade *TLSDowngradeError
-	if !errors.As(gotErr, &downgrade) {
-		t.Fatalf("expected typed *TLSDowngradeError on TLS 1.2 peer, got %v", gotErr)
-	}
-	if handlerHit.Load() {
-		t.Fatal("HTTP handler executed despite TLS 1.2 downgrade — credentials leaked!")
-	}
-	if downgrade.Observed.Version != tls.VersionTLS12 || downgrade.Observed.VersionName != "TLS 1.2" {
-		t.Fatalf("unexpected observed TLS 1.2 status: %+v", downgrade.Observed)
-	}
-
-	// Approving AllowTLS12 must allow the connection cleanly.
-	client.SetTLSDowngradePolicy(TLSDowngradePolicy{AllowNonPQC: true, AllowTLS12: true})
-	ch2, err := client.StreamResponse(context.Background(), Request{
-		Model: "test/model",
-		Input: []session.Item{{Kind: session.KindMessage, Role: session.RoleUser, Parts: []session.ContentPart{{Kind: session.PartText, Text: "hi"}}}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	completed := false
-	for ev := range ch2 {
-		if ev.Type == EventCompleted {
-			completed = true
-		}
-		if ev.Type == EventFailed {
-			t.Fatalf("unexpected failure after TLS 1.2 approval: %v", ev.Err)
-		}
-	}
-	if !completed || !handlerHit.Load() {
-		t.Fatal("expected completion after explicit TLS 1.2 approval")
-	}
-	st12 := client.LastTLSStatus()
-	if st12.Version != tls.VersionTLS12 || st12.CurveID != tls.X25519 || st12.CurveName != "X25519" || !st12.DowngradeApproved {
-		t.Fatalf("expected completed TLS 1.2 status to capture negotiated X25519 curve, got %+v", st12)
-	}
-
-	// Revoking downgrade policy must close pooled connections and block immediately.
-	handlerHit.Store(false)
-	client.SetTLSDowngradePolicy(TLSDowngradePolicy{})
-	ch3, err := client.StreamResponse(context.Background(), Request{
-		Model: "test/model",
-		Input: []session.Item{{Kind: session.KindMessage, Role: session.RoleUser, Parts: []session.ContentPart{{Kind: session.PartText, Text: "hi"}}}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var revokeErr error
-	for ev := range ch3 {
-		if ev.Type == EventFailed {
-			revokeErr = ev.Err
-		}
-	}
-	if !errors.As(revokeErr, &downgrade) || handlerHit.Load() {
-		t.Fatalf("expected revoked policy to block fresh handshake without reusing pooled TLS 1.2 conn, err=%v hit=%v", revokeErr, handlerHit.Load())
 	}
 }
 
@@ -907,7 +743,7 @@ func TestReadSSEFramingBOMStandaloneCRIdleTimeoutAndUncommittedEOF(t *testing.T)
 func TestNoDuplicateItemsWhenDoneOmitsIDAndCompletedIncludesIDAndEmptyCallID(t *testing.T) {
 	srv := newInMemoryTLSServer(
 		t,
-		[]tls.CurveID{tls.SecP256r1MLKEM768},
+		[]tls.CurveID{tls.X25519MLKEM768},
 		tls.VersionTLS13,
 		tls.VersionTLS13,
 		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -952,9 +788,6 @@ func TestNoDuplicateItemsWhenDoneOmitsIDAndCompletedIncludesIDAndEmptyCallID(t *
 	}
 	if items[2].Kind != session.KindToolCall || strings.TrimSpace(items[2].CallID) == "" {
 		t.Fatalf("expected non-empty synthesized CallID on ID-less function_call, got %+v", items[2])
-	}
-	if !client.LastTLSStatus().PQCVerified || client.LastTLSStatus().CurveID != tls.SecP256r1MLKEM768 {
-		t.Fatalf("expected SecP256r1MLKEM768 PQC verified, got %+v", client.LastTLSStatus())
 	}
 }
 
@@ -1053,15 +886,15 @@ func TestParallelMultimodalFallbackKeepsToolOutputsContiguousAndStatelessReasoni
 	items := []session.Item{
 		{Kind: session.KindReasoning, ReasoningID: "rs_unenc", Summary: []string{"plain thought"}}, // unencrypted -> must be omitted
 		{Kind: session.KindReasoning, ReasoningID: "rs_enc", EncryptedContent: "blob_enc"},         // encrypted with empty summary -> must include "summary":[]
-		{Kind: session.KindToolCall, CallID: "call_1", ToolName: "view_attachment", Arguments: `{"path":"doc.pdf"}`},
+		{Kind: session.KindToolCall, CallID: "call_1", ToolName: "view_attachment", Arguments: `{"path":"page.png"}`},
 		{Kind: session.KindToolCall, CallID: "call_2", ToolName: "shell", Arguments: `{"command":"ls"}`},
 		{
 			Kind:       session.KindToolResult,
 			CallID:     "call_1",
 			ToolName:   "view_attachment",
-			OutputText: "Loaded doc.pdf",
+			OutputText: "Loaded page.png",
 			Attachments: []session.ContentPart{
-				{Kind: session.PartFile, MIMEType: "application/pdf", DataBase64: "JVBERi0="}, // empty Filename -> must default to "attachment.pdf"
+				{Kind: session.PartImage, MIMEType: session.MIMEPNG, DataBase64: "iVBORw0="},
 			},
 		},
 		{
@@ -1085,7 +918,7 @@ func TestParallelMultimodalFallbackKeepsToolOutputsContiguousAndStatelessReasoni
 	// 2: function_call (call_2)
 	// 3: function_call_output (call_1)
 	// 4: function_call_output (call_2)  <-- contiguous! NOT split by user message!
-	// 5: message (role=user, with input_file filename="attachment.pdf")
+	// 5: message (role=user, with the image)
 	if len(encoded) != 6 {
 		t.Fatalf("expected 6 encoded wire items, got %d", len(encoded))
 	}
@@ -1104,8 +937,41 @@ func TestParallelMultimodalFallbackKeepsToolOutputsContiguousAndStatelessReasoni
 	if !strings.Contains(string(encoded[0]), `"summary":[]`) {
 		t.Fatalf("expected empty summary array on encrypted reasoning item, got %s", string(encoded[0]))
 	}
-	if !strings.Contains(string(encoded[5]), `"filename":"attachment.pdf"`) {
-		t.Fatalf("expected default filename attachment.pdf on input_file, got %s", string(encoded[5]))
+	if !strings.Contains(string(encoded[5]), `"image_url":"data:image/png;base64,iVBORw0="`) {
+		t.Fatalf("expected the image in the user message, got %s", string(encoded[5]))
+	}
+}
+
+// Whatever ends up in the session, only PNG and JPEG images are sent.
+func TestOnlyPNGAndJPEGImagesAreEncoded(t *testing.T) {
+	encode := func(part session.ContentPart) []error {
+		_, _, inMessage := encodeInputItems([]session.Item{{Kind: session.KindMessage, Role: session.RoleUser, Parts: []session.ContentPart{part}}}, false)
+		result := []session.Item{{Kind: session.KindToolResult, CallID: "call_1", Attachments: []session.ContentPart{part}}}
+		_, _, inResult := encodeInputItems(result, false)
+		_, _, inFallback := encodeInputItems(result, true)
+		return []error{inMessage, inResult, inFallback}
+	}
+	for _, mime := range []string{session.MIMEPNG, session.MIMEJPEG} {
+		for _, err := range encode(session.ContentPart{Kind: session.PartImage, MIMEType: mime, DataBase64: "AAAA"}) {
+			if err != nil {
+				t.Errorf("%s: %v", mime, err)
+			}
+		}
+	}
+	for _, part := range []session.ContentPart{
+		{Kind: session.PartImage, MIMEType: "image/gif", DataBase64: "AAAA"},
+		{Kind: session.PartImage, MIMEType: "image/webp", DataBase64: "AAAA"},
+		{Kind: session.PartImage, MIMEType: "image/svg+xml", DataBase64: "AAAA"},
+		{Kind: session.PartImage, MIMEType: "application/pdf", DataBase64: "AAAA"},
+		{Kind: session.PartImage, MIMEType: "image/png;charset=x", DataBase64: "AAAA"},
+		{Kind: session.PartImage, DataBase64: "AAAA"},
+		{Kind: "file", MIMEType: session.MIMEPNG, DataBase64: "AAAA"},
+	} {
+		for i, err := range encode(part) {
+			if err == nil {
+				t.Errorf("a %q part of type %q was encoded (case %d)", part.Kind, part.MIMEType, i)
+			}
+		}
 	}
 }
 

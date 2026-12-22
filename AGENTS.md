@@ -6,7 +6,7 @@ This is the canonical instruction file for every coding agent working in this re
 
 Before you answer questions about, plan, review, or change anything in this repository, read generously. This is mandatory.
 
-- Read in full every file relevant to the task, plus the files adjacent to it: the surrounding implementation, the interfaces and call sites involved, the relevant tests, and the docs that describe it (such as `README.md`, `TODO.md`, and package comments).
+- Read in full every file relevant to the task, plus the files adjacent to it: the surrounding implementation, the interfaces and call sites involved, the relevant tests, and the docs that describe it (such as `README.md` and package comments).
 - When you're unsure whether a file matters, read it. You don't have to read every tracked file, but don't stop at the first file that seems to answer the question.
 - Search results, excerpts, and summaries (including a subagent's report) are fine for finding files, but they don't replace reading the files you rely on.
 - If you lose a file's content partway through the work (for example, after context compaction or in a new session), read it again before relying on it.

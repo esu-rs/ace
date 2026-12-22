@@ -3,6 +3,7 @@ package provider
 import (
 	"bytes"
 	"context"
+	cryptorand "crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -14,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -25,17 +27,22 @@ import (
 )
 
 const (
-	defaultIdleTimeout  = 90 * time.Second
-	defaultDialTimeout  = 15 * time.Second
-	defaultMaxRetries   = 4
-	defaultBaseBackoff  = 750 * time.Millisecond
-	defaultMaxBackoff   = 12 * time.Second
+	defaultIdleTimeout = 90 * time.Second
+	defaultDialTimeout = 15 * time.Second
+	defaultMaxRetries  = 4
+	defaultBaseBackoff = 750 * time.Millisecond
+	defaultMaxBackoff  = 12 * time.Second
+	// maxServerRetryAfter bounds a wait that the server asks for with a
+	// Retry-After header; retrying any sooner would only fail again.
+	maxServerRetryAfter = 2 * time.Minute
 	maxRawErrorMsgBytes = 1024
 	// maxGenerationIDBytes bounds a response ID that is looked up in
 	// generation stats.
 	maxGenerationIDBytes = 256
 	// maxGenerationStatsBytes bounds a generation-stats response body.
 	maxGenerationStatsBytes = 1 << 20
+	// maxModelInfoBytes bounds a model's list of endpoints.
+	maxModelInfoBytes = 8 << 20
 )
 
 // defaultCostLookupDelays are the waits before each generation-stats lookup
@@ -67,19 +74,22 @@ type Options struct {
 }
 
 // OpenRouterClient implements Client against OpenRouter's stateless
-// POST /api/v1/responses endpoint with strict TLS 1.3 + PQC enforcement and
-// hardcoded ZDR / privacy defaults.
+// POST /api/v1/responses endpoint with a fixed TLS configuration (see tls.go)
+// and hardcoded ZDR / privacy defaults.
 type OpenRouterClient struct {
 	baseURL     string
-	targetHost  string
 	apiKey      string
 	idleTimeout time.Duration
-	maxRetries  int
-	baseBackoff time.Duration
-	tlsGuard    *tlsPolicyGuard
-	rootCAs     *x509.CertPool
-	dialContext func(ctx context.Context, network, addr string) (net.Conn, error)
-	streamSeq   atomic.Uint64
+	// stallTimeout is how long a stream may carry only keepalive comments.
+	stallTimeout time.Duration
+	maxRetries   int
+	baseBackoff  time.Duration
+	// sessionID is a random ID that every request carries, so OpenRouter keeps
+	// each model on one provider, where its prompt cache is.
+	sessionID  string
+	tlsGuard   *tlsGuard
+	httpClient *http.Client
+	streamSeq  atomic.Uint64
 
 	onServerToolBlocked func(string)
 	onLateUsage         func(Usage)
@@ -89,9 +99,6 @@ type OpenRouterClient struct {
 	// tool policy rejected; requests omit them for the rest of the session.
 	blockedMu          sync.Mutex
 	blockedServerTools map[string]bool
-
-	httpMu     sync.RWMutex
-	httpClient *http.Client
 }
 
 // NewOpenRouterClient constructs a new stateless OpenRouter Responses client.
@@ -132,28 +139,29 @@ func NewOpenRouterClient(opts Options) (*OpenRouterClient, error) {
 		backoff = defaultBaseBackoff
 	}
 
-	guard := &tlsPolicyGuard{onVerified: opts.OnTLSVerified}
+	guard := &tlsGuard{targetHost: u.Hostname(), onVerified: opts.OnTLSVerified}
 	c := &OpenRouterClient{
 		baseURL:             base,
-		targetHost:          u.Hostname(),
 		apiKey:              opts.APIKey,
 		idleTimeout:         idle,
+		stallTimeout:        defaultStallTimeout,
+		sessionID:           cryptorand.Text(),
 		maxRetries:          maxRetries,
 		baseBackoff:         backoff,
 		tlsGuard:            guard,
-		rootCAs:             opts.RootCAs,
-		dialContext:         opts.DialContext,
+		httpClient:          newHTTPClient(opts, idle, guard),
 		onServerToolBlocked: opts.OnServerToolBlocked,
 		onLateUsage:         opts.OnLateUsage,
 		costLookupDelays:    defaultCostLookupDelays,
 		blockedServerTools:  make(map[string]bool),
 	}
-	c.rebuildHTTPClient()
 	return c, nil
 }
 
-func (c *OpenRouterClient) rebuildHTTPClient() {
-	dialFn := c.dialContext
+// newHTTPClient returns the HTTP client for every request to the provider. It
+// waits at most idle for response headers.
+func newHTTPClient(opts Options, idle time.Duration, guard *tlsGuard) *http.Client {
+	dialFn := opts.DialContext
 	if dialFn == nil {
 		dialFn = (&net.Dialer{
 			Timeout:   defaultDialTimeout,
@@ -163,46 +171,28 @@ func (c *OpenRouterClient) rebuildHTTPClient() {
 	tr := &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
 		DialContext:           dialFn,
-		TLSClientConfig:       c.tlsGuard.buildTLSConfig(c.rootCAs, c.targetHost),
+		TLSClientConfig:       guard.config(opts.RootCAs),
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          16,
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   15 * time.Second,
-		ResponseHeaderTimeout: c.idleTimeout,
+		ResponseHeaderTimeout: idle,
 		ExpectContinueTimeout: 1 * time.Second,
+		// Detect a dead pooled connection (after sleep or a network change) in
+		// seconds instead of waiting out the header or idle timeout.
+		HTTP2: &http.HTTP2Config{SendPingTimeout: 15 * time.Second, PingTimeout: 15 * time.Second},
 	}
-	c.httpMu.Lock()
-	old := c.httpClient
-	c.httpClient = &http.Client{
+	return &http.Client{
 		Transport: tr,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return errRedirectRefused
 		},
 	}
-	c.httpMu.Unlock()
-	if old != nil {
-		if oldTr, ok := old.Transport.(*http.Transport); ok {
-			oldTr.CloseIdleConnections()
-		}
-	}
-}
-
-func (c *OpenRouterClient) client() *http.Client {
-	c.httpMu.RLock()
-	defer c.httpMu.RUnlock()
-	return c.httpClient
-}
-
-// SetTLSDowngradePolicy updates explicit user downgrade approval and rebuilds
-// the transport so fresh handshakes honor the updated policy.
-func (c *OpenRouterClient) SetTLSDowngradePolicy(policy TLSDowngradePolicy) {
-	c.tlsGuard.setPolicy(policy)
-	c.rebuildHTTPClient()
 }
 
 // LastTLSStatus returns the most recently verified TLS connection state.
 func (c *OpenRouterClient) LastTLSStatus() TLSStatus {
-	return c.tlsGuard.last()
+	return c.tlsGuard.lastStatus()
 }
 
 // --- Hardcoded OpenRouter wire payload types ---
@@ -249,19 +239,18 @@ type openRouterTextFormat struct {
 }
 
 type responsesRequestBody struct {
-	Model             string                  `json:"model"`
-	Input             []json.RawMessage       `json:"input"`
-	Stream            bool                    `json:"stream"`
-	Provider          openRouterProviderCfg   `json:"provider"`
-	CacheControl      *openRouterCacheControl `json:"cache_control,omitempty"`
-	Include           []string                `json:"include,omitempty"`
-	Reasoning         *openRouterReasoningCfg `json:"reasoning,omitempty"`
-	Tools             []any                   `json:"tools,omitempty"` // openRouterTool and openRouterServerTool
-	ToolChoice        string                  `json:"tool_choice,omitempty"`
-	ParallelToolCalls *bool                   `json:"parallel_tool_calls,omitempty"`
-	MaxToolCalls      int                     `json:"max_tool_calls,omitempty"`
-	Text              *openRouterTextCfg      `json:"text,omitempty"`
-	MaxOutputTokens   int                     `json:"max_output_tokens,omitempty"`
+	Model           string                  `json:"model"`
+	Input           []json.RawMessage       `json:"input"`
+	Stream          bool                    `json:"stream"`
+	Provider        openRouterProviderCfg   `json:"provider"`
+	CacheControl    *openRouterCacheControl `json:"cache_control,omitempty"`
+	Include         []string                `json:"include,omitempty"`
+	Reasoning       *openRouterReasoningCfg `json:"reasoning,omitempty"`
+	Tools           []any                   `json:"tools,omitempty"` // openRouterTool and openRouterServerTool
+	ToolChoice      string                  `json:"tool_choice,omitempty"`
+	MaxToolCalls    int                     `json:"max_tool_calls,omitempty"`
+	Text            *openRouterTextCfg      `json:"text,omitempty"`
+	MaxOutputTokens int                     `json:"max_output_tokens,omitempty"`
 }
 
 func buildResponsesPayload(req Request, stream bool, fallbackMultimodalToolOutput bool) ([]byte, bool, error) {
@@ -279,7 +268,7 @@ func buildResponsesPayload(req Request, stream bool, fallbackMultimodalToolOutpu
 			ZDR:               true,
 			DataCollection:    "deny",
 			AllowFallbacks:    true,
-			RequireParameters: false,
+			RequireParameters: true,
 		},
 		CacheControl: &openRouterCacheControl{Type: "ephemeral"},
 	}
@@ -322,8 +311,9 @@ func buildResponsesPayload(req Request, stream bool, fallbackMultimodalToolOutpu
 			choice = "auto"
 		}
 		body.ToolChoice = choice
-		ptc := true
-		body.ParallelToolCalls = &ptc
+		// parallel_tool_calls stays unset: true is the API's default, and with
+		// require_parameters, naming it rules out every provider that does not
+		// list it, which is all of them for some models (such as Claude).
 		if len(req.ServerTools) > 0 {
 			body.MaxToolCalls = MaxServerToolCalls
 		}
@@ -372,7 +362,7 @@ func encodeInputItems(items []session.Item, fallbackMultimodalToolOutput bool) (
 		return nil
 	}
 
-	for _, it := range items {
+	for i, it := range items {
 		if it.Kind != session.KindToolResult {
 			if err := flushPendingFallback(); err != nil {
 				return nil, false, err
@@ -381,6 +371,9 @@ func encodeInputItems(items []session.Item, fallbackMultimodalToolOutput bool) (
 
 		switch it.Kind {
 		case session.KindMessage:
+			if isBlankReply(it) {
+				continue
+			}
 			raw, err := encodeMessageItem(it)
 			if err != nil {
 				return nil, false, err
@@ -388,6 +381,9 @@ func encodeInputItems(items []session.Item, fallbackMultimodalToolOutput bool) (
 			out = append(out, raw)
 
 		case session.KindReasoning:
+			if isCutOffReasoning(items, i) {
+				continue
+			}
 			raw, err := encodeReasoningItem(it)
 			if err != nil {
 				return nil, false, err
@@ -444,7 +440,11 @@ func encodeInputItems(items []session.Item, fallbackMultimodalToolOutput bool) (
 					})
 				}
 				for _, att := range it.Attachments {
-					parts = append(parts, encodeAttachmentPart(att))
+					part, err := encodeImagePart(att)
+					if err != nil {
+						return nil, false, err
+					}
+					parts = append(parts, part)
 				}
 				raw, err := json.Marshal(map[string]any{
 					"type":    "function_call_output",
@@ -480,7 +480,11 @@ func encodeInputItems(items []session.Item, fallbackMultimodalToolOutput bool) (
 					"text": fmt.Sprintf("[Attachment(s) returned by tool call %s]", it.CallID),
 				})
 				for _, att := range it.Attachments {
-					pendingFallbackUserParts = append(pendingFallbackUserParts, encodeAttachmentPart(att))
+					part, err := encodeImagePart(att)
+					if err != nil {
+						return nil, false, err
+					}
+					pendingFallbackUserParts = append(pendingFallbackUserParts, part)
 				}
 			}
 
@@ -533,9 +537,13 @@ func encodeMessageItem(it session.Item) (json.RawMessage, error) {
 				"type": textType,
 				"text": p.Text,
 			})
-		} else {
-			parts = append(parts, encodeAttachmentPart(p))
+			continue
 		}
+		part, err := encodeImagePart(p)
+		if err != nil {
+			return nil, err
+		}
+		parts = append(parts, part)
 	}
 	msg := map[string]any{
 		"type":    "message",
@@ -548,48 +556,75 @@ func encodeMessageItem(it session.Item) (json.RawMessage, error) {
 	return json.Marshal(msg)
 }
 
-func encodeAttachmentPart(p session.ContentPart) map[string]any {
-	mime := strings.TrimSpace(p.MIMEType)
-	if semi := strings.IndexByte(mime, ';'); semi >= 0 {
-		mime = strings.TrimSpace(mime[:semi])
+// encodeImagePart encodes a PNG or JPEG image. Nothing else is ever sent as a
+// file.
+func encodeImagePart(p session.ContentPart) (map[string]any, error) {
+	if p.Kind != session.PartImage || (p.MIMEType != session.MIMEPNG && p.MIMEType != session.MIMEJPEG) {
+		return nil, fmt.Errorf("cannot send a %s part of type %q: only PNG and JPEG images can be sent", p.Kind, p.MIMEType)
 	}
-	if mime == "" {
-		if p.Kind == session.PartImage {
-			mime = "image/png"
-		} else {
-			mime = "application/octet-stream"
+	part := map[string]any{
+		"type":      "input_image",
+		"image_url": "data:" + p.MIMEType + ";base64," + p.DataBase64,
+	}
+	if p.Detail != "" {
+		part["detail"] = p.Detail
+	}
+	return part, nil
+}
+
+// isCutOffReasoning reports whether items[i], a reasoning item, was left behind
+// by a response that was cut off while still reasoning. Providers can reject
+// reasoning without the output it led to, so such an item is not replayed.
+//
+// Encrypted reasoning in a response that ran a server tool is never treated as
+// cut off: OpenRouter follows each server tool call with encrypted items that
+// carry its result to the model, and a response can end with them.
+func isCutOffReasoning(items []session.Item, i int) bool {
+	for _, it := range items[i+1:] {
+		if it.Kind == session.KindReasoning || isBlankReply(it) {
+			continue
+		}
+		if isResponseItem(it) {
+			return false
+		}
+		break
+	}
+	if strings.TrimSpace(items[i].EncryptedContent) == "" {
+		return true
+	}
+	for j := i - 1; j >= 0 && isResponseItem(items[j]); j-- {
+		if items[j].Kind == session.KindServerTool {
+			return false
 		}
 	}
-	dataURI := fmt.Sprintf("data:%s;base64,%s", mime, p.DataBase64)
-	if p.Kind == session.PartImage {
-		obj := map[string]any{
-			"type":      "input_image",
-			"image_url": dataURI,
-		}
-		if p.Detail != "" {
-			obj["detail"] = p.Detail
-		}
-		return obj
-	}
-	filename := strings.TrimSpace(p.Filename)
-	if filename == "" {
-		if strings.EqualFold(mime, "application/pdf") {
-			filename = "attachment.pdf"
-		} else {
-			filename = "attachment.bin"
-		}
-	}
-	return map[string]any{
-		"type":      "input_file",
-		"file_data": dataURI,
-		"filename":  filename,
+	return true
+}
+
+// isBlankReply reports whether it is a message of the model without any text.
+// It is never replayed: it tells the model nothing, and providers can reject
+// it, as Claude does when it comes last (as a prefilled reply would).
+func isBlankReply(it session.Item) bool {
+	return it.Kind == session.KindMessage && it.Role == session.RoleAssistant && strings.TrimSpace(it.TextContent()) == ""
+}
+
+// isResponseItem reports whether it is part of a model response.
+func isResponseItem(it session.Item) bool {
+	switch it.Kind {
+	case session.KindReasoning, session.KindToolCall, session.KindServerTool:
+		return true
+	default:
+		return it.Kind == session.KindMessage && it.Role == session.RoleAssistant
 	}
 }
 
+// encodeReasoningItem encodes a reasoning item for replay, unchanged, so the
+// model keeps the reasoning behind its earlier tool calls. It returns nil for
+// an item that cannot be replayed: one with neither encrypted content, a
+// signature, nor reasoning text holds at most a summary, and its ID refers to
+// state that a stateless request does not keep, so replaying it triggers HTTP
+// 400 ("Item 'rs_...' of type 'reasoning' was not found").
 func encodeReasoningItem(it session.Item) (json.RawMessage, error) {
-	// Under stateless ZDR Responses, replaying an unencrypted reasoning item ID
-	// triggers HTTP 400 ("Item 'rs_...' of type 'reasoning' was not found").
-	if strings.TrimSpace(it.EncryptedContent) == "" {
+	if strings.TrimSpace(it.EncryptedContent) == "" && strings.TrimSpace(it.ReasoningText) == "" && !hasReasoningSignature(it.RawItem) {
 		return nil, nil
 	}
 	if len(it.RawItem) > 0 {
@@ -610,9 +645,11 @@ func encodeReasoningItem(it session.Item) (json.RawMessage, error) {
 		})
 	}
 	obj := map[string]any{
-		"type":              "reasoning",
-		"encrypted_content": it.EncryptedContent,
-		"summary":           summaries,
+		"type":    "reasoning",
+		"summary": summaries,
+	}
+	if it.EncryptedContent != "" {
+		obj["encrypted_content"] = it.EncryptedContent
 	}
 	if it.ReasoningID != "" {
 		obj["id"] = it.ReasoningID
@@ -623,6 +660,16 @@ func encodeReasoningItem(it session.Item) (json.RawMessage, error) {
 		}
 	}
 	return json.Marshal(obj)
+}
+
+// hasReasoningSignature reports whether a raw reasoning item carries the
+// signature that some models (such as Claude) use to verify replayed
+// reasoning.
+func hasReasoningSignature(raw json.RawMessage) bool {
+	var item struct {
+		Signature string `json:"signature"`
+	}
+	return len(raw) > 0 && json.Unmarshal(raw, &item) == nil && strings.TrimSpace(item.Signature) != ""
 }
 
 // StreamResponse executes a stateless streaming Responses call with bounded
@@ -696,14 +743,7 @@ func (c *OpenRouterClient) streamResponse(ctx context.Context, req Request, fall
 				return
 			}
 
-			// Never retry TLS downgrade errors or context cancellations.
-			var tlsErr *TLSDowngradeError
-			if errors.As(retryableErr, &tlsErr) || ctx.Err() != nil {
-				sendEvent(ctx, ch, StreamEvent{Type: EventFailed, Err: retryableErr})
-				return
-			}
-
-			if attempt >= c.maxRetries {
+			if attempt >= c.maxRetries || ctx.Err() != nil {
 				sendEvent(ctx, ch, StreamEvent{Type: EventFailed, Err: retryableErr})
 				return
 			}
@@ -805,10 +845,11 @@ func (c *OpenRouterClient) withoutBlockedServerTools(req Request) Request {
 var errRedirectRefused = errors.New("provider client refuses HTTP redirects")
 
 // isPermanentTransportError reports transport failures that retrying cannot
-// fix: a refused redirect, a certificate that fails verification, or a
-// request the HTTP client rejects as malformed (such as an invalid header).
+// fix: a refused redirect, a server without the required TLS parameters, a
+// certificate that fails verification, or a request the HTTP client rejects as
+// malformed (such as an invalid header).
 func isPermanentTransportError(err error) bool {
-	if errors.Is(err, errRedirectRefused) {
+	if errors.Is(err, errRedirectRefused) || isTLSPolicyFailure(err) {
 		return true
 	}
 	var (
@@ -853,6 +894,7 @@ func isContextLengthError(apiErr *APIError) bool {
 		"token count exceeds",                  // Gemini/Vertex message text
 		"request_too_large",                    // Anthropic/OpenRouter oversized request type
 		"payload too large",                    // HTTP 413-style upstream text
+		"payload_too_large",                    // OpenRouter error_type of an HTTP 413
 	} {
 		if strings.Contains(combined, marker) {
 			return true
@@ -867,6 +909,35 @@ func isContextLengthError(apiErr *APIError) bool {
 func IsContextLengthError(err error) bool {
 	var apiErr *APIError
 	return errors.As(err, &apiErr) && isContextLengthError(apiErr)
+}
+
+// IsRequestRejectedError reports whether err (or an error it wraps) is the
+// provider refusing this particular request, for example because of an image
+// that the model does not accept: sending it again unchanged fails the same
+// way, but a request with other input may succeed. Errors about the account
+// (its key, credits, or permissions) and transient failures are not
+// rejections.
+func IsRequestRejectedError(err error) bool {
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.Retryable {
+		return false
+	}
+	switch strings.ToLower(apiErr.ErrorType) {
+	case "authentication", "permission_denied", "payment_required":
+		return false
+	case "content_policy_violation", "refusal":
+		return true
+	}
+	switch apiErr.StatusCode {
+	case http.StatusOK, // the stream failed after it started
+		http.StatusBadRequest,
+		http.StatusNotFound, // no provider of the model accepts such input
+		http.StatusRequestEntityTooLarge,
+		http.StatusUnprocessableEntity:
+		return true
+	default:
+		return false
+	}
 }
 
 func (c *OpenRouterClient) runSingleStream(
@@ -888,25 +959,21 @@ func (c *OpenRouterClient) runSingleStream(
 	httpReq.Header.Set("Authorization", "Bearer "+c.apiKey)
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Accept", "text/event-stream")
+	httpReq.Header.Set("X-Session-Id", c.sessionID)
 
-	resp, err := c.client().Do(httpReq)
+	resp, err := c.httpClient.Do(httpReq)
 	if err != nil {
-		var tlsErr *TLSDowngradeError
-		if errors.As(err, &tlsErr) {
-			return false, tlsErr, false
-		}
 		if ctx.Err() != nil {
 			sendEvent(ctx, ch, StreamEvent{Type: EventFailed, Err: ctx.Err()})
 			return true, nil, false
 		}
 		if isPermanentTransportError(err) {
-			sendEvent(ctx, ch, StreamEvent{Type: EventFailed, Err: fmt.Errorf("request transport failure (not retried): %w", err)})
+			sendEvent(ctx, ch, StreamEvent{Type: EventFailed, Err: fmt.Errorf("request transport failure (not retried): %w", explainTLSPolicyFailure(err))})
 			return true, nil, false
 		}
 		return false, fmt.Errorf("request transport failure: %w", err), false
 	}
 	defer resp.Body.Close()
-	c.tlsGuard.recordCompletedHandshake(resp.TLS, c.targetHost)
 
 	if resp.StatusCode != http.StatusOK {
 		// The error body gets the same idle timeout as a stream, so a server
@@ -948,9 +1015,10 @@ func (c *OpenRouterClient) runSingleStream(
 		callNames             = make(map[string]string) // call_id -> tool name
 		itemCallIDs           = make(map[string]string) // item_id -> call_id
 		indexCallIDs          = make(map[int]string)    // output_index -> call_id (or server-tool item ID)
-		// responseID is the generation ID from response.created. If the stream
-		// ends without reporting usage, the cost is looked up by this ID.
-		responseID    string
+		// responseID is the generation ID, from the response header or else from
+		// response.created. If the stream ends without reporting usage, the cost
+		// is looked up by this ID.
+		responseID    = strings.TrimSpace(resp.Header.Get("X-Generation-Id"))
 		usageReported bool
 	)
 	defer func() {
@@ -1075,7 +1143,7 @@ func (c *OpenRouterClient) runSingleStream(
 		}
 	}
 
-	sseErr := readSSEWithAbort(ctx, resp.Body, c.idleTimeout, cancelReq, func(msg sseMessage) error {
+	sseErr := readSSEWithAbort(ctx, resp.Body, c.idleTimeout, c.stallTimeout, cancelReq, func(msg sseMessage) error {
 		if msg.Data == "[DONE]" {
 			return errSSEStop
 		}
@@ -1312,7 +1380,8 @@ func (c *OpenRouterClient) runSingleStream(
 		if errors.As(sseErr, &apiErr) && apiErr.Retryable && !emittedAny {
 			return false, apiErr, false
 		}
-		if !emittedAny {
+		// A stall already took long, so it is reported rather than retried.
+		if !emittedAny && !errors.Is(sseErr, errStreamStalled) {
 			return false, fmt.Errorf("stream interrupted: %w", sseErr), false
 		}
 		sendEvent(ctx, ch, StreamEvent{Type: EventFailed, Err: fmt.Errorf("stream interrupted mid-response: %w", sseErr)})
@@ -1484,14 +1553,11 @@ func (c *OpenRouterClient) fetchGenerationCost(genID string) (cost float64, fina
 	}
 	httpReq.Header.Set("Authorization", "Bearer "+c.apiKey)
 	httpReq.Header.Set("Accept", "application/json")
-	resp, err := c.client().Do(httpReq)
+	resp, err := c.httpClient.Do(httpReq)
 	if err != nil {
-		// A TLS downgrade needs the human, who is not asked from here.
-		var tlsErr *TLSDowngradeError
-		return 0, errors.As(err, &tlsErr) || isPermanentTransportError(err)
+		return 0, isPermanentTransportError(err)
 	}
 	defer resp.Body.Close()
-	c.tlsGuard.recordCompletedHandshake(resp.TLS, c.targetHost)
 	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxGenerationStatsBytes))
 	switch {
 	case resp.StatusCode == http.StatusNotFound || isRetryableStatus(resp.StatusCode):
@@ -1510,6 +1576,39 @@ func (c *OpenRouterClient) fetchGenerationCost(genID string) (cost float64, fina
 		return 0, true
 	}
 	return *env.Data.TotalCost, true
+}
+
+// AcceptsImages reports whether model accepts images, according to
+// OpenRouter's public list of models. The request carries only the model name.
+func (c *OpenRouterClient) AcceptsImages(ctx context.Context, model string) (bool, error) {
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/models/"+(&url.URL{Path: model}).EscapedPath()+"/endpoints", nil)
+	if err != nil {
+		return false, err
+	}
+	httpReq.Header.Set("Accept", "application/json")
+	resp, err := c.httpClient.Do(httpReq)
+	if err != nil {
+		return false, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return false, fmt.Errorf("look up model %q: HTTP %d", model, resp.StatusCode)
+	}
+	var env struct {
+		Data struct {
+			Architecture struct {
+				InputModalities []string `json:"input_modalities"`
+			} `json:"architecture"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxModelInfoBytes)).Decode(&env); err != nil {
+		return false, fmt.Errorf("look up model %q: %w", model, err)
+	}
+	modalities := env.Data.Architecture.InputModalities
+	if len(modalities) == 0 {
+		return false, fmt.Errorf("look up model %q: no input modalities listed", model)
+	}
+	return slices.Contains(modalities, "image"), nil
 }
 
 func extractRawItemID(raw json.RawMessage) string {
@@ -1797,6 +1896,12 @@ func extractUpstreamErrorDetail(rawText string) (errType, errCode, msg string) {
 	return errType, errCode, msg
 }
 
+// limitSourceInFlightBudget is the limit_source of an HTTP 402 that clears up
+// by itself: running and just-finished requests fill the account's in-flight
+// spending budget until their costs settle. Any other 402 needs more credits
+// or a higher limit.
+const limitSourceInFlightBudget = "openrouter_in_flight_budget"
+
 func parseHTTPErrorBytes(status int, headers http.Header, body []byte) *APIError {
 	apiErr := &APIError{
 		StatusCode: status,
@@ -1804,13 +1909,15 @@ func parseHTTPErrorBytes(status int, headers http.Header, body []byte) *APIError
 		RetryAfter: parseRetryAfter(headers.Get("Retry-After")),
 	}
 	var env struct {
-		Error struct {
+		ErrorType string `json:"error_type"`
+		Error     struct {
 			Code     any    `json:"code"`
 			Type     string `json:"type"`
 			Message  string `json:"message"`
 			Metadata struct {
-				ErrorType string          `json:"error_type"`
-				Raw       json.RawMessage `json:"raw"`
+				ErrorType   string          `json:"error_type"`
+				LimitSource string          `json:"limit_source"`
+				Raw         json.RawMessage `json:"raw"`
 			} `json:"metadata"`
 		} `json:"error"`
 	}
@@ -1819,10 +1926,16 @@ func parseHTTPErrorBytes(status int, headers http.Header, body []byte) *APIError
 		if cs, ok := env.Error.Code.(string); ok {
 			apiErr.ErrorCode = strings.TrimSpace(cs)
 		}
-		if env.Error.Metadata.ErrorType != "" {
+		switch {
+		case env.ErrorType != "":
+			apiErr.ErrorType = strings.TrimSpace(env.ErrorType)
+		case env.Error.Metadata.ErrorType != "":
 			apiErr.ErrorType = strings.TrimSpace(env.Error.Metadata.ErrorType)
-		} else {
+		default:
 			apiErr.ErrorType = strings.TrimSpace(env.Error.Type)
+		}
+		if status == http.StatusPaymentRequired && env.Error.Metadata.LimitSource == limitSourceInFlightBudget && apiErr.RetryAfter > 0 {
+			apiErr.Retryable = true
 		}
 		if raw := decodeMetadataRaw(env.Error.Metadata.Raw); raw != "" {
 			apiErr.UpstreamRaw = truncateUTF8Bytes(raw, maxRawErrorMsgBytes)
@@ -1952,15 +2065,40 @@ func parseStreamFailure(candidates ...json.RawMessage) *APIError {
 	if apiErr.ErrorCode != "" && (apiErr.ErrorType == "" || apiErr.ErrorType == "error" || apiErr.ErrorType == "response.failed") {
 		apiErr.ErrorType = apiErr.ErrorCode
 	}
+	if t := canonicalErrorType(candidates); t != "" {
+		apiErr.ErrorType = t
+		apiErr.Retryable = isRetryableErrorType(t)
+		return apiErr
+	}
 	if isRetryableErrorType(apiErr.ErrorType) || isRetryableErrorType(apiErr.ErrorCode) || isRetryableStatus(apiErr.StatusCode) {
 		apiErr.Retryable = true
 	}
 	return apiErr
 }
 
+// canonicalErrorType returns OpenRouter's own error type, which sits next to
+// the error object in a failed response. It says what went wrong where the
+// error's code cannot: "server_error" covers a rejected API key as well as an
+// overloaded provider, and "invalid_prompt" covers a too-long context.
+func canonicalErrorType(candidates []json.RawMessage) string {
+	for _, candidate := range candidates {
+		var obj struct {
+			ErrorType string `json:"error_type"`
+		}
+		if json.Unmarshal(candidate, &obj) == nil && strings.TrimSpace(obj.ErrorType) != "" {
+			return strings.TrimSpace(obj.ErrorType)
+		}
+	}
+	return ""
+}
+
+// isRetryableErrorType reports whether an error type or code names a
+// transient failure: OpenRouter's canonical types (see canonicalErrorType)
+// that map to HTTP 429 or 5xx, or their upstream equivalents.
 func isRetryableErrorType(t string) bool {
 	switch strings.ToLower(strings.TrimSpace(t)) {
-	case "rate_limit_exceeded", "server_error", "overloaded", "overloaded_error":
+	case "rate_limit_exceeded", "provider_overloaded", "provider_unavailable", "server", "timeout", "unmapped",
+		"server_error", "overloaded", "overloaded_error":
 		return true
 	default:
 		return false
@@ -1984,12 +2122,14 @@ func parseNumericCode(v any) int {
 
 func isRetryableStatus(code int) bool {
 	switch code {
-	case http.StatusTooManyRequests,
+	case http.StatusRequestTimeout,
+		http.StatusTooManyRequests,
 		http.StatusInternalServerError,
 		http.StatusBadGateway,
 		http.StatusServiceUnavailable,
 		http.StatusGatewayTimeout,
-		529:
+		520, 521, 522, 523, 524, // Cloudflare, in front of OpenRouter, cannot reach it
+		529: // the provider is overloaded
 		return true
 	default:
 		return false
@@ -2015,10 +2155,7 @@ func parseRetryAfter(v string) time.Duration {
 func (c *OpenRouterClient) computeBackoff(attempt int, err error) time.Duration {
 	var apiErr *APIError
 	if errors.As(err, &apiErr) && apiErr.RetryAfter > 0 {
-		if apiErr.RetryAfter > defaultMaxBackoff {
-			return defaultMaxBackoff
-		}
-		return apiErr.RetryAfter
+		return min(apiErr.RetryAfter, maxServerRetryAfter)
 	}
 	d := c.baseBackoff
 	if d <= 0 {
