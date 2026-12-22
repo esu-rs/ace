@@ -220,6 +220,10 @@ type App struct {
 	// openExternal hands a validated link to the operating system (openURL);
 	// tests replace it so no real handler is launched.
 	openExternal func(rawURL string) error
+	// clipboardImage returns a function that reads the image on the clipboard,
+	// or nil if there is none to attach (see handlePaste). NewApp sets the
+	// platform's; tests replace it.
+	clipboardImage func(*app.Window) func() ([]byte, error)
 	// redraw requests a new frame from any goroutine; it is a no-op until
 	// Run attaches a window.
 	redraw func()
@@ -346,6 +350,7 @@ func NewApp(eng *engine.Engine) *App {
 		harnessDir:      harnessDir,
 		submitUserInput: eng.SubmitUserInput,
 		openExternal:    openURL,
+		clipboardImage:  clipboardImage,
 		redraw:          func() {},
 		board:           b,
 		telemetry:       tel,
@@ -2982,6 +2987,7 @@ func (a *App) layoutComposer(gtx layout.Context, tel engine.Telemetry) layout.Di
 			gtx.Execute(key.FocusCmd{Tag: &a.composer})
 		}
 	}
+	a.handlePaste(gtx)
 	for {
 		ev, ok := a.composer.Update(gtx)
 		if !ok {

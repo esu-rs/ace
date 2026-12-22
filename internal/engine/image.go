@@ -30,9 +30,9 @@ const (
 	// sent as it is. Larger ones are compressed if that saves much, because
 	// every later request sends them again.
 	keepImageBytes = 512_000
-	// maxImagePixels bounds what is decoded, which takes up to 8 bytes of
+	// MaxImagePixels bounds what is decoded, which takes up to 8 bytes of
 	// memory per pixel.
-	maxImagePixels = 64_000_000
+	MaxImagePixels = 64_000_000
 	jpegQuality    = 90
 
 	imageSupportTimeout = 5 * time.Second
@@ -99,7 +99,7 @@ func (e *Engine) lookUpImageSupport() bool {
 }
 
 func prepareImage(raw []byte) (PreparedImage, error) {
-	src, mime, err := DecodeImage(raw, maxImagePixels)
+	src, mime, err := DecodeImage(raw, MaxImagePixels)
 	if err != nil {
 		return PreparedImage{}, err
 	}
@@ -195,7 +195,7 @@ func DecodeImage(raw []byte, maxPixels int64) (img image.Image, mime string, err
 
 // decodesTo reports whether raw decodes to exactly the picture want.
 func decodesTo(raw []byte, want image.Image) bool {
-	got, _, err := DecodeImage(raw, maxImagePixels)
+	got, _, err := DecodeImage(raw, MaxImagePixels)
 	return err == nil && reflect.DeepEqual(got, want)
 }
 

@@ -80,7 +80,7 @@ func TestOnlyThePictureIsSent(t *testing.T) {
 			if n := bytes.Count(tc.raw, []byte(private)); n < 7 {
 				t.Fatalf("the test image holds only %d private parts", n)
 			}
-			want, _, err := DecodeImage(tc.raw, maxImagePixels)
+			want, _, err := DecodeImage(tc.raw, MaxImagePixels)
 			if err != nil {
 				t.Fatal(err)
 			}

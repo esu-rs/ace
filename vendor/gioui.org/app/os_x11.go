@@ -26,6 +26,7 @@ package app
 import "C"
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"image"
@@ -81,6 +82,8 @@ type x11Window struct {
 		passwordManagerHint C.Atom
 		// "CLIPBOARD_CONTENT", the clipboard destination property.
 		clipboardContent C.Atom
+		// "INCR", the type of a selection that is transferred in pieces.
+		incr C.Atom
 		// "WM_DELETE_WINDOW"
 		evDelWindow C.Atom
 		// "ATOM"
@@ -110,6 +113,7 @@ type x11Window struct {
 	pointerBtns pointer.Buttons
 
 	clipboard clipboardContent
+	clipRead  x11ClipRead
 	cursor    pointer.Cursor
 	config    Config
 	closing   *ClosingEvent
@@ -157,8 +161,96 @@ func (w *x11Window) SetAnimating(anim bool) {
 }
 
 func (w *x11Window) ReadClipboard() {
+	w.convertClipboard(0)
+}
+
+// ace patch: paste-images
+// x11ClipRead is a clipboard read in progress. It asks for text first, and then
+// for each of clipboardImageTypes, until the selection owner has one of them.
+type x11ClipRead struct {
+	step   int    // 0 for text, or 1 + the index in clipboardImageTypes
+	target C.Atom // the type asked for in this step
+	incr   bool   // the content is arriving in pieces (ICCCM 2.7.2)
+	typ    C.Atom // the type of the pieces
+	data   []byte // the pieces so far
+
+	// deadline is when to give up on an owner that doesn't answer or doesn't
+	// send the next piece. It is zero if no read is in progress.
+	deadline time.Time
+}
+
+// x11ClipTimeout leaves an owner time to encode a large image.
+const x11ClipTimeout = 10 * time.Second
+
+// pollTimeout returns how long to wait for events, in milliseconds: until the
+// deadline of the clipboard read in progress, or, without one, forever (-1).
+func (r *x11ClipRead) pollTimeout() int {
+	if r.deadline.IsZero() {
+		return -1
+	}
+	return int(max(0, time.Until(r.deadline)).Milliseconds()) + 1
+}
+
+func (w *x11Window) convertClipboard(step int) {
+	target := w.atoms.utf8string
+	if step > 0 {
+		target = w.atom(clipboardImageTypes[step-1], false)
+	}
+	w.clipRead = x11ClipRead{step: step, target: target, deadline: time.Now().Add(x11ClipTimeout)}
 	C.XDeleteProperty(w.x, w.xw, w.atoms.clipboardContent)
-	C.XConvertSelection(w.x, w.atoms.clipboard, w.atoms.utf8string, w.atoms.clipboardContent, w.xw, C.CurrentTime)
+	C.XConvertSelection(w.x, w.atoms.clipboard, target, w.atoms.clipboardContent, w.xw, C.CurrentTime)
+}
+
+// takeClipboardProperty returns the content and type of the clipboard
+// destination property, and deletes it, which tells the selection owner to send
+// the next piece of an incremental transfer.
+func (w *x11Window) takeClipboardProperty() (data []byte, typ C.Atom) {
+	const length = 1 << 20 // the most to get at once, in units of 4 bytes
+	for offset := C.long(0); ; offset += length {
+		var format C.int
+		var n, left C.ulong
+		var ptr *C.uchar
+		if C.XGetWindowProperty(w.x, w.xw, w.atoms.clipboardContent, offset, length, C.True, C.AnyPropertyType,
+			&typ, &format, &n, &left, &ptr) != C.Success {
+			return nil, C.None
+		}
+		if format == 8 {
+			data = append(data, unsafe.Slice((*byte)(unsafe.Pointer(ptr)), int(n))...)
+		}
+		if ptr != nil {
+			C.XFree(unsafe.Pointer(ptr))
+		}
+		if left == 0 {
+			return data, typ
+		}
+	}
+}
+
+// finishClipboardRead delivers the clipboard's content of the given type, or
+// asks for the next type if it is not the one asked for.
+func (w *x11Window) finishClipboardRead(data []byte, typ C.Atom) {
+	r := w.clipRead
+	w.clipRead = x11ClipRead{}
+	mime := "application/text"
+	if r.step > 0 {
+		mime = clipboardImageTypes[r.step-1]
+	}
+	if typ != r.target {
+		if r.step < len(clipboardImageTypes) {
+			w.convertClipboard(r.step + 1)
+			return
+		}
+		// ace patch: answer-empty-paste
+		// Every read needs an answer, as on Windows and macOS. Without one, a
+		// paste while the clipboard holds no text would block every later one.
+		mime, data = "application/text", nil
+	}
+	w.ProcessEvent(transfer.DataEvent{
+		Type: mime,
+		Open: func() io.ReadCloser {
+			return io.NopCloser(bytes.NewReader(data))
+		},
+	})
 }
 
 func (w *x11Window) WriteClipboard(c clipboardContent) {
@@ -469,6 +561,12 @@ func (w *x11Window) dispatch() {
 	default:
 	}
 
+	// ace patch: paste-images
+	if d := w.clipRead.deadline; !d.IsZero() && time.Now().After(d) {
+		w.clipRead.step = len(clipboardImageTypes) // Don't ask for other types.
+		w.finishClipboardRead(nil, C.None)
+	}
+
 dispatchFnsLoop:
 	for {
 		select {
@@ -504,7 +602,7 @@ dispatchFnsLoop:
 			// Clear poll events.
 			*xEvents = 0
 			// Wait for X event or gio notification.
-			if _, err := syscall.Poll(pollfds, -1); err != nil && err != syscall.EINTR {
+			if _, err := syscall.Poll(pollfds, w.clipRead.pollTimeout()); err != nil && err != syscall.EINTR {
 				panic(fmt.Errorf("x11 loop: poll failed: %w", err))
 			}
 			switch {
@@ -755,26 +853,36 @@ func (h *x11EventHandler) handleEvents() bool {
 			// redraw will be done by a later expose event
 		case C.SelectionNotify:
 			cevt := (*C.XSelectionEvent)(unsafe.Pointer(xev))
-			prop := w.atoms.clipboardContent
-			if cevt.selection != w.atoms.clipboard {
+			// ace patch: paste-images
+			if cevt.selection != w.atoms.clipboard || cevt.target != w.clipRead.target {
 				break
 			}
-			// ace patch: answer-empty-paste
-			// Every read needs an answer, as on Windows and macOS. Without one, a
-			// paste while the clipboard holds no text would block every later one.
-			// So str stays empty if there is no UTF-8 text.
-			var str string
-			var text C.XTextProperty
-			if cevt.property == prop && C.XGetTextProperty(w.x, w.xw, &text, prop) != 0 &&
-				text.format == 8 && text.encoding == w.atoms.utf8string {
-				str = C.GoStringN((*C.char)(unsafe.Pointer(text.value)), C.int(text.nitems))
+			var data []byte
+			typ := C.Atom(C.None)
+			if cevt.property == w.atoms.clipboardContent {
+				data, typ = w.takeClipboardProperty()
 			}
-			w.ProcessEvent(transfer.DataEvent{
-				Type: "application/text",
-				Open: func() io.ReadCloser {
-					return io.NopCloser(strings.NewReader(str))
-				},
-			})
+			if typ == w.atoms.incr {
+				// The pieces follow as changes of the property.
+				w.clipRead.incr = true
+				break
+			}
+			w.finishClipboardRead(data, typ)
+		case C.PropertyNotify:
+			// ace patch: paste-images
+			pevt := (*C.XPropertyEvent)(unsafe.Pointer(xev))
+			if !w.clipRead.incr || pevt.atom != w.atoms.clipboardContent || pevt.state != C.PropertyNewValue {
+				break
+			}
+			// An empty piece ends the transfer.
+			data, typ := w.takeClipboardProperty()
+			if len(data) > 0 {
+				w.clipRead.data = append(w.clipRead.data, data...)
+				w.clipRead.typ = typ
+				w.clipRead.deadline = time.Now().Add(x11ClipTimeout)
+				break
+			}
+			w.finishClipboardRead(w.clipRead.data, w.clipRead.typ)
 		case C.SelectionRequest:
 			cevt := (*C.XSelectionRequestEvent)(unsafe.Pointer(xev))
 			// reply tells the requestor that the data is in property, or,
@@ -919,6 +1027,7 @@ func newX11Window(gioWin *callbacks, options []Option) error {
 			C.ButtonPressMask | C.ButtonReleaseMask | // mouse clicks
 			C.PointerMotionMask | // mouse movement
 			C.LeaveWindowMask | // pointer leaving the window
+			C.PropertyChangeMask | // ace patch: paste-images
 			C.StructureNotifyMask, // resize
 		background_pixmap: C.None,
 		override_redirect: C.False,
@@ -964,6 +1073,7 @@ func newX11Window(gioWin *callbacks, options []Option) error {
 	w.atoms.clipboard = w.atom("CLIPBOARD", false)
 	w.atoms.primary = w.atom("PRIMARY", false)
 	w.atoms.clipboardContent = w.atom("CLIPBOARD_CONTENT", false)
+	w.atoms.incr = w.atom("INCR", false)
 	w.atoms.atom = w.atom("ATOM", false)
 	w.atoms.targets = w.atom("TARGETS", false)
 	w.atoms.passwordManagerHint = w.atom(passwordManagerHintType, false)
