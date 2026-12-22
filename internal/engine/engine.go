@@ -1795,10 +1795,8 @@ func (e *Engine) isHarnessProtectedPath(paths ...string) bool {
 // imageGuidance is returned when view_attachment is asked to open anything but
 // a PNG or JPEG image.
 const imageGuidance = "view_attachment opens only PNG and JPEG images (it checks the content, not the name). " +
-	"Convert any other image (such as GIF, WebP, HEIC, or SVG) to PNG or JPEG with the shell tool, or render the PDF pages you need to PNG, then call view_attachment on the result. " +
-	"For example, `magick input.webp <scratch-dir>/input.png`, or `pdftoppm -png -r 110 -f 1 -l 3 input.pdf <scratch-dir>/page`, which writes one PNG for each of pages 1 to 3. " +
-	"Check which tools are installed first (such as magick, ffmpeg, pdftoppm, mutool, or a Python library such as Pillow or PyMuPDF); if none is, ask the user before installing anything. " +
-	"Write the images to a scratch directory, not next to the user's files. Read text files with the shell tool."
+	"If how it looks could matter (another kind of image, or the figures, layout, or scans in a PDF, slide deck, or other document), render what you need to PNG in a temporary directory with a tool that is already installed, then view that. " +
+	"If the text is clearly enough, read or extract the text with the shell instead."
 
 func (e *Engine) runReviewedViewAttachment(ctx context.Context, turnID int, call pendingCall) (session.Item, bool) {
 	tc := call.item
@@ -2194,6 +2192,8 @@ func (e *Engine) gateWithReviewer(ctx context.Context, turnID int, prop reviewer
 		if reply.Feedback != "" {
 			msg += " Their feedback: " + reply.Feedback
 			human += "\nHuman feedback: " + reply.Feedback
+		} else {
+			msg += " Don't look for another way to the same effect; change course, or ask them."
 		}
 		return gateResult{denyText: msg, humanText: human}
 	}
@@ -2342,11 +2342,15 @@ func (e *Engine) runUpdateBoard(turnID int, tc session.Item) session.Item {
 		snap   hitl.TurnSnapshot
 		snapOK bool
 		tasks  []hitl.TaskItem
+		review string
 	)
 	if err == nil {
 		snap, snapOK = e.board.SnapshotTurn(turnID)
 		if tb := e.board.CurrentTurn(); tb != nil {
 			tasks = append(tasks, tb.Tasks...)
+			if flipped {
+				review = reviewBoard(tb, e.board.LiveThoughts, len(upd.UpsertThoughts)+len(upd.RemoveThoughts) > 0)
+			}
 		}
 	}
 	activeID := e.board.ActiveStepID
@@ -2369,12 +2373,51 @@ func (e *Engine) runUpdateBoard(turnID int, tc session.Item) session.Item {
 			}
 		}
 	}
+	b.WriteString(review)
 	return session.Item{
 		Kind:       session.KindToolResult,
 		CallID:     tc.CallID,
 		ToolName:   "update_board",
 		OutputText: b.String(),
 	}
+}
+
+// reviewBoard is what the model reads after it moved to another step: the
+// Carried Thoughts that are still open, and what it seems to have forgotten.
+// thoughtsChanged reports whether the same update changed any thought.
+func reviewBoard(tb *hitl.TurnBoard, thoughts []hitl.CarriedThought, thoughtsChanged bool) string {
+	var open, pending []string
+	for _, th := range thoughts {
+		if th.Status == hitl.ThoughtOpen {
+			open = append(open, fmt.Sprintf("%s (%s)", th.ID, th.Kind))
+		}
+	}
+	worked, finished := false, false
+	for _, t := range tb.Tasks {
+		st := tb.Steps[t.ID]
+		worked = worked || (st != nil && len(st.Tools) > 0)
+		switch {
+		case t.ID == hitl.FinishedStepID:
+			finished = t.Status == hitl.TaskActive
+		case t.Status == hitl.TaskPending:
+			pending = append(pending, t.ID)
+		}
+	}
+
+	var b strings.Builder
+	switch {
+	case len(open) > 0:
+		fmt.Fprintf(&b, "\nOpen Carried Thoughts: %s.", strings.Join(open, ", "))
+		if !thoughtsChanged {
+			b.WriteString(" Settle any that the last step answered, and add what it taught you.")
+		}
+	case len(thoughts) == 0 && worked:
+		b.WriteString("\nThere are no Carried Thoughts for this request yet. Record what you have assumed, found, or left open.")
+	}
+	if finished && len(pending) > 0 {
+		fmt.Fprintf(&b, "\nThese steps are still pending: %s. Mark each one done or skipped.", strings.Join(pending, ", "))
+	}
+	return b.String()
 }
 
 func (e *Engine) runPresentVisual(turnID int, call pendingCall) session.Item {

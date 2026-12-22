@@ -267,7 +267,7 @@ func TestSecondCompactionCanDropPreviousCheckpointAndShowsItInManifest(t *testin
 
 	// Compaction prompt must disclose carried checkpoint bytes to the model.
 	prevCP, _ := store.LastCompaction()
-	prompt := buildCompactionPrompt(store.BuildActiveManifest(), prevCP, 410_000, "")
+	prompt := buildCompactionPrompt(store.BuildActiveManifest(), prevCP, 0, 410_000, "")
 	if !strings.Contains(prompt, "Previous compaction checkpoint carried in context") || !strings.Contains(prompt, "drop_previous_checkpoint") {
 		t.Fatalf("expected previous checkpoint disclosure in compaction prompt:\n%s", prompt)
 	}

@@ -542,7 +542,7 @@ func (v *panelValidator) validateNode(n *UINode, depth int, count *int, path str
 	case "vstack", "hstack", "grid", "card", "text", "metric", "callout", "table", "diff",
 		"slider", "toggle", "select", "checkbox_group", "text_input", "graph", "plot", "canvas":
 	default:
-		return fmt.Errorf("unsupported visual node type %q", n.Type)
+		return fmt.Errorf("%s has unsupported type %q (expected vstack, hstack, grid, card, text, metric, callout, table, diff, slider, toggle, select, checkbox_group, text_input, graph, plot, or canvas)", path, n.Type)
 	}
 	where := fmt.Sprintf("%s (%s)", path, n.Type)
 	v.addTemplates(where, "title", n.Title)
@@ -602,7 +602,7 @@ func (v *panelValidator) validateNode(n *UINode, depth int, count *int, path str
 
 	if n.Type == "graph" {
 		if n.Graph == nil || len(n.Graph.Nodes) == 0 {
-			return errors.New("graph node requires at least one graph node")
+			return fmt.Errorf("%s needs a graph object with at least one entry in nodes", where)
 		}
 		if len(n.Graph.Nodes) > MaxGraphNodes {
 			return fmt.Errorf("graph node count exceeds %d", MaxGraphNodes)
@@ -658,8 +658,10 @@ func (v *panelValidator) validateNode(n *UINode, depth int, count *int, path str
 			ge := &n.Graph.Edges[i]
 			ge.From = strings.TrimSpace(ge.From)
 			ge.To = strings.TrimSpace(ge.To)
-			if !nodeIDs[ge.From] || !nodeIDs[ge.To] {
-				return fmt.Errorf("graph edge %d (%q -> %q) references unknown node id", i+1, ge.From, ge.To)
+			for _, id := range []string{ge.From, ge.To} {
+				if !nodeIDs[id] {
+					return fmt.Errorf("graph edge %d (%q -> %q) references unknown node id %q; add a node with that id, or correct the edge", i+1, ge.From, ge.To, id)
+				}
 			}
 			edgeWhere := fmt.Sprintf("%s graph edge %d (%s -> %s)", where, i+1, ge.From, ge.To)
 			v.addTemplates(edgeWhere, "label", ge.Label)
@@ -674,7 +676,7 @@ func (v *panelValidator) validateNode(n *UINode, depth int, count *int, path str
 
 	if n.Type == "plot" {
 		if n.Plot == nil || len(n.Plot.Series) == 0 {
-			return errors.New("plot node requires at least one series")
+			return fmt.Errorf("%s needs a plot object with at least one entry in series", where)
 		}
 		kind := strings.ToLower(strings.TrimSpace(n.Plot.Kind))
 		switch kind {
@@ -729,7 +731,7 @@ func (v *panelValidator) validateNode(n *UINode, depth int, count *int, path str
 
 	if n.Type == "canvas" {
 		if n.Canvas == nil {
-			return errors.New("canvas node requires canvas spec")
+			return fmt.Errorf("%s needs a canvas object with width, height, and shapes", where)
 		}
 		if len(n.Canvas.Shapes) > MaxCanvasShapes {
 			return fmt.Errorf("canvas shape count exceeds %d", MaxCanvasShapes)
@@ -752,7 +754,7 @@ func (v *panelValidator) validateNode(n *UINode, depth int, count *int, path str
 			switch sh.Kind {
 			case "rect", "circle", "line", "bezier", "polygon", "text":
 			default:
-				return fmt.Errorf("unsupported canvas shape kind %q", sh.Kind)
+				return fmt.Errorf("canvas shape %d has unsupported kind %q (expected rect, circle, line, bezier, polygon, or text)", i+1, sh.Kind)
 			}
 			if len(sh.Points) > MaxPolygonPoints {
 				return fmt.Errorf("canvas polygon point count exceeds %d", MaxPolygonPoints)
@@ -886,7 +888,7 @@ func ValidateDecisionSpec(d *DecisionSpec) error {
 				}
 			}
 		default:
-			return fmt.Errorf("unsupported decision question kind %q", q.Kind)
+			return fmt.Errorf("question %q has unsupported kind %q (expected single_choice, multi_choice, slider, or text)", q.ID, q.Kind)
 		}
 	}
 	if d.Visual != nil {

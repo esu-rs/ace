@@ -548,7 +548,7 @@ func validateBoardUpdate(tb *TurnBoard, upd BoardUpdate) (validatedBoardUpdate, 
 	if requestedActive != "" && requestedActive != FinishedStepID {
 		if len(out.tasks) == 0 {
 			if _, ok := tb.Steps[requestedActive]; !ok {
-				return out, fmt.Errorf("unknown active_step_id %q", upd.ActiveStepID)
+				return out, fmt.Errorf("active_step_id %q does not match any step (current steps: %s)", upd.ActiveStepID, taskIDs(tb.Tasks))
 			}
 		} else {
 			found := false
@@ -567,7 +567,7 @@ func validateBoardUpdate(tb *TurnBoard, upd BoardUpdate) (validatedBoardUpdate, 
 				}
 			}
 			if !found {
-				return out, fmt.Errorf("active_step_id %q does not match any task in tasks", upd.ActiveStepID)
+				return out, fmt.Errorf("active_step_id %q does not match any task in tasks (%s)", upd.ActiveStepID, taskIDs(out.tasks))
 			}
 			for _, t := range out.tasks {
 				if strings.TrimSpace(t.ID) == requestedActive && t.Status == TaskDone {
@@ -581,6 +581,14 @@ func validateBoardUpdate(tb *TurnBoard, upd BoardUpdate) (validatedBoardUpdate, 
 	}
 	out.requestedActive = requestedActive
 	return out, nil
+}
+
+func taskIDs(tasks []TaskItem) string {
+	ids := make([]string, len(tasks))
+	for i, t := range tasks {
+		ids[i] = strings.TrimSpace(t.ID)
+	}
+	return strings.Join(ids, ", ")
 }
 
 func (b *Board) applyCarriedThoughts(removeIDs []string, upserts []CarriedThought) {

@@ -19,6 +19,7 @@ import (
 	"github.com/esu-rs/ace/internal/hitl"
 	"github.com/esu-rs/ace/internal/provider"
 	"github.com/esu-rs/ace/internal/session"
+	"github.com/esu-rs/ace/internal/shell"
 )
 
 // scriptedStep is one scripted main-model response.
@@ -48,7 +49,7 @@ type scriptedProvider struct {
 // for a revised one.
 func isPlanRequest(req provider.Request) bool {
 	return slices.ContainsFunc(req.Input, func(it session.Item) bool {
-		return strings.HasPrefix(it.TextContent(), "Context compaction required.")
+		return strings.HasPrefix(it.TextContent(), "This is a request from ace, not from the user: compact the context now")
 	})
 }
 
@@ -401,8 +402,8 @@ func TestViewAttachmentAcceptsOnlyDecodableImages(t *testing.T) {
 	for _, name := range []string{"doc.pdf", "disguised.png", "notes.txt", "photo.webp", "anim.gif"} {
 		r := view(name)
 		if !r.IsError || len(r.Attachments) != 0 || !strings.Contains(r.OutputText, "is not a PNG or JPEG image") ||
-			!strings.Contains(r.OutputText, "Convert any other image") || !strings.Contains(r.OutputText, "pdftoppm") {
-			t.Errorf("%s should be refused with advice on converting it: %+v", name, r)
+			!strings.Contains(r.OutputText, "render what you need to PNG") || !strings.Contains(r.OutputText, "extract the text") {
+			t.Errorf("%s should be refused with advice on what to do instead: %+v", name, r)
 		}
 	}
 	if r := view("cut.png"); !r.IsError || len(r.Attachments) != 0 || !strings.Contains(r.OutputText, "damaged") {
@@ -1142,5 +1143,66 @@ func TestDecisionPivotWithReusedCallIDDoesNotInheritPriorQA(t *testing.T) {
 	}
 	if len(secondCard.QA) != 0 {
 		t.Fatalf("unrelated pivoted decision inherited prior Q&A: %+v", secondCard.QA)
+	}
+}
+
+// The prompts are built with format verbs, and a wrong argument would show up
+// in them as "%!".
+func TestPromptsAreFormattedCompletely(t *testing.T) {
+	env := shell.EnvInfo{OS: "linux", Arch: "amd64", ShellName: "bash", ShellPath: "/bin/bash", Warning: "a shell warning"}
+	sys := BuildSystemPrompt("/work/project", "/home/me/.ace_harness", env)
+	for _, want := range []string{"linux / amd64", "bash (/bin/bash)", "a shell warning", "/work/project", "harness directory (/home/me/.ace_harness)", "400000", "100000"} {
+		if !strings.Contains(sys, want) {
+			t.Errorf("system prompt is missing %q", want)
+		}
+	}
+	texts := map[string]string{"system prompt": sys}
+	for _, td := range ToolDefinitions() {
+		texts[td.Name] = td.Description
+	}
+	for name, text := range texts {
+		if strings.Contains(text, "%!") || strings.Contains(text, "%d") || strings.Contains(text, "%s") {
+			t.Errorf("%s has a format verb without a matching argument:\n%s", name, text)
+		}
+	}
+}
+
+// Moving to another step shows the model its open Carried Thoughts, and what
+// it has left out.
+func TestUpdateBoardReviewsThoughtsOnStepChange(t *testing.T) {
+	eng, _, _ := newScriptedEngine(t, &scriptedProvider{})
+	eng.board.StartTurn(1, "request")
+	update := func(args map[string]any) string {
+		t.Helper()
+		res := eng.runUpdateBoard(1, call("b", "update_board", args))
+		if res.IsError {
+			t.Fatalf("update failed: %s", res.OutputText)
+		}
+		return res.OutputText
+	}
+	task := func(id, status string) map[string]any {
+		return map[string]any{"id": id, "title": id, "status": status}
+	}
+
+	if out := update(map[string]any{"tasks": []any{task("look", "active"), task("fix", "pending"), task("check", "pending"), task("finished", "pending")}}); strings.Contains(out, "Carried Thoughts") {
+		t.Errorf("the first plan needs no reminder, got %q", out)
+	}
+	eng.upsertToolCard(hitl.ToolCard{CallID: "s1", ToolName: "shell"})
+	if out := update(map[string]any{"active_step_id": "fix"}); !strings.Contains(out, "no Carried Thoughts for this request yet") {
+		t.Errorf("a step change after work without any thoughts should be pointed out, got %q", out)
+	}
+	thought := map[string]any{"id": "a1", "kind": "assumption", "text": "The cache is cold.", "status": "open"}
+	if out := update(map[string]any{"upsert_thoughts": []any{thought}}); strings.Contains(out, "Open Carried Thoughts") {
+		t.Errorf("an update that stays on its step needs no review, got %q", out)
+	}
+	out := update(map[string]any{"active_step_id": "finished"})
+	for _, want := range []string{"Open Carried Thoughts: a1 (assumption).", "Settle any", "still pending: check."} {
+		if !strings.Contains(out, want) {
+			t.Errorf("finishing should mention %q, got %q", want, out)
+		}
+	}
+	thought["status"] = "resolved"
+	if out := update(map[string]any{"upsert_thoughts": []any{thought}, "tasks": []any{task("look", "done"), task("fix", "done"), task("check", "done"), task("finished", "active")}}); strings.Contains(out, "Carried Thoughts") || strings.Contains(out, "still pending") {
+		t.Errorf("nothing is left to review, got %q", out)
 	}
 }

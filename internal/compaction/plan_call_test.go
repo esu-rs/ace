@@ -3,6 +3,7 @@ package compaction
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -105,8 +106,8 @@ func TestUnusablePlanReplyIsSentBack(t *testing.T) {
 		wantText string
 	}{
 		{"another tool", []session.Item{reasoning, toolCall("c1", "shell", `{}`), toolCall("c2", "shell", `{}`)}, "the model called shell instead of compact_context"},
-		{"invalid plan", []session.Item{reasoning, toolCall("c1", planTool, badPlanArgs)}, "could not be materialized"},
-		{"invalid JSON", []session.Item{toolCall("c1", planTool, `{"ops":`)}, "Invalid JSON plan"},
+		{"invalid plan", []session.Item{reasoning, toolCall("c1", planTool, badPlanArgs)}, "Correct that and send the whole plan again"},
+		{"invalid JSON", []session.Item{toolCall("c1", planTool, `{"ops":`)}, "the plan is not valid JSON for the schema"},
 		{"empty reply", nil, "the model returned an empty reply"},
 		{"reasoning only", []session.Item{reasoning}, "the model returned an empty reply"},
 	} {
@@ -152,5 +153,25 @@ func TestPlanRequestRejectedWithToolsIsRetriedWithoutThem(t *testing.T) {
 	}
 	if len(p.lastReqs) != 2 || !p.lastReqs[1].DisableTools || p.lastReqs[1].JSONSchema == nil {
 		t.Fatalf("expected a second request with a schema and no tools, got %+v", p.lastReqs)
+	}
+}
+
+// The prompt names the span that ops can cover, so that the model doesn't have
+// to find out from a rejected plan that its newest response is left alone.
+func TestPlanRequestNamesTheCompactableSpan(t *testing.T) {
+	store := seedSession(t)
+	_, upTo, err := MaterializePlan(store, Plan{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &itemProvider{replies: [][]session.Item{{toolCall("c1", planTool, planArgs)}}}
+	if _, err := RunAutoOrManual(context.Background(), p, store, planOptions()); err != nil {
+		t.Fatal(err)
+	}
+	input := p.lastReqs[0].Input
+	prompt := input[len(input)-1].TextContent()
+	want := fmt.Sprintf("ops can cover seq 1..%d; what follows (your newest response and its tool results, up to seq %d) stays as it is", upTo, upTo+1)
+	if !strings.Contains(prompt, want) {
+		t.Errorf("the plan request should say %q:\n%s", want, prompt)
 	}
 }
