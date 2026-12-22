@@ -1,7 +1,6 @@
 package ui
 
 import (
-	"errors"
 	"fmt"
 	"io"
 
@@ -13,8 +12,6 @@ import (
 
 	"github.com/esu-rs/ace/internal/session"
 )
-
-var errClipboardChanged = errors.New("the clipboard no longer holds an image")
 
 // mimeBMP is the only image format that WSLg offers for an image copied in
 // Windows.

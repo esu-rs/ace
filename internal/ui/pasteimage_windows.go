@@ -3,6 +3,7 @@
 package ui
 
 import (
+	"errors"
 	"fmt"
 	"runtime"
 	"time"
@@ -96,7 +97,7 @@ func copyClipboardImage() (data []byte, isPNG bool, err error) {
 	// those that Windows converts it to.
 	for format := uintptr(0); ; {
 		if format, _, _ = procEnumClipboardFormats.Call(format); format == 0 {
-			return nil, false, errClipboardChanged
+			return nil, false, errors.New("the clipboard no longer holds an image")
 		}
 		if format == cfDIB || format == cfDIBV5 {
 			if data := copyClipboardData(format); len(data) > 0 {

@@ -97,7 +97,7 @@ func clipboardImage(w *app.Window) func() ([]byte, error) {
 		)
 		w.Run(func() { data = C.aceCopyClipboardImage(&size, &tiff) })
 		if data == nil {
-			return nil, errClipboardChanged
+			return nil, errors.New("the clipboard no longer holds an image")
 		}
 		defer C.free(data)
 		if tiff == 0 {

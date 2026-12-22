@@ -2339,13 +2339,13 @@ func reviewBoard(tb *hitl.TurnBoard, thoughts []hitl.CarriedThought, thoughtsCha
 	case len(open) > 0:
 		fmt.Fprintf(&b, "\nOpen Carried Thoughts: %s.", strings.Join(open, ", "))
 		if !thoughtsChanged {
-			b.WriteString(" Settle any that the last step answered, and add what it taught you.")
+			b.WriteString(" Settle any that the last step answered, and add anything new that it taught you.")
 		}
 	case len(thoughts) == 0 && worked:
 		b.WriteString("\nThere are no Carried Thoughts for this request yet. Record what you have assumed, found, or left open.")
 	}
 	if finished && len(pending) > 0 {
-		fmt.Fprintf(&b, "\nThese steps are still pending: %s. Mark each one done or skipped.", strings.Join(pending, ", "))
+		fmt.Fprintf(&b, "\nThese steps are still pending: %s. Do what is still needed, and mark each one done or skipped accordingly.", strings.Join(pending, ", "))
 	}
 	return b.String()
 }

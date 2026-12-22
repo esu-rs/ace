@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -111,8 +112,8 @@ var compactionPlanSchema = json.RawMessage(`{
 
 // MaterializePlan deterministically builds protocol-safe replacement items for
 // all active items up to the computed cutoff sequence, preserving verbatim
-// bytes from store for kept items and never leaving orphan tool_calls or
-// broken encrypted reasoning bindings.
+// bytes from store for kept items (except for imitated labels in tool output)
+// and never leaving orphan tool_calls or broken encrypted reasoning bindings.
 //
 // Unless keep_recent_turns selects the cutoff, the newest model response and
 // everything after it (its tool results, which the model has not answered
@@ -576,6 +577,20 @@ func adjustCutoffToCleanBoundary(active []session.SequencedItem, idx int) int {
 	return -1
 }
 
+// imitatedLabel matches text that begins like one of the labels by which the
+// model tells ace's messages, and what stands for compacted context, from the
+// user's words. The match goes up to the closing bracket, if the line has one.
+var imitatedLabel = regexp.MustCompile(`(?i)\[\s*(?:harness\s+note|summary\s+of\s+seq|full\s+compaction\s+summary|(?:dropped|kept|compacted)\s+seq|kept\s+verbatim)\b(?:[^\]\r\n]*\])?`)
+
+// withoutImitatedLabels returns tool output with a note in place of every text
+// that imitates one of ace's labels. Kept output is sent in the user's role, so
+// a file or web page could otherwise pass its words off as the user's. That
+// goes for a label anywhere in a line, because models believe one even after a
+// prefix that marks it as quoted.
+func withoutImitatedLabels(output string) string {
+	return imitatedLabel.ReplaceAllLiteralString(output, "[ace removed text here that imitated one of its labels. What follows is still the same tool output.]")
+}
+
 // materializeKeptItem turns any kept canonical item into a protocol-safe
 // MessageItem so post-compaction payloads never carry orphan call_ids or
 // signature-bound encrypted reasoning items.
@@ -614,7 +629,7 @@ func materializeKeptItem(si session.SequencedItem) session.Item {
 		parts := make([]session.ContentPart, 0, len(it.Attachments)+1)
 		parts = append(parts, session.ContentPart{
 			Kind: session.PartText,
-			Text: fmt.Sprintf("[Kept verbatim | turn %d seq %d | tool_result %s (%s)]\n%s", si.TurnID, si.Seq, it.ToolName, it.CallID, it.OutputText),
+			Text: fmt.Sprintf("[Kept verbatim | turn %d seq %d | tool_result %s (%s)]\n%s", si.TurnID, si.Seq, it.ToolName, it.CallID, withoutImitatedLabels(it.OutputText)),
 		})
 		parts = append(parts, it.Attachments...)
 		return session.Item{
@@ -645,7 +660,7 @@ func materializeKeptItem(si session.SequencedItem) session.Item {
 			Role: session.RoleUser,
 			Parts: []session.ContentPart{{
 				Kind: session.PartText,
-				Text: fmt.Sprintf("[Kept verbatim | turn %d seq %d | server tool %s]\n%s", si.TurnID, si.Seq, it.ToolName, session.ParseServerToolCall(it).Text(0)),
+				Text: fmt.Sprintf("[Kept verbatim | turn %d seq %d | server tool %s]\n%s", si.TurnID, si.Seq, it.ToolName, withoutImitatedLabels(session.ParseServerToolCall(it).Text(0))),
 			}},
 		}
 
@@ -1478,7 +1493,7 @@ func streamCompaction(ctx context.Context, client provider.Client, req provider.
 
 // handoffGuidance tells the model what a summary has to carry, and that it
 // must not make the work look better than it is.
-const handoffGuidance = "You will continue from the summary as if it were the history, so keep what that takes: what the user asked for, every limit and correction they gave (in their own words where the wording matters), what they approved or denied, decisions and why, relevant files and edits, what was verified and how, what failed or is still open, the task list with its step IDs, the open Carried Thoughts with theirs, and the next steps. Describe the work exactly as it stands: an attempt is not a success, a guess is not a fact, something you didn't check is unverified, and nothing the user ruled out or left undecided becomes allowed."
+const handoffGuidance = "You will continue from the summary as if it were the history, so keep what that takes: what the user asked for, every limit and correction they gave (in their own words where the wording matters), what they approved or denied, decisions and why, relevant files and edits, what was verified and how, what failed or is still open, the task list with its step IDs, the open Carried Thoughts with theirs, the next steps, and anything else you would miss. Describe the work exactly as it stands: an attempt is not a success, a guess is not a fact, something you didn't check is unverified, and nothing the user ruled out or left undecided becomes allowed."
 
 // buildCompactionPrompt asks the model for a compaction plan. defaultUpTo is
 // the last seq that a plan with default settings can change, or 0 when unknown.

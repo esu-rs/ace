@@ -366,3 +366,24 @@ func TestApplyUpdateTrailingFinishDoesNotDeleteDoneOrWorkedStep(t *testing.T) {
 		t.Fatalf("Finished must still sit last, tasks=%+v", tb2.Tasks)
 	}
 }
+
+// Moving on marks the step that is left as done, unless the same update gives it
+// another status, so that a blocked step need not pass for a finished one.
+func TestLeftStepKeepsTheStatusItIsGiven(t *testing.T) {
+	for _, status := range []TaskStatus{TaskSkipped, TaskPending} {
+		b := NewBoard()
+		b.StartTurn(1, "request")
+		tasks := func(first TaskStatus) []TaskItem {
+			return []TaskItem{{ID: "deploy", Title: "Deploy", Status: first}, {ID: "report", Title: "Report", Status: TaskPending}, {ID: FinishedStepID, Title: "Finished", Status: TaskPending}}
+		}
+		if _, err := b.ApplyUpdate(BoardUpdate{Tasks: tasks(TaskActive), ActiveStepID: "deploy"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := b.ApplyUpdate(BoardUpdate{Tasks: tasks(status), ActiveStepID: "report"}); err != nil {
+			t.Fatal(err)
+		}
+		if got := b.Step(1, "deploy").Status; got != status || b.ActiveStepID != "report" {
+			t.Errorf("the step left as %s became %s, and %s is active", status, got, b.ActiveStepID)
+		}
+	}
+}

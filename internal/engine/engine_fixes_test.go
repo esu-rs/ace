@@ -631,7 +631,7 @@ func TestReviewerSeesTheFinishedSummary(t *testing.T) {
 	for _, it := range mp.lastReview.Input[1:] {
 		got = append(got, string(it.Role)+": "+it.TextContent())
 	}
-	want := []string{"user: look around", "assistant: Left for you: run the echo.", "user: yes, do that"}
+	want := []string{"user: look around", "assistant: [Agent, not the human] Left for you: run the echo.", "user: yes, do that"}
 	if len(got) != 4 || !slices.Equal(got[:3], want) {
 		t.Errorf("the reviewer read %q, want %q and the proposed call", got, want)
 	}
