@@ -430,9 +430,8 @@ func TestSessionSecurityInvariantsDeepCloneAndHistoryBounds(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	encRes, _ := json.MarshalIndent(qEsc, "", "  ")
-	if len(encRes) > 4000 {
-		t.Fatalf("JSON-escaped HistoryResult (%d bytes) exceeded MaxBytes=4000", len(encRes))
+	if got := len(RenderHistoryResult(qEsc)); got > 4000 {
+		t.Fatalf("JSON-escaped HistoryResult (%d bytes) exceeded MaxBytes=4000", got)
 	}
 	if len(qEsc.Entries) != 1 || len(qEsc.Entries[0].Text) < 500 || !strings.HasPrefix(qEsc.Entries[0].Text, "<script>") {
 		t.Fatalf("expected one capped entry retaining a substantial non-empty prefix, got %+v", qEsc)

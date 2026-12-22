@@ -487,3 +487,21 @@ func TestAssistantTextAfter(t *testing.T) {
 		t.Fatalf("AssistantTextAfter = %q", got)
 	}
 }
+
+func TestHistoryShowsCodeWithoutHTMLEscapes(t *testing.T) {
+	store, err := Create(t.TempDir(), "sess-code")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const code = "if a < b && c > d { ch <- x }"
+	rec := mustAppendItem(t, store, 1, Item{Kind: KindMessage, Role: RoleAssistant, Parts: []ContentPart{{Kind: PartText, Text: code}}})
+	for _, q := range []HistoryQuery{{View: ViewTopLevel}, {View: ViewItem, Seq: rec.Seq}} {
+		res, err := store.QueryHistory(q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out := RenderHistoryResult(res); !strings.Contains(out, code) {
+			t.Errorf("view %s does not show the code as written:\n%s", q.View, out)
+		}
+	}
+}

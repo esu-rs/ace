@@ -163,7 +163,7 @@ func (c ServerToolCall) Arguments() string {
 	if c.URL != "" {
 		args["url"] = c.URL
 	}
-	raw, err := json.Marshal(args)
+	raw, err := EncodeJSON(args)
 	if err != nil {
 		return "{}"
 	}

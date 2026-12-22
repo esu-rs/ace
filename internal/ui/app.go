@@ -8,9 +8,8 @@ import (
 	"fmt"
 	"image"
 	"image/color"
-	_ "image/gif"
-	_ "image/jpeg"
-	_ "image/png"
+	_ "image/jpeg" // registers JPEG for decodePreviewImage
+	_ "image/png"  // registers PNG for decodePreviewImage
 	"io"
 	"math"
 	"net/url"
@@ -40,7 +39,6 @@ import (
 	"gioui.org/widget"
 	"gioui.org/widget/material"
 	"golang.org/x/image/draw"
-	_ "golang.org/x/image/webp"
 
 	"github.com/esu-rs/ace/internal/compaction"
 	"github.com/esu-rs/ace/internal/config"
@@ -55,7 +53,7 @@ const (
 	maxComposerAttachByte = 20 * 1000 * 1000 // 20 MB
 	maxURIListBytes       = 64 * 1024
 	maxInlineImageDim     = 8192
-	maxInlineImagePixels  = 25_000_000 // 25 MP decompression-bomb guard (~100 MB RGBA max)
+	maxInlineImagePixels  = 25_000_000 // 25 MP decompression-bomb guard (at most 200 MB decoded, for a 16-bit PNG)
 	maxInlinePreviewDp    = 300
 	maxLocalImageBytes    = 20 * 1000 * 1000 // 20 MB
 
@@ -236,7 +234,6 @@ type App struct {
 	telemetry            engine.Telemetry
 	pendingApproval      *engine.ApprovalPrompt
 	pendingDecision      *hitl.DecisionCard
-	pendingTLS           *engine.TLSDowngradePrompt
 	pendingAttachments   []session.ContentPart
 	pendingAttachmentIDs []uint64
 	nextAttachID         uint64
@@ -311,8 +308,6 @@ type App struct {
 	approveBtn            widget.Clickable
 	denyBtn               widget.Clickable
 	approvalNoteEd        widget.Editor
-	tlsApproveBtn         widget.Clickable
-	tlsAbortBtn           widget.Clickable
 	decisionAskEd         widget.Editor
 	decisionAskBtn        widget.Clickable
 	decisionNoteEd        widget.Editor
@@ -340,7 +335,7 @@ type App struct {
 
 // NewApp constructs a Gio UI controller attached to eng.
 func NewApp(eng *engine.Engine) *App {
-	b, tel, appP, decP, tlsP := eng.Snapshot()
+	b, tel, appP, decP := eng.Snapshot()
 	// The protected harness directory the engine guards; the UI consults it
 	// only for local Markdown images.
 	harnessDir := eng.HarnessDir()
@@ -356,7 +351,6 @@ func NewApp(eng *engine.Engine) *App {
 		telemetry:       tel,
 		pendingApproval: appP,
 		pendingDecision: decP,
-		pendingTLS:      tlsP,
 		followLive:      true,
 		left:            newScrollPane(),
 		middle:          newScrollPane(),
@@ -462,13 +456,12 @@ func (a *App) Run(w *app.Window) error {
 
 	// Re-snapshot after subscribing so no engine event emitted between NewApp
 	// and Run can be missed.
-	b, tel, appP, decP, tlsP := a.eng.Snapshot()
+	b, tel, appP, decP := a.eng.Snapshot()
 	a.mu.Lock()
 	a.board = b
 	a.telemetry = tel
 	a.pendingApproval = appP
 	a.pendingDecision = decP
-	a.pendingTLS = tlsP
 	a.mu.Unlock()
 
 	stopPump := make(chan struct{})
@@ -490,7 +483,7 @@ func (a *App) Run(w *app.Window) error {
 				tel := a.eng.Telemetry()
 				a.mu.Lock()
 				a.telemetry = tel
-				needsDraw := tel.Busy || a.pendingApproval != nil || a.pendingDecision != nil || a.pendingTLS != nil
+				needsDraw := tel.Busy || a.pendingApproval != nil || a.pendingDecision != nil
 				a.mu.Unlock()
 				if needsDraw {
 					w.Invalidate()
@@ -553,10 +546,6 @@ func (a *App) handleEngineEvent(ev engine.Event) {
 		a.pendingDecision = ev.Decision
 	case engine.EventDecisionCleared:
 		a.pendingDecision = nil
-	case engine.EventTLSDowngrade:
-		a.pendingTLS = ev.TLSDowngrade
-	case engine.EventTLSDowngradeCleared:
-		a.pendingTLS = nil
 	}
 	// Note: followLive, selectedTurnID, and selectedStepID are strictly owned by
 	// the UI frame goroutine; layoutRoot syncs selection from a.board whenever
@@ -582,7 +571,6 @@ func (a *App) layoutRoot(gtx layout.Context) layout.Dimensions {
 	tel := a.telemetry
 	appP := a.pendingApproval
 	decP := a.pendingDecision
-	tlsP := a.pendingTLS
 	a.mu.Unlock()
 
 	// Process "Jump to live" before laying out Left/Middle/Right panes so all
@@ -728,7 +716,7 @@ func (a *App) layoutRoot(gtx layout.Context) layout.Dimensions {
 				layout.Rigid(drawDividerV),
 				// Middle column: Largest — Bound to Selected Step (~54%)
 				layout.Flexed(0.54, func(gtx layout.Context) layout.Dimensions {
-					return a.layoutMiddlePane(gtx, board, tel, appP, decP, tlsP)
+					return a.layoutMiddlePane(gtx, board, tel, appP, decP)
 				}),
 				layout.Rigid(drawDividerV),
 				// Right column: Carried Thoughts (~24%)
@@ -902,14 +890,13 @@ func (a *App) layoutMiddlePane(
 	tel engine.Telemetry,
 	appP *engine.ApprovalPrompt,
 	decP *hitl.DecisionCard,
-	tlsP *engine.TLSDowngradePrompt,
 ) layout.Dimensions {
 	var step *hitl.StepSnapshot
 	if board != nil {
 		step = board.Step(a.selectedTurnID, a.selectedStepID)
 	}
 	viewingSnapshot := board != nil && (a.selectedTurnID != board.ActiveTurnID || a.selectedStepID != board.ActiveStepID)
-	needsInput := appP != nil || decP != nil || tlsP != nil
+	needsInput := appP != nil || decP != nil
 
 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 		// Time-travel or waiting-for-input banner when inspecting a past step.
@@ -1039,13 +1026,6 @@ func (a *App) layoutMiddlePane(
 			// auto-scroll into view once when newly presented.
 			var activePromptKey string
 			if !viewingSnapshot {
-				if tlsP != nil {
-					p := *tlsP
-					activePromptKey = "tls:" + p.Reason
-					add(func(gtx layout.Context) layout.Dimensions {
-						return a.layoutTLSDowngradeCard(gtx, p)
-					})
-				}
 				if appP != nil {
 					p := appP
 					if p.CallSeq > 0 {
@@ -2041,55 +2021,18 @@ func (a *App) spillFooter(sv *spillViewState) []layout.FlexChild {
 	return footer
 }
 
-func (a *App) layoutTLSDowngradeCard(gtx layout.Context, p engine.TLSDowngradePrompt) layout.Dimensions {
-	if a.tlsApproveBtn.Clicked(gtx) {
-		a.eng.ResolveTLSDowngrade(true, p.Observed.Version != 0 && p.Observed.Version < 0x0304)
-	}
-	if a.tlsAbortBtn.Clicked(gtx) {
-		a.eng.ResolveTLSDowngrade(false, false)
-	}
-	return fillRoundedCard(gtx, uiPalette.DangerBg, uiPalette.Danger, unit.Dp(8), unit.Dp(12), func(gtx layout.Context) layout.Dimensions {
-		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				lbl := material.Body1(a.th, "TLS 1.3 + PQC Verification Blocked Connection")
-				lbl.Font.Weight = font.Bold
-				lbl.Color = uiPalette.Danger
-				return lbl.Layout(gtx)
-			}),
-			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				msg := fmt.Sprintf("%s\nObserved: %s • Key exchange: %s\nNo HTTP headers or API key bytes were sent. Proceeding allows connections like this one for the rest of this session.",
-					escapeInvisibleRunes(p.Reason), escapeInvisibleRunes(p.Observed.VersionName), escapeInvisibleRunes(p.Observed.CurveName))
-				lbl := material.Body2(a.th, msg)
-				lbl.Color = uiPalette.Text
-				return layout.Inset{Top: unit.Dp(6), Bottom: unit.Dp(10)}.Layout(gtx, lbl.Layout)
-			}),
-			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				return layout.Flex{Axis: layout.Horizontal}.Layout(gtx,
-					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return drawActionButton(gtx, a.th, &a.tlsAbortBtn, "Abort (Keep Strict)", uiPalette.OnSolid, uiPalette.Danger)
-					}),
-					layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
-					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return drawActionButton(gtx, a.th, &a.tlsApproveBtn, "Acknowledge & Proceed", uiPalette.OnSolid, uiPalette.Warn)
-					}),
-				)
-			}),
-		)
-	})
-}
-
 func (a *App) layoutApprovalCard(gtx layout.Context, p *engine.ApprovalPrompt) layout.Dimensions {
 	if a.approveBtn.Clicked(gtx) {
 		note := a.approvalNoteEd.Text()
 		a.approvalNoteEd.SetText("")
 		a.submittedApprovalPtr = p
-		a.eng.ResolveApproval(p.CallID, true, note)
+		a.eng.ResolveApproval(p.CallSeq, true, note)
 	}
 	if a.denyBtn.Clicked(gtx) {
 		note := a.approvalNoteEd.Text()
 		a.approvalNoteEd.SetText("")
 		a.submittedApprovalPtr = p
-		a.eng.ResolveApproval(p.CallID, false, note)
+		a.eng.ResolveApproval(p.CallSeq, false, note)
 	}
 
 	return fillRoundedCard(gtx, uiPalette.WarnBg, uiPalette.Warn, unit.Dp(8), unit.Dp(12), func(gtx layout.Context) layout.Dimensions {
@@ -2234,7 +2177,7 @@ func (a *App) layoutDecisionCard(gtx layout.Context, d *hitl.DecisionCard) layou
 		q := strings.TrimSpace(a.decisionAskEd.Text())
 		if q != "" {
 			a.decisionAskEd.SetText("")
-			a.eng.AskDecisionClarification(d.CallID, q, a.collectDecisionAnswers(*d))
+			a.eng.AskDecisionClarification(d.CallSeq, q, a.collectDecisionAnswers(*d))
 		}
 	}
 	if a.decisionSubBtn.Clicked(gtx) {
@@ -2242,7 +2185,7 @@ func (a *App) layoutDecisionCard(gtx layout.Context, d *hitl.DecisionCard) layou
 		note := a.decisionNoteEd.Text()
 		a.resetDecisionDrafts()
 		a.submittedDecPtr = d
-		a.eng.SubmitDecision(d.CallID, answers, note)
+		a.eng.SubmitDecision(d.CallSeq, answers, note)
 	}
 	decKey := d.CallID
 	if d.CallSeq > 0 {
@@ -3319,65 +3262,41 @@ func (a *App) attachFromPath(path string) {
 	a.requestRedraw()
 }
 
-// loadAttachmentFromPath turns path into a composer attachment. The file is
-// stat'ed first and must be a non-empty regular file that passes the engine's
-// ~/.ace_harness guard, so FIFOs and devices are never opened. A PNG, JPEG,
-// GIF, or WebP image of at most 20 MB is attached as an image; any other file
-// (including PDFs) is attached as a text reference to its absolute path,
-// without its contents, so the agent opens it with its own tools (see
-// engine.ComposerAttachmentPart).
+// loadAttachmentFromPath loads the image at path as a composer attachment. The
+// file is stat'ed first and must be a non-empty regular file of at most 20 MB
+// that passes the engine's ~/.ace_harness guard, so FIFOs and devices are never
+// opened. Its content must be a PNG or JPEG image (see engine.PrepareImage,
+// which view_attachment uses too); nothing else can be attached.
 func (a *App) loadAttachmentFromPath(path string) (session.ContentPart, error) {
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		return session.ContentPart{}, err
 	}
-	checkPath := func(info os.FileInfo) error {
-		if a.eng == nil {
-			return nil
-		}
-		if info != nil && (info.IsDir() || !info.Mode().IsRegular()) {
-			return errors.New("selected attachment must be a regular file")
-		}
+	f, opened, err := openVerifiedRegularFile(abs, maxComposerAttachByte, func(os.FileInfo) error {
 		return a.eng.ValidateAttachmentFile(abs, nil)
-	}
-	info, err := os.Stat(abs)
+	})
 	if err != nil {
-		return session.ContentPart{}, err
-	}
-	if info.Mode().IsRegular() && info.Size() > maxComposerAttachByte {
-		// Too large to send as an image, so it can only be a path reference.
-		if err := checkPath(info); err != nil {
-			return session.ContentPart{}, err
-		}
-		return engine.ComposerAttachmentPart(abs, nil), nil
-	}
-	f, opened, err := openVerifiedRegularFile(abs, maxComposerAttachByte, checkPath)
-	if err != nil {
-		if errors.Is(err, errFileTooLarge) {
-			// File grew past 20 MB between the pre-stat and open: attach as a path reference.
-			if info2, statErr := os.Stat(abs); statErr == nil && info2.Mode().IsRegular() {
-				if err := checkPath(info2); err != nil {
-					return session.ContentPart{}, err
-				}
-				return engine.ComposerAttachmentPart(abs, nil), nil
-			}
-		}
 		return session.ContentPart{}, err
 	}
 	defer f.Close()
-	if a.eng != nil {
-		if err := a.eng.ValidateAttachmentOpenFile(abs, f, opened); err != nil {
-			return session.ContentPart{}, err
-		}
+	if err := a.eng.ValidateAttachmentOpenFile(abs, f, opened); err != nil {
+		return session.ContentPart{}, err
 	}
 	raw, err := io.ReadAll(io.LimitReader(f, maxComposerAttachByte+1))
 	if err != nil {
 		return session.ContentPart{}, fmt.Errorf("read file: %w", err)
 	}
 	if len(raw) > maxComposerAttachByte {
-		return engine.ComposerAttachmentPart(abs, nil), nil
+		return session.ContentPart{}, errFileTooLarge
 	}
-	return engine.ComposerAttachmentPart(abs, raw), nil
+	img, err := a.eng.PrepareImage(raw)
+	if errors.Is(err, engine.ErrNotImage) {
+		return session.ContentPart{}, fmt.Errorf("%w. Only those can be attached; for any other file, put its path in your message instead", err)
+	}
+	if err != nil {
+		return session.ContentPart{}, err
+	}
+	return img.Part(filepath.Base(abs)), nil
 }
 
 var errFileTooLarge = errors.New("file exceeds size limit")
@@ -3486,7 +3405,7 @@ func (a *App) launchAttachmentPicker() {
 	a.mu.Unlock()
 
 	go func() {
-		path, err := a.picker.chooseFile(ctx, ".png", ".jpg", ".jpeg", ".webp", ".gif", ".pdf")
+		path, err := a.picker.chooseFile(ctx, ".png", ".jpg", ".jpeg")
 		cancel()
 		a.mu.Lock()
 		a.pickingFile = false
@@ -3691,17 +3610,9 @@ func (a *App) layoutBottomBar(gtx layout.Context, tel engine.Telemetry, hasHisto
 	}
 
 	pqcLabel, pqcFg, pqcBg, pqcEdge := "TLS 1.3+PQC (idle)", uiPalette.TextMuted, uiPalette.Card, color.NRGBA{}
-	if tel.TLSStatus.Version != 0 {
-		if tel.TLSStatus.PQCVerified {
-			pqcLabel = fmt.Sprintf("%s • %s", tel.TLSStatus.VersionName, tel.TLSStatus.CurveName)
-			pqcFg, pqcBg, pqcEdge = uiPalette.Good, uiPalette.GoodBg, uiPalette.GoodEdge
-		} else if tel.TLSStatus.DowngradeApproved {
-			pqcLabel = fmt.Sprintf("NO PQC (%s • %s)", tel.TLSStatus.VersionName, tel.TLSStatus.CurveName)
-			pqcFg, pqcBg = uiPalette.Warn, uiPalette.WarnBg
-		} else {
-			pqcLabel = fmt.Sprintf("UNVERIFIED (%s)", tel.TLSStatus.VersionName)
-			pqcFg, pqcBg = uiPalette.Danger, uiPalette.DangerBg
-		}
+	if st := tel.TLSStatus; st.CurveName != "" {
+		pqcLabel = fmt.Sprintf("%s • %s", st.VersionName, st.CurveName)
+		pqcFg, pqcBg, pqcEdge = uiPalette.Good, uiPalette.GoodBg, uiPalette.GoodEdge
 	}
 
 	tpsText := "— TPS"
@@ -3885,18 +3796,28 @@ func (a *App) requestPreview(key any, load func() decodedPreview) *cachedPreview
 	a.previews.add(p)
 	go func() {
 		a.decodeSlots <- struct{}{}
-		res := load()
+		res := loadPreview(load)
 		<-a.decodeSlots
 		a.postUI(func() { a.previews.complete(p, res) }, true)
 	}()
 	return p
 }
 
-// decodePreviewImage decodes PNG, JPEG, GIF, or WebP bytes into an RGBA
-// preview. Dimensions are checked before any pixels are allocated
-// (decompression-bomb guard), and images whose long side exceeds maxSide are
-// downscaled with a Catmull-Rom filter. It is CPU-heavy and must not run on
-// the UI goroutine.
+// loadPreview runs load, turning a panic into a failed preview: a malformed
+// image that trips up a decoder must not take the whole app down.
+func loadPreview(load func() decodedPreview) (res decodedPreview) {
+	defer func() {
+		if r := recover(); r != nil {
+			res = decodedPreview{err: fmt.Errorf("the image could not be decoded: %v", r)}
+		}
+	}()
+	return load()
+}
+
+// decodePreviewImage decodes PNG or JPEG bytes into an RGBA preview. Dimensions
+// are checked before any pixels are allocated (decompression-bomb guard), and
+// images whose long side exceeds maxSide are downscaled with a Catmull-Rom
+// filter. It is CPU-heavy and must not run on the UI goroutine.
 func decodePreviewImage(raw []byte, maxSide int) decodedPreview {
 	cfg, format, err := image.DecodeConfig(bytes.NewReader(raw))
 	if err != nil {
@@ -3904,7 +3825,7 @@ func decodePreviewImage(raw []byte, maxSide int) decodedPreview {
 	}
 	src := image.Pt(cfg.Width, cfg.Height)
 	switch format {
-	case "png", "jpeg", "gif", "webp":
+	case "png", "jpeg":
 	default:
 		return decodedPreview{srcSize: src, err: fmt.Errorf("unsupported image format %q", format)}
 	}
@@ -3961,10 +3882,10 @@ var errHarnessImage = errors.New("images inside the protected ~/.ace_harness dir
 // rechecked at most every localImageRecheckInterval) so a broken image is
 // not reread on every frame.
 //
-// Any local regular file of at most 20 MB in PNG, JPEG, GIF, or WebP format
-// may be shown, except files inside (or hard-linked from) the protected
-// ~/.ace_harness directory. Other URL schemes and network paths (starting
-// with "//", or UNC, device, and NT-namespace paths on Windows) are rejected.
+// Any local PNG or JPEG file of at most 20 MB may be shown, except files inside
+// (or hard-linked from) the protected ~/.ace_harness directory. Other URL
+// schemes and network paths (starting with "//", or UNC, device, and
+// NT-namespace paths on Windows) are rejected.
 func (a *App) markdownLocalImage(dest string) (imgOp paint.ImageOp, size image.Point, ready, failed bool, errMsg string) {
 	ref := a.localImages[dest]
 	if ref == nil {
@@ -4506,13 +4427,29 @@ func formatDur(d time.Duration) string {
 	return fmt.Sprintf("%dh%02dm", hrs, mins%60)
 }
 
+// truncateRunes returns s on one line, with each run of white space as one
+// space, cut after max runes. It reads only as much of s as it returns, so it
+// can run on every frame.
 func truncateRunes(s string, max int) string {
-	s = strings.Join(strings.Fields(s), " ")
-	r := []rune(s)
-	if len(r) <= max {
-		return s
+	var b strings.Builder
+	n, space := 0, false
+	for _, r := range s {
+		if unicode.IsSpace(r) {
+			space = n > 0
+			continue
+		}
+		if space && n < max {
+			b.WriteByte(' ')
+			n++
+		}
+		space = false
+		if n >= max {
+			return b.String() + "..."
+		}
+		b.WriteRune(r)
+		n++
 	}
-	return string(r[:max]) + "..."
+	return b.String()
 }
 
 // reasoningAnchor returns up to reasoningAnchorBytes of the leading

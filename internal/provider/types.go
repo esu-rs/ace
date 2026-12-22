@@ -146,6 +146,5 @@ func (e *APIError) Error() string {
 type Client interface {
 	StreamResponse(ctx context.Context, req Request) (<-chan StreamEvent, error)
 	ProbeInputTokens(ctx context.Context, req Request) (Usage, error)
-	SetTLSDowngradePolicy(policy TLSDowngradePolicy)
 	LastTLSStatus() TLSStatus
 }

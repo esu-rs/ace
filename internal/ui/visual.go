@@ -40,6 +40,7 @@ type panelRuntime struct {
 	editors     map[string]*widget.Editor
 	editorBinds map[string]string
 	graphs      map[string]*graphCamera
+	rows        map[string]*nodeRows
 
 	// editorSynced records, per editor, the text it last exchanged with its
 	// bound state key. An editor whose text differs from it holds an edit
@@ -62,6 +63,39 @@ type panelRuntime struct {
 	envErr      error
 	envState    map[string]any
 	envComputed map[string]string
+	envGen      int // counts the evaluations
+}
+
+// nodeRows holds the measured rows of a table or diff node, and what they were
+// measured from.
+type nodeRows struct {
+	cache     rowCache
+	columns   []string
+	rows      [][]string
+	lines     []string
+	templated bool // a cell holds a {{placeholder}}, so the rows depend on the environment
+	envGen    int
+}
+
+// nodeRowCache returns the row cache of the table or diff node at path, emptied
+// if the node, or an environment its cells refer to, changed.
+func (r *panelRuntime) nodeRowCache(path string, node hitl.UINode) *rowCache {
+	nr, ok := r.rows[path]
+	if !ok || !slices.Equal(nr.columns, node.Columns) || !slices.Equal(nr.lines, node.DiffLines) ||
+		!slices.EqualFunc(nr.rows, node.Rows, slices.Equal[[]string]) {
+		nr = &nodeRows{columns: node.Columns, rows: node.Rows, lines: node.DiffLines, envGen: r.envGen}
+		nr.templated = slices.ContainsFunc(node.Rows, func(row []string) bool {
+			return slices.ContainsFunc(row, func(cell string) bool { return strings.Contains(cell, "{{") })
+		})
+		r.rows[path] = nr
+	}
+	if nr.envGen != r.envGen {
+		nr.envGen = r.envGen
+		if nr.templated {
+			nr.cache = rowCache{}
+		}
+	}
+	return &nr.cache
 }
 
 func cloneSingleValue(v any) any {
@@ -99,6 +133,7 @@ func newPanelRuntime(initial map[string]any, computed map[string]string) *panelR
 		editors:     make(map[string]*widget.Editor),
 		editorBinds: make(map[string]string),
 		graphs:      make(map[string]*graphCamera),
+		rows:        make(map[string]*nodeRows),
 
 		editorSynced: make(map[string]string),
 	}
@@ -113,6 +148,7 @@ func (r *panelRuntime) computedEnv(computed map[string]string) (map[string]any, 
 		return r.env, r.envErr
 	}
 	r.env, r.envErr = hitl.EvalComputed(r.state, computed)
+	r.envGen++
 	r.envState = hitl.CloneAnyMap(r.state)
 	r.envComputed = cloneStringMap(computed)
 	return r.env, r.envErr
@@ -530,31 +566,27 @@ func (a *App) layoutUINode(gtx layout.Context, rt *panelRuntime, env map[string]
 		})
 
 	case "table":
-		return a.layoutTableNode(gtx, env, node)
+		return a.layoutTableNode(gtx, rt.nodeRowCache(path, node), env, node)
 
 	case "diff":
 		return fillRoundedCard(gtx, uiPalette.Bg, uiPalette.Border, unit.Dp(6), unit.Dp(8), func(gtx layout.Context) layout.Dimensions {
-			children := make([]layout.FlexChild, 0, len(node.DiffLines))
-			for _, ln := range node.DiffLines {
-				line := ln
-				children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					lbl := material.Caption(a.th, line)
-					lbl.Font.Typeface = fonts.MonoTypeface
-					lbl.TextSize = unit.Sp(13)
-					switch {
-					case strings.HasPrefix(line, "+"):
-						lbl.Color = uiPalette.Good
-					case strings.HasPrefix(line, "-"):
-						lbl.Color = uiPalette.Danger
-					case strings.HasPrefix(line, "@@"):
-						lbl.Color = uiPalette.Accent
-					default:
-						lbl.Color = uiPalette.TextMuted
-					}
-					return lbl.Layout(gtx)
-				}))
-			}
-			return layout.Flex{Axis: layout.Vertical}.Layout(gtx, children...)
+			return a.layoutRows(gtx, rt.nodeRowCache(path, node), len(node.DiffLines), 0, nil, func(gtx layout.Context, i int) layout.Dimensions {
+				line := node.DiffLines[i]
+				lbl := material.Caption(a.th, line)
+				lbl.Font.Typeface = fonts.MonoTypeface
+				lbl.TextSize = unit.Sp(13)
+				switch {
+				case strings.HasPrefix(line, "+"):
+					lbl.Color = uiPalette.Good
+				case strings.HasPrefix(line, "-"):
+					lbl.Color = uiPalette.Danger
+				case strings.HasPrefix(line, "@@"):
+					lbl.Color = uiPalette.Accent
+				default:
+					lbl.Color = uiPalette.TextMuted
+				}
+				return lbl.Layout(gtx)
+			})
 		})
 
 	case "slider":
@@ -616,7 +648,8 @@ func tableGrid(columns []string, rows [][]string) (int, [][]string) {
 	return numCols, padded
 }
 
-func (a *App) layoutTableNode(gtx layout.Context, env map[string]any, node hitl.UINode) layout.Dimensions {
+// layoutTableNode lays out a table node, whose measured rows rc holds.
+func (a *App) layoutTableNode(gtx layout.Context, rc *rowCache, env map[string]any, node hitl.UINode) layout.Dimensions {
 	numCols, gridRows := tableGrid(node.Columns, node.Rows)
 	if numCols == 0 {
 		return layout.Dimensions{}
@@ -640,21 +673,19 @@ func (a *App) layoutTableNode(gtx layout.Context, env map[string]any, node hitl.
 		}))
 		rows = append(rows, layout.Rigid(drawDividerH))
 	}
-	for rIdx, row := range gridRows {
-		r := row
-		alt := rIdx%2 == 1
-		rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+	rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+		return a.layoutRows(gtx, rc, len(gridRows), 0, nil, func(gtx layout.Context, rIdx int) layout.Dimensions {
+			r := gridRows[rIdx]
 			return layout.Stack{}.Layout(gtx,
 				layout.Expanded(func(gtx layout.Context) layout.Dimensions {
-					if alt {
+					if rIdx%2 == 1 {
 						fillRect(gtx, gtx.Constraints.Min, uiPalette.CardAlt)
 					}
 					return layout.Dimensions{Size: gtx.Constraints.Min}
 				}),
 				layout.Stacked(func(gtx layout.Context) layout.Dimensions {
 					cols := make([]layout.FlexChild, len(r))
-					for i, cell := range r {
-						c := cell
+					for i, c := range r {
 						cols[i] = layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 							lbl := material.Caption(a.th, hitl.InterpolateTemplate(c, env))
 							lbl.Color = uiPalette.Text
@@ -664,8 +695,8 @@ func (a *App) layoutTableNode(gtx layout.Context, env map[string]any, node hitl.
 					return layout.Flex{Axis: layout.Horizontal}.Layout(gtx, cols...)
 				}),
 			)
-		}))
-	}
+		})
+	}))
 	return fillRoundedCard(gtx, uiPalette.Bg, uiPalette.Border, unit.Dp(6), unit.Dp(4), func(gtx layout.Context) layout.Dimensions {
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx, rows...)
 	})

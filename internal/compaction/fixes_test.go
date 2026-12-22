@@ -341,7 +341,6 @@ func (p *noCompletedCompactionProvider) StreamResponse(context.Context, provider
 func (p *noCompletedCompactionProvider) ProbeInputTokens(context.Context, provider.Request) (provider.Usage, error) {
 	return provider.Usage{InputTokens: 1000}, nil
 }
-func (p *noCompletedCompactionProvider) SetTLSDowngradePolicy(provider.TLSDowngradePolicy) {}
 func (p *noCompletedCompactionProvider) LastTLSStatus() provider.TLSStatus {
 	return provider.TLSStatus{}
 }

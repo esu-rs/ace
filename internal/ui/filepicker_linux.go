@@ -47,7 +47,7 @@ func (p *filePickerOS) chooseFile(ctx context.Context, extensions ...string) (st
 		options["filters"] = v
 	}
 
-	resp, err := callPortalRequest(ctx, conn, "org.freedesktop.portal.FileChooser.OpenFile", options, parentWindow, "Attach File")
+	resp, err := callPortalRequest(ctx, conn, "org.freedesktop.portal.FileChooser.OpenFile", options, parentWindow, "Attach Image")
 	if err != nil {
 		if ctx.Err() != nil {
 			return "", errFilePickerCanceled
@@ -105,8 +105,7 @@ func buildPortalFilter(extensions []string) (dbus.Variant, bool) {
 		return dbus.Variant{}, false
 	}
 	filters := []portalFilter{
-		{Label: "Supported Attachments", Rules: rules},
-		{Label: "All Files", Rules: []portalRule{{Kind: 0, Name: "*"}}},
+		{Label: "PNG and JPEG images", Rules: rules},
 	}
 	return dbus.MakeVariantWithSignature(filters, dbus.ParseSignatureMust("a(sa(us))")), true
 }

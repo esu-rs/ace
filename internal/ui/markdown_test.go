@@ -688,8 +688,36 @@ func TestPrepareRichSpansLinkDestinations(t *testing.T) {
 			muted = append(muted, sp.Text)
 		}
 	}
-	if want := []string{" (ftp://example.com)"}; !slices.Equal(muted, want) {
+	if want := []string{" (example.com)", " (ftp://example.com)"}; !slices.Equal(muted, want) {
 		t.Fatalf("with OpenLink, muted destinations = %q, want %q", muted, want)
+	}
+}
+
+// A clickable link says where it leads whenever its label does not.
+func TestLinkTarget(t *testing.T) {
+	for _, tc := range []struct{ dest, label, want string }{
+		{"https://docs.example.com/a?b#c", "the docs", "docs.example.com"},
+		{"https://evil.example/x", "https://github.com/x", "evil.example"},
+		{"https://evil.example/x", "github.com", "evil.example"},
+		{"https://github.com@evil.example/", "GitHub", "evil.example"},
+		{"https://evil.example/", "https://github.com@evil.example/login", "evil.example"},
+		{"https://github.com@evil.example/", "https://github.com@evil.example/", "evil.example"},
+		{"https://localhost:8080/", "app", "localhost:8080"},
+		{"mailto:a@b.co", "write to us", "a@b.co"},
+		// The host's first i is Cyrillic.
+		{"https://g\u0456thub.com/x", "https://g\u0456thub.com/x", `g\u0456thub.com`},
+		{"https://bad host/", "x", "https://bad host/"},
+
+		{"https://example.com/a", "https://example.com/a", ""},
+		{"https://example.com/a", "example.com", ""},
+		{"https://example.com/a/b", "Example.com/a", ""},
+		{"https://example.com/a", "http://example.com", ""},
+		{"mailto:a@b.co", "a@b.co", ""},
+		{"mailto:a@b.co", "mailto:a@b.co", ""},
+	} {
+		if got := linkTarget(tc.dest, tc.label); got != tc.want {
+			t.Errorf("linkTarget(%q, %q) = %q, want %q", tc.dest, tc.label, got, tc.want)
+		}
 	}
 }
 

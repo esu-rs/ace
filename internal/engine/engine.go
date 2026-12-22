@@ -1,27 +1,21 @@
 package engine
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"image"
-	_ "image/gif"  // registers GIF for DetectImage
-	_ "image/jpeg" // registers JPEG for DetectImage
-	_ "image/png"  // registers PNG for DetectImage
 	"io"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
-
-	_ "golang.org/x/image/webp" // registers WebP for DetectImage
 
 	"github.com/esu-rs/ace/internal/compaction"
 	"github.com/esu-rs/ace/internal/config"
@@ -39,7 +33,11 @@ const (
 	subscriberSoftQueueCap     = 128
 	subscriberHardQueueCap     = 512
 	maxReviewerTranscriptBytes = 256_000
-	reviewerTrimBlockSize      = 64
+	// reviewerTrimStep is the step in which what is left out of an over-long
+	// reviewer transcript grows, in bytes.
+	reviewerTrimStep = 32_000
+	// reviewerNoteBytes is room for the note on what was left out.
+	reviewerNoteBytes = 300
 	// RollingTPSWindowTokens bounds the rolling main-model output TPS window to
 	// the most recent 1,000 generated tokens (with proportional trimming on the
 	// oldest sample so single bursts > 1,000 tokens preserve their exact rate).
@@ -184,11 +182,6 @@ type decisionReply struct {
 	Note          string
 }
 
-type tlsReply struct {
-	Approve    bool
-	AllowTLS12 bool
-}
-
 type clarifyBookmark struct {
 	TurnID       int
 	StepID       string
@@ -203,6 +196,9 @@ type Engine struct {
 	systemPrompt string
 	tools        []provider.ToolDefinition
 	serverTools  []provider.ServerTool
+	// acceptsImages reports whether the main model accepts images. The first
+	// call can take a few seconds.
+	acceptsImages func() bool
 
 	emitMu sync.Mutex // serializes snapshot/telemetry publication order across goroutines
 
@@ -223,9 +219,6 @@ type Engine struct {
 	approvalCh      chan approvalReply
 	pendingDecision *hitl.DecisionCard
 	decisionCh      chan decisionReply
-	pendingTLS      *TLSDowngradePrompt
-	tlsCh           chan tlsReply
-	tlsPolicy       provider.TLSDowngradePolicy
 	lastClarify     *clarifyBookmark
 
 	// Wall-clock accounting excluding human-blocked intervals.
@@ -332,6 +325,7 @@ func New(cfg Config) (*Engine, error) {
 			Phase:                "idle",
 		},
 	}
+	e.acceptsImages = sync.OnceValue(e.lookUpImageSupport)
 
 	meta, _ := json.Marshal(map[string]any{
 		"main_model":      cfg.MainModel,
@@ -507,7 +501,7 @@ func (e *Engine) closeSubscribers() {
 }
 
 // Snapshot returns deep copies of the current board and telemetry.
-func (e *Engine) Snapshot() (*hitl.Board, Telemetry, *ApprovalPrompt, *hitl.DecisionCard, *TLSDowngradePrompt) {
+func (e *Engine) Snapshot() (*hitl.Board, Telemetry, *ApprovalPrompt, *hitl.DecisionCard) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
@@ -524,12 +518,7 @@ func (e *Engine) Snapshot() (*hitl.Board, Telemetry, *ApprovalPrompt, *hitl.Deci
 		cp := hitl.CloneDecisionCard(*e.pendingDecision)
 		dec = &cp
 	}
-	var tlsP *TLSDowngradePrompt
-	if e.pendingTLS != nil {
-		cp := *e.pendingTLS
-		tlsP = &cp
-	}
-	return boardCopy, tel, app, dec, tlsP
+	return boardCopy, tel, app, dec
 }
 
 // Telemetry returns a lightweight snapshot of live operational metrics
@@ -643,11 +632,13 @@ func (e *Engine) launchReservedTurn(ctx context.Context, cancel context.CancelFu
 	return nil
 }
 
-// ResolveApproval answers a pending reviewer ask_human escalation.
-func (e *Engine) ResolveApproval(callID string, allow bool, feedback string) {
+// ResolveApproval answers a pending reviewer ask_human escalation. callSeq is
+// the prompt's CallSeq; unlike call IDs, which a provider can reuse, it
+// identifies one call, so a late answer never reaches a later prompt.
+func (e *Engine) ResolveApproval(callSeq int64, allow bool, feedback string) {
 	e.mu.Lock()
 	ch := e.approvalCh
-	if e.pendingApproval == nil || (callID != "" && e.pendingApproval.CallID != callID) || ch == nil {
+	if e.pendingApproval == nil || e.pendingApproval.CallSeq != callSeq || ch == nil {
 		e.mu.Unlock()
 		return
 	}
@@ -659,12 +650,13 @@ func (e *Engine) ResolveApproval(callID string, allow bool, feedback string) {
 	}
 }
 
-// SubmitDecision commits the human's decision for a blocking decision_prompt.
-func (e *Engine) SubmitDecision(callID string, answers map[string]any, note string) {
+// SubmitDecision commits the human's decision for the blocking decision_prompt
+// whose card has callSeq as its CallSeq.
+func (e *Engine) SubmitDecision(callSeq int64, answers map[string]any, note string) {
 	clonedAnswers := hitl.CloneAnyMap(answers)
 	e.mu.Lock()
 	ch := e.decisionCh
-	if e.pendingDecision == nil || (callID != "" && e.pendingDecision.CallID != callID) || ch == nil {
+	if e.pendingDecision == nil || e.pendingDecision.CallSeq != callSeq || ch == nil {
 		e.mu.Unlock()
 		return
 	}
@@ -676,9 +668,9 @@ func (e *Engine) SubmitDecision(callID string, answers map[string]any, note stri
 	}
 }
 
-// AskDecisionClarification sends a pre-decision clarifying question without
-// committing a final decision.
-func (e *Engine) AskDecisionClarification(callID string, question string, draftAnswers map[string]any) {
+// AskDecisionClarification sends a clarifying question about the decision_prompt
+// whose card has callSeq as its CallSeq, without committing a decision.
+func (e *Engine) AskDecisionClarification(callSeq int64, question string, draftAnswers map[string]any) {
 	question = strings.TrimSpace(question)
 	if question == "" {
 		return
@@ -686,7 +678,7 @@ func (e *Engine) AskDecisionClarification(callID string, question string, draftA
 	clonedDraft := hitl.CloneAnyMap(draftAnswers)
 	e.mu.Lock()
 	ch := e.decisionCh
-	if e.pendingDecision == nil || (callID != "" && e.pendingDecision.CallID != callID) || ch == nil {
+	if e.pendingDecision == nil || e.pendingDecision.CallSeq != callSeq || ch == nil {
 		e.mu.Unlock()
 		return
 	}
@@ -694,22 +686,6 @@ func (e *Engine) AskDecisionClarification(callID string, question string, draftA
 
 	select {
 	case ch <- decisionReply{Clarification: true, Question: question, Answers: clonedDraft}:
-	default:
-	}
-}
-
-// ResolveTLSDowngrade answers a TLS 1.3 / PQC downgrade confirmation prompt.
-func (e *Engine) ResolveTLSDowngrade(approve bool, allowTLS12 bool) {
-	e.mu.Lock()
-	ch := e.tlsCh
-	if e.pendingTLS == nil || ch == nil {
-		e.mu.Unlock()
-		return
-	}
-	e.mu.Unlock()
-
-	select {
-	case ch <- tlsReply{Approve: approve, AllowTLS12: allowTLS12}:
 	default:
 	}
 }
@@ -747,7 +723,7 @@ func (e *Engine) RequestManualCompact(focusHint string) error {
 			e.finishTurnState(ctx, opManualCompact, canceled, hadErr)
 		}()
 
-		out, err := e.runCompactionWithTLS(ctx, compaction.Options{
+		out, err := e.runCompaction(ctx, compaction.Options{
 			Model:        e.cfg.MainModel,
 			Effort:       e.cfg.MainEffort,
 			SystemPrompt: e.systemPrompt,
@@ -931,6 +907,9 @@ func (e *Engine) runTurn(ctx context.Context, turnID int) {
 	// contextRetried is set after compacting because the provider rejected a
 	// request as too long; a second rejection in a row ends the turn.
 	contextRetried := false
+	// emptyRetried is set after asking again because the model returned
+	// nothing; a second empty reply in a row ends the turn.
+	emptyRetried := false
 
 	for {
 		if ctx.Err() != nil {
@@ -947,24 +926,15 @@ func (e *Engine) runTurn(ctx context.Context, turnID int) {
 		if needCompact && upperBound {
 			// After server tools ran, curIn adds up every inner step of the
 			// response; measure the context itself before compacting it. If the
-			// probe fails for a non-fatal reason, compact on the upper bound,
-			// reporting the size as unknown.
-			exact, ok, fatalErr := e.measureActiveContext(ctx)
-			switch {
-			case fatalErr != nil:
-				if ctx.Err() != nil {
-					canceled = true
-					return
-				}
-				hadErr = true
-				e.recordError(turnID, e.activeStepID(), fatalErr)
+			// probe fails, compact on the upper bound, reporting the size as
+			// unknown.
+			exact, ok := e.measureActiveContext(ctx)
+			if ctx.Err() != nil {
+				canceled = true
 				return
-			case ok:
-				curIn = exact
-				needCompact = exact >= compaction.AutoCompactThreshold
-			default:
-				curIn = 0
 			}
+			curIn = exact
+			needCompact = !ok || exact >= compaction.AutoCompactThreshold
 		}
 		if needCompact {
 			if err := e.compactInTurn(ctx, turnID, curIn, "Auto-compacted"); err != nil {
@@ -978,7 +948,7 @@ func (e *Engine) runTurn(ctx context.Context, turnID int) {
 			}
 		}
 
-		items, serverCardRefs, stepErr := e.streamModelStepWithTLS(ctx, turnID)
+		step, stepErr := e.streamModelStep(ctx, turnID)
 		if stepErr != nil {
 			if ctx.Err() != nil {
 				canceled = true
@@ -998,6 +968,9 @@ func (e *Engine) runTurn(ctx context.Context, turnID int) {
 				}
 				continue
 			}
+			if provider.IsRequestRejectedError(stepErr) && !provider.IsContextLengthError(stepErr) && e.contextHasImage() {
+				stepErr = fmt.Errorf("%w. An image in the context may be the cause; if so, press Compact, which takes out what the provider rejects, and send your message again", stepErr)
+			}
 			hadErr = true
 			e.recordError(turnID, e.activeStepID(), stepErr)
 			return
@@ -1009,7 +982,7 @@ func (e *Engine) runTurn(ctx context.Context, turnID int) {
 		// log never holds an unanswered call.
 		var calls []pendingCall
 		var responseText []string
-		for idx, it := range items {
+		for idx, it := range step.items {
 			rec, err := e.cfg.Store.AppendItem(turnID, e.activeStepID(), it)
 			if err != nil {
 				if len(calls) > 0 {
@@ -1029,7 +1002,7 @@ func (e *Engine) runTurn(ctx context.Context, turnID int) {
 			case session.KindToolCall:
 				calls = append(calls, pendingCall{item: it, seq: rec.Seq})
 			case session.KindServerTool:
-				if ref, ok := serverCardRefs[idx]; ok {
+				if ref, ok := step.serverCards[idx]; ok {
 					e.assignServerToolCallSeq(ref, rec.Seq)
 				}
 			}
@@ -1037,7 +1010,16 @@ func (e *Engine) runTurn(ctx context.Context, turnID int) {
 
 		if len(calls) == 0 {
 			if e.drainSteering(turnID) {
+				emptyRetried = false
 				continue
+			}
+			if len(responseText) == 0 && !step.cutOff && !e.turnHasFinishedSummary(turnID) {
+				if !emptyRetried {
+					emptyRetried = true
+					e.appendNotice(turnID, "The model returned an empty reply; asking it once more.")
+					continue
+				}
+				e.appendNotice(turnID, "The model returned an empty reply again, so this turn ends without an answer. Send a message to continue.")
 			}
 			e.mu.Lock()
 			// Steering that arrived after the drain above starts another step
@@ -1065,6 +1047,8 @@ func (e *Engine) runTurn(ctx context.Context, turnID int) {
 			e.emit(Event{Kind: EventTurnFinished, TurnID: turnID, StepID: hitl.FinishedStepID})
 			return
 		}
+
+		emptyRetried = false
 
 		// Run the calls one at a time, in order. Every persisted call gets a
 		// paired result, including on cancel, a stopped batch, or a write
@@ -1114,11 +1098,19 @@ func (e *Engine) runTurn(ctx context.Context, turnID int) {
 	}
 }
 
+// contextHasImage reports whether the active context holds an image.
+func (e *Engine) contextHasImage() bool {
+	isImage := func(p session.ContentPart) bool { return p.Kind == session.PartImage }
+	return slices.ContainsFunc(e.cfg.Store.ActiveContext(""), func(it session.Item) bool {
+		return slices.ContainsFunc(it.Parts, isImage) || slices.ContainsFunc(it.Attachments, isImage)
+	})
+}
+
 // compactInTurn runs automatic compaction during a turn. curIn is the last
 // measured input size, or 0 when it is unknown.
 func (e *Engine) compactInTurn(ctx context.Context, turnID int, curIn int, label string) error {
 	e.setPhase("compacting")
-	out, err := e.runCompactionWithTLS(ctx, compaction.Options{
+	out, err := e.runCompaction(ctx, compaction.Options{
 		Model:        e.cfg.MainModel,
 		Effort:       e.cfg.MainEffort,
 		SystemPrompt: e.systemPrompt,
@@ -1160,332 +1152,334 @@ type serverCardRef struct {
 	order int
 }
 
-func (e *Engine) streamModelStepWithTLS(ctx context.Context, turnID int) ([]session.Item, map[int]serverCardRef, error) {
-	for {
-		// Set on every attempt: a TLS approval gate in the previous attempt
-		// leaves its own phase behind.
-		e.setPhase("thinking")
-		req := provider.Request{
-			Model:                     e.cfg.MainModel,
-			Effort:                    e.cfg.MainEffort,
-			Input:                     e.cfg.Store.ActiveContext(e.systemPrompt),
-			Tools:                     e.tools,
-			ServerTools:               e.serverTools,
-			IncludeEncryptedReasoning: true,
-		}
-		t0 := time.Now()
-		ch, err := e.cfg.Client.StreamResponse(ctx, req)
-		if err != nil {
-			var tlsErr *provider.TLSDowngradeError
-			if errors.As(err, &tlsErr) {
-				if e.awaitTLSApproval(ctx, tlsErr) {
-					continue
-				}
-				return nil, nil, tlsErr
-			}
-			return nil, nil, err
-		}
+// modelStep is one finished model response.
+type modelStep struct {
+	items []session.Item
+	// serverCards maps the index of each KindServerTool item in items to its
+	// board card.
+	serverCards map[int]serverCardRef
+	cutOff      bool // the response ended early; a notice already says so
+}
 
-		// genStart is the arrival of the first streamed delta, so throughput
-		// excludes time to first token and retry backoff.
-		var genStart time.Time
-		markGenerating := func(n int) {
-			e.mu.Lock()
-			if genStart.IsZero() {
-				genStart = time.Now()
-				e.inFlightStart = genStart
-			}
-			e.inFlightBytes += n
-			e.mu.Unlock()
-		}
+// turnHasFinishedSummary reports whether the model already wrote turnID's
+// Finished summary, after which it may end the turn without another message.
+func (e *Engine) turnHasFinishedSummary(turnID int) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	fin := e.board.Step(turnID, hitl.FinishedStepID)
+	return fin != nil && fin.FinishedSummary != ""
+}
+
+func (e *Engine) streamModelStep(ctx context.Context, turnID int) (modelStep, error) {
+	e.setPhase("thinking")
+	req := provider.Request{
+		Model:                     e.cfg.MainModel,
+		Effort:                    e.cfg.MainEffort,
+		Input:                     e.cfg.Store.ActiveContext(e.systemPrompt),
+		Tools:                     e.tools,
+		ServerTools:               e.serverTools,
+		IncludeEncryptedReasoning: true,
+	}
+	t0 := time.Now()
+	ch, err := e.cfg.Client.StreamResponse(ctx, req)
+	if err != nil {
+		return modelStep{}, err
+	}
+
+	// genStart is the arrival of the first streamed delta, so throughput
+	// excludes time to first token and retry backoff.
+	var genStart time.Time
+	markGenerating := func(n int) {
 		e.mu.Lock()
-		e.inFlightActive = true
-		e.inFlightBytes = 0
+		if genStart.IsZero() {
+			genStart = time.Now()
+			e.inFlightStart = genStart
+		}
+		e.inFlightBytes += n
 		e.mu.Unlock()
+	}
+	e.mu.Lock()
+	e.inFlightActive = true
+	e.inFlightBytes = 0
+	e.mu.Unlock()
 
-		type reasonRef struct {
-			step  *hitl.StepSnapshot
-			index int
+	type reasonRef struct {
+		step  *hitl.StepSnapshot
+		index int
+	}
+	var (
+		items     []session.Item
+		streamErr error
+		stepUsage *provider.Usage
+		cutOff    bool
+		// ranServerTools is set once the response runs a server tool; its
+		// input_tokens then add up the input of every inner step.
+		ranServerTools bool
+		// inFlightServerCards tracks running server-tool cards started in
+		// this response (keyed by item ID), and serverCardByItem maps each
+		// finished KindServerTool index in items to its board card so
+		// CallSeq can be recorded after persistence.
+		inFlightServerCards = make(map[string]serverCardRef)
+		serverCardByItem    = make(map[int]serverCardRef)
+		// Board narrations being streamed into; the step is recorded too,
+		// so an index is never applied to a different step. Each builder
+		// holds its narration's text, so a delta is appended in amortized
+		// constant time instead of copying the whole text. pendingReasons
+		// queues unfinalized reasoning traces in FIFO order so deferred
+		// KindReasoning items emitted at response.completed match each
+		// trace in order.
+		textStep       *hitl.StepSnapshot
+		textIndex      = -1
+		textBuf        strings.Builder
+		pendingReasons []reasonRef
+		reasonBuf      strings.Builder
+	)
+	activeReasonLocked := func() (reasonRef, bool) {
+		if len(pendingReasons) == 0 {
+			return reasonRef{}, false
 		}
-		var (
-			items     []session.Item
-			streamErr error
-			stepUsage *provider.Usage
-			// ranServerTools is set once the response runs a server tool; its
-			// input_tokens then add up the input of every inner step.
-			ranServerTools bool
-			// inFlightServerCards tracks running server-tool cards started in
-			// this response (keyed by item ID), and serverCardByItem maps each
-			// finished KindServerTool index in items to its board card so
-			// CallSeq can be recorded after persistence.
-			inFlightServerCards = make(map[string]serverCardRef)
-			serverCardByItem    = make(map[int]serverCardRef)
-			// Board narrations being streamed into; the step is recorded too,
-			// so an index is never applied to a different step. Each builder
-			// holds its narration's text, so a delta is appended in amortized
-			// constant time instead of copying the whole text. pendingReasons
-			// queues unfinalized reasoning traces in FIFO order so deferred
-			// KindReasoning items emitted at response.completed match each
-			// trace in order.
-			textStep       *hitl.StepSnapshot
-			textIndex      = -1
-			textBuf        strings.Builder
-			pendingReasons []reasonRef
-			reasonBuf      strings.Builder
-		)
-		activeReasonLocked := func() (reasonRef, bool) {
-			if len(pendingReasons) == 0 {
-				return reasonRef{}, false
-			}
-			r := pendingReasons[len(pendingReasons)-1]
-			if r.step == nil || r.index < 0 || r.index >= len(r.step.Narrations) || !r.step.Narrations[r.index].Streaming {
-				return reasonRef{}, false
-			}
-			return r, true
+		r := pendingReasons[len(pendingReasons)-1]
+		if r.step == nil || r.index < 0 || r.index >= len(r.step.Narrations) || !r.step.Narrations[r.index].Streaming {
+			return reasonRef{}, false
 		}
-		// endReasoningLocked marks the trace being streamed into as complete
-		// and reports whether it was still marked streaming.
-		endReasoningLocked := func() bool {
-			r, ok := activeReasonLocked()
-			if !ok {
-				return false
-			}
-			r.step.Narrations[r.index].Streaming = false
-			return true
+		return r, true
+	}
+	// endReasoningLocked marks the trace being streamed into as complete
+	// and reports whether it was still marked streaming.
+	endReasoningLocked := func() bool {
+		r, ok := activeReasonLocked()
+		if !ok {
+			return false
 		}
-		for ev := range ch {
-			switch ev.Type {
-			case provider.EventReasoningDelta:
-				markGenerating(len(ev.Delta))
-				e.mu.Lock()
-				if st := e.board.ActiveStep(); st != nil {
-					r, ok := activeReasonLocked()
-					if !ok || r.step != st {
-						endReasoningLocked()
-						reasonBuf.Reset()
-						idx := st.AppendNarration(hitl.NarrationEntry{Kind: "reasoning", Streaming: true})
-						r = reasonRef{step: st, index: idx}
-						pendingReasons = append(pendingReasons, r)
-					}
-					reasonBuf.WriteString(ev.Delta)
-					st.Narrations[r.index].Text = reasonBuf.String()
+		r.step.Narrations[r.index].Streaming = false
+		return true
+	}
+	for ev := range ch {
+		switch ev.Type {
+		case provider.EventReasoningDelta:
+			markGenerating(len(ev.Delta))
+			e.mu.Lock()
+			if st := e.board.ActiveStep(); st != nil {
+				r, ok := activeReasonLocked()
+				if !ok || r.step != st {
+					endReasoningLocked()
+					reasonBuf.Reset()
+					idx := st.AppendNarration(hitl.NarrationEntry{Kind: "reasoning", Streaming: true})
+					r = reasonRef{step: st, index: idx}
+					pendingReasons = append(pendingReasons, r)
 				}
-				e.mu.Unlock()
-				e.emitBoardThrottled()
+				reasonBuf.WriteString(ev.Delta)
+				st.Narrations[r.index].Text = reasonBuf.String()
+			}
+			e.mu.Unlock()
+			e.emitBoardThrottled()
 
-			case provider.EventTextDelta:
+		case provider.EventTextDelta:
+			markGenerating(len(ev.Delta))
+			e.mu.Lock()
+			endReasoningLocked()
+			if st := e.board.ActiveStep(); st != nil {
+				if st != textStep || textIndex < 0 || textIndex >= len(st.Narrations) {
+					textStep = st
+					textBuf.Reset()
+					textIndex = st.AppendNarration(hitl.NarrationEntry{Kind: "narration"})
+				}
+				textBuf.WriteString(ev.Delta)
+				st.Narrations[textIndex].Text = textBuf.String()
+			}
+			e.mu.Unlock()
+			e.emitBoardThrottled()
+
+		case provider.EventToolCallDelta:
+			if ev.Delta != "" {
 				markGenerating(len(ev.Delta))
+			}
+			e.mu.Lock()
+			ended := endReasoningLocked()
+			e.mu.Unlock()
+			if ended {
+				e.emitBoardThrottled()
+			}
+
+		case provider.EventServerToolStarted:
+			if ev.Item != nil {
+				ranServerTools = true
 				e.mu.Lock()
 				endReasoningLocked()
-				if st := e.board.ActiveStep(); st != nil {
-					if st != textStep || textIndex < 0 || textIndex >= len(st.Narrations) {
-						textStep = st
-						textBuf.Reset()
-						textIndex = st.AppendNarration(hitl.NarrationEntry{Kind: "narration"})
+				e.mu.Unlock()
+				e.showServerToolCall(*ev.Item, false, inFlightServerCards)
+			}
+
+		case provider.EventItemDone:
+			if ev.Item == nil {
+				continue
+			}
+			itemIdx := len(items)
+			items = append(items, *ev.Item)
+			switch ev.Item.Kind {
+			case session.KindServerTool:
+				ranServerTools = true
+				e.mu.Lock()
+				endReasoningLocked()
+				e.mu.Unlock()
+				if ref, ok := e.showServerToolCall(*ev.Item, true, inFlightServerCards); ok {
+					serverCardByItem[itemIdx] = ref
+				}
+			case session.KindMessage:
+				e.mu.Lock()
+				endReasoningLocked()
+				if textIndex < 0 {
+					if txt := strings.TrimSpace(ev.Item.TextContent()); txt != "" {
+						if st := e.board.ActiveStep(); st != nil {
+							st.AppendNarration(hitl.NarrationEntry{Kind: "narration", Text: txt})
+						}
 					}
-					textBuf.WriteString(ev.Delta)
-					st.Narrations[textIndex].Text = textBuf.String()
 				}
 				e.mu.Unlock()
-				e.emitBoardThrottled()
-
-			case provider.EventToolCallDelta:
-				if ev.Delta != "" {
-					markGenerating(len(ev.Delta))
-				}
+				textStep, textIndex = nil, -1
+				e.emitBoard(false)
+			case session.KindToolCall:
 				e.mu.Lock()
 				ended := endReasoningLocked()
 				e.mu.Unlock()
 				if ended {
-					e.emitBoardThrottled()
-				}
-
-			case provider.EventServerToolStarted:
-				if ev.Item != nil {
-					ranServerTools = true
-					e.mu.Lock()
-					endReasoningLocked()
-					e.mu.Unlock()
-					e.showServerToolCall(*ev.Item, false, inFlightServerCards)
-				}
-
-			case provider.EventItemDone:
-				if ev.Item == nil {
-					continue
-				}
-				itemIdx := len(items)
-				items = append(items, *ev.Item)
-				switch ev.Item.Kind {
-				case session.KindServerTool:
-					ranServerTools = true
-					e.mu.Lock()
-					endReasoningLocked()
-					e.mu.Unlock()
-					if ref, ok := e.showServerToolCall(*ev.Item, true, inFlightServerCards); ok {
-						serverCardByItem[itemIdx] = ref
-					}
-				case session.KindMessage:
-					e.mu.Lock()
-					endReasoningLocked()
-					if textIndex < 0 {
-						if txt := strings.TrimSpace(ev.Item.TextContent()); txt != "" {
-							if st := e.board.ActiveStep(); st != nil {
-								st.AppendNarration(hitl.NarrationEntry{Kind: "narration", Text: txt})
-							}
-						}
-					}
-					e.mu.Unlock()
-					textStep, textIndex = nil, -1
 					e.emitBoard(false)
-				case session.KindToolCall:
-					e.mu.Lock()
+				}
+			case session.KindReasoning:
+				// The finished item is authoritative: streamed summary parts
+				// arrive without separators, so replace the streamed text.
+				// When the item has both a summary and raw reasoning text,
+				// both were streamed; keep the stream unless nothing arrived.
+				summary := strings.TrimSpace(strings.Join(ev.Item.Summary, "\n\n"))
+				rawText := strings.TrimSpace(ev.Item.ReasoningText)
+				e.mu.Lock()
+				if summary == "" && rawText == "" {
+					// An encrypted-only reasoning item carries no display
+					// text. Stop any live streaming indicator without
+					// consuming a pending slot, so an earlier silent
+					// reasoning item delivered at response.completed or
+					// response.incomplete cannot steal a later streamed
+					// trace's slot.
 					ended := endReasoningLocked()
 					e.mu.Unlock()
 					if ended {
 						e.emitBoard(false)
 					}
-				case session.KindReasoning:
-					// The finished item is authoritative: streamed summary parts
-					// arrive without separators, so replace the streamed text.
-					// When the item has both a summary and raw reasoning text,
-					// both were streamed; keep the stream unless nothing arrived.
-					summary := strings.TrimSpace(strings.Join(ev.Item.Summary, "\n\n"))
-					rawText := strings.TrimSpace(ev.Item.ReasoningText)
-					e.mu.Lock()
-					if summary == "" && rawText == "" {
-						// An encrypted-only reasoning item carries no display
-						// text. Stop any live streaming indicator without
-						// consuming a pending slot, so an earlier silent
-						// reasoning item delivered at response.completed or
-						// response.incomplete cannot steal a later streamed
-						// trace's slot.
-						ended := endReasoningLocked()
-						e.mu.Unlock()
-						if ended {
-							e.emitBoard(false)
-						}
-						break
+					break
+				}
+				var ref reasonRef
+				hasPending := len(pendingReasons) > 0
+				if hasPending {
+					ref = pendingReasons[0]
+					pendingReasons = pendingReasons[1:]
+				}
+				var final string
+				switch {
+				case rawText == "":
+					final = summary
+				case summary == "":
+					final = rawText
+				case !hasPending:
+					final = summary
+				}
+				changed := false
+				if hasPending && ref.step != nil && ref.index >= 0 && ref.index < len(ref.step.Narrations) &&
+					ref.step.Narrations[ref.index].Kind == "reasoning" {
+					if final != "" {
+						ref.step.Narrations[ref.index].Text = final
 					}
-					var ref reasonRef
-					hasPending := len(pendingReasons) > 0
-					if hasPending {
-						ref = pendingReasons[0]
-						pendingReasons = pendingReasons[1:]
-					}
-					var final string
-					switch {
-					case rawText == "":
-						final = summary
-					case summary == "":
-						final = rawText
-					case !hasPending:
-						final = summary
-					}
-					changed := false
-					if hasPending && ref.step != nil && ref.index >= 0 && ref.index < len(ref.step.Narrations) &&
-						ref.step.Narrations[ref.index].Kind == "reasoning" {
-						if final != "" {
-							ref.step.Narrations[ref.index].Text = final
-						}
-						ref.step.Narrations[ref.index].Streaming = false
+					ref.step.Narrations[ref.index].Streaming = false
+					changed = true
+				} else if final != "" {
+					if st := e.board.ActiveStep(); st != nil {
+						st.AppendNarration(hitl.NarrationEntry{Kind: "reasoning", Text: final})
 						changed = true
-					} else if final != "" {
-						if st := e.board.ActiveStep(); st != nil {
-							st.AppendNarration(hitl.NarrationEntry{Kind: "reasoning", Text: final})
-							changed = true
-						}
-					}
-					e.mu.Unlock()
-					if changed {
-						e.emitBoard(false)
 					}
 				}
-
-			case provider.EventRetrying:
-				// Retries happen only before anything was emitted; restart the
-				// throughput measurement for the next attempt.
-				e.mu.Lock()
-				genStart = time.Time{}
-				e.inFlightBytes = 0
 				e.mu.Unlock()
-				msg := fmt.Sprintf("Temporary provider error (%v); retry %d in %s.", ev.Err, ev.Attempt, ev.RetryAfter.Round(time.Millisecond))
-				_, _ = e.cfg.Store.AppendAudit(turnID, e.activeStepID(), session.AuditRecord{
-					Kind:    session.AuditRetry,
-					Summary: msg,
-				})
-				e.appendNotice(turnID, msg)
-
-			case provider.EventCompleted, provider.EventIncomplete:
-				if ev.Usage != nil {
-					uCopy := *ev.Usage
-					stepUsage = &uCopy
-					e.recordMainUsage(*ev.Usage)
-					if ev.Usage.InputTokens > 0 {
-						e.mu.Lock()
-						e.telemetry.CurrentInputTokens = ev.Usage.InputTokens
-						e.telemetry.InputTokensUpperBound = ranServerTools
-						e.mu.Unlock()
-					}
-					e.emitTelemetry()
+				if changed {
+					e.emitBoard(false)
 				}
-				if ev.Type == provider.EventIncomplete {
-					reason := ev.IncompleteReason
-					if reason == "" {
-						reason = "no reason given"
-					}
-					e.appendNotice(turnID, fmt.Sprintf("The model's response was cut off (%s); anything after the cutoff is missing.", reason))
-				}
-
-			case provider.EventFailed:
-				streamErr = ev.Err
 			}
-		}
-		// A trace cut off by a failed or canceled response is not streaming
-		// anymore either.
-		e.mu.Lock()
-		cutTrace := endReasoningLocked()
-		e.mu.Unlock()
-		if cutTrace {
-			e.emitBoard(false)
-		}
-		elapsed := time.Since(t0)
-		e.mu.Lock()
-		genElapsed := elapsed
-		if !genStart.IsZero() {
-			genElapsed = time.Since(genStart)
-		}
-		e.mu.Unlock()
-		if streamErr == nil && ctx.Err() != nil {
-			streamErr = ctx.Err()
-		}
-		e.mu.Lock()
-		e.inFlightActive = false
-		e.inFlightBytes = 0
-		if streamErr == nil && stepUsage != nil && stepUsage.OutputTokens > 0 && genElapsed > 0 {
-			e.recordRollingTPSLocked(stepUsage.OutputTokens, genElapsed)
-		}
-		e.mu.Unlock()
-		e.addMainTime(elapsed)
 
-		// Settle any server-tool card still marked running after the stream
-		// closed (whether due to cancel, failure, or an incomplete response).
-		if streamErr != nil && ctx.Err() != nil {
-			e.settleServerToolCards("canceled")
-		} else {
-			e.settleServerToolCards("error")
-		}
-		if streamErr != nil {
-			var tlsErr *provider.TLSDowngradeError
-			if errors.As(streamErr, &tlsErr) {
-				if e.awaitTLSApproval(ctx, tlsErr) {
-					continue
+		case provider.EventRetrying:
+			// Retries happen only before anything was emitted; restart the
+			// throughput measurement for the next attempt.
+			e.mu.Lock()
+			genStart = time.Time{}
+			e.inFlightBytes = 0
+			e.mu.Unlock()
+			msg := fmt.Sprintf("Temporary provider error (%v); retry %d in %s.", ev.Err, ev.Attempt, ev.RetryAfter.Round(time.Millisecond))
+			_, _ = e.cfg.Store.AppendAudit(turnID, e.activeStepID(), session.AuditRecord{
+				Kind:    session.AuditRetry,
+				Summary: msg,
+			})
+			e.appendNotice(turnID, msg)
+
+		case provider.EventCompleted, provider.EventIncomplete:
+			if ev.Usage != nil {
+				uCopy := *ev.Usage
+				stepUsage = &uCopy
+				e.recordMainUsage(*ev.Usage)
+				if ev.Usage.InputTokens > 0 {
+					e.mu.Lock()
+					e.telemetry.CurrentInputTokens = ev.Usage.InputTokens
+					e.telemetry.InputTokensUpperBound = ranServerTools
+					e.mu.Unlock()
 				}
-				return nil, nil, tlsErr
+				e.emitTelemetry()
 			}
-			return nil, nil, streamErr
+			if ev.Type == provider.EventIncomplete {
+				cutOff = true
+				reason := ev.IncompleteReason
+				if reason == "" {
+					reason = "no reason given"
+				}
+				e.appendNotice(turnID, fmt.Sprintf("The model's response was cut off (%s); anything after the cutoff is missing.", reason))
+			}
+
+		case provider.EventFailed:
+			streamErr = ev.Err
 		}
-		return items, serverCardByItem, nil
 	}
+	// A trace cut off by a failed or canceled response is not streaming
+	// anymore either.
+	e.mu.Lock()
+	cutTrace := endReasoningLocked()
+	e.mu.Unlock()
+	if cutTrace {
+		e.emitBoard(false)
+	}
+	elapsed := time.Since(t0)
+	e.mu.Lock()
+	genElapsed := elapsed
+	if !genStart.IsZero() {
+		genElapsed = time.Since(genStart)
+	}
+	e.mu.Unlock()
+	if streamErr == nil && ctx.Err() != nil {
+		streamErr = ctx.Err()
+	}
+	e.mu.Lock()
+	e.inFlightActive = false
+	e.inFlightBytes = 0
+	if streamErr == nil && stepUsage != nil && stepUsage.OutputTokens > 0 && genElapsed > 0 {
+		e.recordRollingTPSLocked(stepUsage.OutputTokens, genElapsed)
+	}
+	e.mu.Unlock()
+	e.addMainTime(elapsed)
+
+	// Settle any server-tool card still marked running after the stream
+	// closed (whether due to cancel, failure, or an incomplete response).
+	if streamErr != nil && ctx.Err() != nil {
+		e.settleServerToolCards("canceled")
+	} else {
+		e.settleServerToolCards("error")
+	}
+	if streamErr != nil {
+		return modelStep{}, streamErr
+	}
+	return modelStep{items: items, serverCards: serverCardByItem, cutOff: cutOff}, nil
 }
 
 // executeToolCall runs one tool call and reports how the batch should
@@ -1798,11 +1792,13 @@ func (e *Engine) isHarnessProtectedPath(paths ...string) bool {
 	return false
 }
 
-// pdfViewGuidance is returned when view_attachment is asked to open a PDF.
-const pdfViewGuidance = "view_attachment does not open PDFs. Render the pages you need to PNG with the shell tool, then call view_attachment on each PNG. " +
-	"For example, with poppler: `pdftoppm -png -r 110 -f 1 -l 3 input.pdf <scratch-dir>/page` writes page-1.png through page-3.png. " +
-	"Check which renderer is installed first (pdftoppm, mutool, magick, or a Python library such as PyMuPDF); if none is, ask the user before installing anything. " +
-	"Write the images to a scratch directory, not next to the user's files."
+// imageGuidance is returned when view_attachment is asked to open anything but
+// a PNG or JPEG image.
+const imageGuidance = "view_attachment opens only PNG and JPEG images (it checks the content, not the name). " +
+	"Convert any other image (such as GIF, WebP, HEIC, or SVG) to PNG or JPEG with the shell tool, or render the PDF pages you need to PNG, then call view_attachment on the result. " +
+	"For example, `magick input.webp <scratch-dir>/input.png`, or `pdftoppm -png -r 110 -f 1 -l 3 input.pdf <scratch-dir>/page`, which writes one PNG for each of pages 1 to 3. " +
+	"Check which tools are installed first (such as magick, ffmpeg, pdftoppm, mutool, or a Python library such as Pillow or PyMuPDF); if none is, ask the user before installing anything. " +
+	"Write the images to a scratch directory, not next to the user's files. Read text files with the shell tool."
 
 func (e *Engine) runReviewedViewAttachment(ctx context.Context, turnID int, call pendingCall) (session.Item, bool) {
 	tc := call.item
@@ -1819,8 +1815,8 @@ func (e *Engine) runReviewedViewAttachment(ctx context.Context, turnID int, call
 	default:
 		return toolError(tc, fmt.Sprintf("invalid view_attachment detail %q (expected auto, low, or high)", args.Detail)), false
 	}
-	if strings.EqualFold(filepath.Ext(strings.TrimSpace(args.Path)), ".pdf") {
-		return toolError(tc, pdfViewGuidance), false
+	if !e.acceptsImages() {
+		return toolError(tc, fmt.Sprintf("view_attachment cannot be used: the model running this session (%s) does not accept images. Get what you need from the file as text with the shell tool, or ask the user.", e.cfg.MainModel)), false
 	}
 
 	target, realTarget, pathErr := resolveWorkspacePath(e.cfg.WorkspaceDir, args.Path)
@@ -1957,28 +1953,26 @@ func (e *Engine) runReviewedViewAttachment(ctx context.Context, turnID int, call
 		return fail(fmt.Sprintf("%q is over the %d-byte limit", target, maxAttachmentBytes))
 	}
 
-	mime, imgCfg, ok := DetectImage(raw)
-	if !ok {
-		if isPDFContent(raw) {
-			return fail(pdfViewGuidance)
-		}
-		return fail(fmt.Sprintf("%q is not a PNG, JPEG, GIF, or WebP image (checked by inspecting its image header, not its name). view_attachment shows images only; read text files with the shell tool.", target))
+	img, err := e.PrepareImage(raw)
+	if errors.Is(err, ErrNotImage) {
+		return fail(fmt.Sprintf("%q is not a PNG or JPEG image. %s", target, imageGuidance))
+	}
+	if err != nil {
+		return fail(fmt.Sprintf("cannot load %q: %v", target, err))
 	}
 	name := filepath.Base(target)
-	part := session.ContentPart{
-		Kind:       session.PartImage,
-		MIMEType:   mime,
-		DataBase64: base64.StdEncoding.EncodeToString(raw),
-		Filename:   name,
-		Detail:     detail,
+	part := img.Part(name)
+	part.Detail = detail
+	loaded := fmt.Sprintf("Loaded image %s (%s, %dx%d pixels, %d bytes).", name, img.FileMIMEType, img.FileWidth, img.FileHeight, len(raw))
+	if img.Changed {
+		loaded += fmt.Sprintf(" You see it as %s at %dx%d pixels, %d bytes; the file is unchanged.", img.MIMEType, img.Width, img.Height, len(img.Data))
 	}
-	loaded := fmt.Sprintf("Loaded image %s (%s, %dx%d pixels, %d bytes).", name, mime, imgCfg.Width, imgCfg.Height, len(raw))
 	e.updateToolCard(tc.CallID, func(c *hitl.ToolCard) {
 		c.Status = "done"
 		c.ApprovalNote = gate.approvalNote
 		c.Output = loaded
-		c.ImageMIME = mime
-		c.ImageBytes = raw
+		c.ImageMIME = img.MIMEType
+		c.ImageBytes = img.Data
 		c.ImageFilename = name
 	})
 	return session.Item{
@@ -1996,7 +1990,7 @@ func trimReviewerEntry(entry session.TopLevelEntry, maxBytes int) session.TopLev
 	if maxBytes <= 0 || len(entry.Text) <= maxBytes {
 		return entry
 	}
-	const marker = "\n[... truncated for reviewer budget ...]\n"
+	const marker = reviewer.TruncationMarker
 	if maxBytes <= len(marker)+16 {
 		end := maxBytes
 		for step := 0; end > 0 && step < utf8.UTFMax-1 && !utf8.RuneStart(entry.Text[end]); step++ {
@@ -2021,79 +2015,80 @@ func trimReviewerEntry(entry session.TopLevelEntry, maxBytes int) session.TopLev
 	return entry
 }
 
+// boundReviewerTranscript fits the transcript into maxReviewerTranscriptBytes.
+// It first cuts the middle out of very long entries. It then leaves out the
+// agent's oldest messages and, only if that is not enough, the human's oldest
+// ones, with a note on how many are missing. The first entry (the human's
+// initial request), the one that opens the current turn, and the newest one
+// always stay.
+//
+// What is left out grows in steps of reviewerTrimStep bytes, so the result
+// keeps the same beginning, and with it the reviewer's prompt cache, over many
+// calls.
 func boundReviewerTranscript(top []session.TopLevelEntry) []session.TopLevelEntry {
-	totalBytes := 0
+	total := 0
 	for _, entry := range top {
-		totalBytes += len(entry.Text)
+		total += len(entry.Text)
 	}
-	if totalBytes <= maxReviewerTranscriptBytes {
+	if total <= maxReviewerTranscriptBytes {
 		return top
 	}
-	if len(top) == 1 {
-		return []session.TopLevelEntry{trimReviewerEntry(top[0], maxReviewerTranscriptBytes)}
-	}
-	// Keep top[0] (the initial user goal, capped to at most half the budget so
-	// an oversized first paste cannot blind the reviewer to later turns) and as
-	// much of the recent suffix as fits. Quantize prefix trimming in blocks of
-	// reviewerTrimBlockSize so the reviewer prompt cache stays warm across
-	// dozens of calls in marathon sessions, without ever dropping entries from
-	// the current turn.
-	first := trimReviewerEntry(top[0], maxReviewerTranscriptBytes/2)
-	rem := maxReviewerTranscriptBytes - len(first.Text)
 
-	curTurnStart := len(top) - 1
-	if lastTurn := top[len(top)-1].TurnID; lastTurn > 0 {
-		for curTurnStart > 1 && top[curTurnStart-1].TurnID == lastTurn {
-			curTurnStart--
+	const budget = maxReviewerTranscriptBytes - reviewerNoteBytes
+	kept := slices.Clone(top)
+	total = 0
+	for i := range kept {
+		// The three entries that always stay fit the budget together.
+		limit := budget / 4
+		if i == 0 {
+			limit = budget / 2
 		}
+		kept[i] = trimReviewerEntry(kept[i], limit)
+		total += len(kept[i].Text)
+	}
+	newest := len(kept) - 1
+	opening := newest
+	for opening > 0 && kept[opening-1].TurnID == kept[newest].TurnID {
+		opening--
 	}
 
-	startIdx := 1
-	used := 0
-	for i := len(top) - 1; i >= 1; i-- {
-		if used+len(top[i].Text) > rem {
-			startIdx = i + 1
+	over := total - budget
+	omitted := make(map[session.Role]int)
+	leaveOut := make([]bool, len(kept))
+	for _, role := range []session.Role{session.RoleAssistant, session.RoleUser} {
+		if over <= 0 {
 			break
 		}
-		used += len(top[i].Text)
-	}
-
-	if startIdx <= curTurnStart {
-		if startIdx > 1 {
-			quantized := ((startIdx - 1 + reviewerTrimBlockSize - 1) / reviewerTrimBlockSize) * reviewerTrimBlockSize
-			if 1+quantized <= curTurnStart {
-				startIdx = 1 + quantized
+		goal := (over + reviewerTrimStep - 1) / reviewerTrimStep * reviewerTrimStep
+		for i, entry := range kept {
+			if goal <= 0 {
+				break
 			}
+			if i == 0 || i == opening || i == newest || entry.Role != role {
+				continue
+			}
+			leaveOut[i] = true
+			omitted[role]++
+			goal -= len(entry.Text)
+			over -= len(entry.Text)
 		}
-		out := make([]session.TopLevelEntry, 0, 1+(len(top)-startIdx))
-		out = append(out, first)
-		out = append(out, top[startIdx:]...)
-		return out
 	}
-
-	// The current turn alone exceeded the remaining budget. Always retain the
-	// current turn's opening entry and newest entry (trimmed if needed), plus
-	// as many trailing current-turn entries as fit between them.
-	if curTurnStart == len(top)-1 {
-		return []session.TopLevelEntry{first, trimReviewerEntry(top[curTurnStart], rem)}
+	if len(omitted) == 0 {
+		return kept
 	}
-	turnGoal := trimReviewerEntry(top[curTurnStart], rem/2)
-	tailBudget := rem - len(turnGoal.Text)
-	tailStart := curTurnStart + 1
-	tailUsed := 0
-	for i := len(top) - 1; i >= curTurnStart+1; i-- {
-		if tailUsed+len(top[i].Text) > tailBudget {
-			tailStart = i + 1
-			break
+	out := make([]session.TopLevelEntry, 0, len(kept)+1)
+	for i, entry := range kept {
+		if !leaveOut[i] {
+			out = append(out, entry)
 		}
-		tailUsed += len(top[i].Text)
+		if i == 0 {
+			out = append(out, session.TopLevelEntry{
+				Role: session.RoleUser,
+				Via:  reviewer.ViaOmission,
+				Text: fmt.Sprintf("To fit the review budget, %d of the agent's messages and %d of the human's messages were left out of the conversation that follows, oldest first.", omitted[session.RoleAssistant], omitted[session.RoleUser]),
+			})
+		}
 	}
-	if tailStart >= len(top) {
-		return []session.TopLevelEntry{first, turnGoal, trimReviewerEntry(top[len(top)-1], tailBudget)}
-	}
-	out := make([]session.TopLevelEntry, 0, 2+(len(top)-tailStart))
-	out = append(out, first, turnGoal)
-	out = append(out, top[tailStart:]...)
 	return out
 }
 
@@ -2101,42 +2096,20 @@ func (e *Engine) gateWithReviewer(ctx context.Context, turnID int, prop reviewer
 	e.setPhase("reviewing " + prop.ToolName)
 	top := boundReviewerTranscript(e.cfg.Store.TopLevelTranscript())
 
-	var dec reviewer.Decision
-	for {
-		revStart := time.Now()
-		var err error
-		dec, err = e.cfg.Reviewer.Review(ctx, top, prop)
-		elapsed := time.Since(revStart)
-		if err != nil {
-			e.recordReviewerUsage(dec.Usage, elapsed)
-			var tlsErr *provider.TLSDowngradeError
-			if errors.As(err, &tlsErr) {
-				if e.awaitTLSApproval(ctx, tlsErr) {
-					e.setPhase("reviewing " + prop.ToolName)
-					continue
-				}
-				if ctx.Err() != nil {
-					return gateResult{canceled: true}
-				}
-				e.updateToolCard(prop.CallID, func(c *hitl.ToolCard) {
-					c.Status = "denied"
-					c.ReviewerVerdict = "denied"
-					c.ReviewerReason = "The TLS downgrade was not approved, so the reviewer could not be reached."
-				})
-				return gateResult{denyText: "Blocked: the reviewer could not be reached because the user did not approve a TLS downgrade."}
-			}
-			if ctx.Err() != nil {
-				return gateResult{canceled: true}
-			}
-			dec = reviewer.Decision{
-				Verdict:    reviewer.VerdictAskHuman,
-				Reason:     fmt.Sprintf("The reviewer failed (%v), so this call needs your approval.", err),
-				FailClosed: true,
-			}
-		} else {
-			e.recordReviewerUsage(dec.Usage, dec.Duration)
+	revStart := time.Now()
+	dec, err := e.cfg.Reviewer.Review(ctx, top, prop)
+	if err != nil {
+		e.recordReviewerUsage(dec.Usage, time.Since(revStart))
+		if ctx.Err() != nil {
+			return gateResult{canceled: true}
 		}
-		break
+		dec = reviewer.Decision{
+			Verdict:    reviewer.VerdictAskHuman,
+			Reason:     fmt.Sprintf("The reviewer failed (%v), so this call needs your approval.", err),
+			FailClosed: true,
+		}
+	} else {
+		e.recordReviewerUsage(dec.Usage, dec.Duration)
 	}
 
 	detailRaw, _ := json.Marshal(dec)
@@ -2261,38 +2234,20 @@ func (e *Engine) runAgentCompact(ctx context.Context, turnID int, tc session.Ite
 
 	e.setPhase("compacting")
 	defer e.clearCompactionProgress()
-	var (
-		committed   bool
-		afterTokens int
-		cp          session.CompactionCheckpoint
-		err         error
-	)
-	for {
-		t0 := time.Now()
-		committed, afterTokens, _, cp, err = compaction.VerifyAndCommitAgentPlan(ctx, e.cfg.Client, e.cfg.Store, compaction.Options{
-			Model:        e.cfg.MainModel,
-			Effort:       e.cfg.MainEffort,
-			SystemPrompt: e.systemPrompt,
-			Tools:        e.tools,
-			ServerTools:  e.serverTools,
-			CurrentInput: curIn,
-			TurnID:       turnID,
-			StepID:       e.activeStepID(),
-			OnUsage:      e.recordMainUsage,
-			OnProgress:   e.recordCompactionProgress,
-		}, plan)
-		e.addMainTime(time.Since(t0))
-
-		if err != nil {
-			var tlsErr *provider.TLSDowngradeError
-			if errors.As(err, &tlsErr) && e.awaitTLSApproval(ctx, tlsErr) {
-				e.setPhase("compacting")
-				continue
-			}
-		}
-		break
-	}
-
+	t0 := time.Now()
+	committed, afterTokens, _, cp, err := compaction.VerifyAndCommitAgentPlan(ctx, e.cfg.Client, e.cfg.Store, compaction.Options{
+		Model:        e.cfg.MainModel,
+		Effort:       e.cfg.MainEffort,
+		SystemPrompt: e.systemPrompt,
+		Tools:        e.tools,
+		ServerTools:  e.serverTools,
+		CurrentInput: curIn,
+		TurnID:       turnID,
+		StepID:       e.activeStepID(),
+		OnUsage:      e.recordMainUsage,
+		OnProgress:   e.recordCompactionProgress,
+	}, plan)
+	e.addMainTime(time.Since(t0))
 	if err != nil {
 		if ctx.Err() != nil {
 			return toolError(tc, "Canceled by the user during compaction; nothing was compacted."), true
@@ -2511,7 +2466,8 @@ func describeAnswer(q hitl.DecisionQuestion, v any) string {
 		if len(q.Options) > 0 {
 			return label(x)
 		}
-		return oneLine(x, 400)
+		// Typed or accepted by the human, so the reviewer sees all of it.
+		return strings.Join(strings.Fields(x), " ")
 	case []string:
 		out := make([]string, len(x))
 		for i, id := range x {
@@ -2663,14 +2619,14 @@ func (e *Engine) runDecisionPrompt(ctx context.Context, turnID int, call pending
 			c.Answers = hitl.CloneAnyMap(reply.Answers)
 			c.QA = append(c.QA, hitl.QAPair{Question: reply.Question})
 		})
-		payload, err := json.Marshal(map[string]any{
+		payload, err := session.EncodeJSON(map[string]any{
 			"status":           "clarification_requested",
 			"question":         reply.Question,
 			"draft_selections": reply.Answers,
 			"instruction":      "The user asked a clarifying question before deciding. Answer it clearly in your reply (read-only checks are fine if you need facts), then call decision_prompt again so they can decide; their Q&A and draft selections carry over.",
 		})
 		if err != nil {
-			payload, _ = json.Marshal(map[string]any{
+			payload, _ = session.EncodeJSON(map[string]any{
 				"status":      "clarification_requested",
 				"question":    reply.Question,
 				"instruction": "The user asked a clarifying question before deciding. Answer it clearly in your reply, then call decision_prompt again.",
@@ -2695,7 +2651,7 @@ func (e *Engine) runDecisionPrompt(ctx context.Context, turnID int, call pending
 		c.Answers = hitl.CloneAnyMap(reply.Answers)
 		c.Note = reply.Note
 	})
-	payload, err := json.Marshal(map[string]any{
+	payload, err := session.EncodeJSON(map[string]any{
 		"status":  "decided",
 		"answers": reply.Answers,
 		"note":    reply.Note,
@@ -2727,8 +2683,6 @@ func (e *Engine) enterHumanWaitLocked(phase string) string {
 	e.pauseWallLocked()
 	e.telemetry.WaitingForHuman = true
 	e.telemetry.Phase = phase
-	// A compaction that needs the human stops here and starts over afterward.
-	e.telemetry.CompactionProgress = nil
 	return prev
 }
 
@@ -2805,83 +2759,12 @@ func (e *Engine) awaitHumanDecision(ctx context.Context, card *hitl.DecisionCard
 	}
 }
 
-func (e *Engine) awaitTLSApproval(ctx context.Context, tlsErr *provider.TLSDowngradeError) bool {
-	ch := make(chan tlsReply, 1)
-	storedPrompt := TLSDowngradePrompt{
-		Observed: tlsErr.Observed,
-		Reason:   tlsErr.Reason,
-	}
-	e.mu.Lock()
-	prevPhase := e.enterHumanWaitLocked("awaiting TLS approval")
-	e.pendingTLS = &storedPrompt
-	e.tlsCh = ch
-	turnID := e.turnCounter
-	stepID := e.board.ActiveStepID
-	e.mu.Unlock()
-
-	emitPrompt := storedPrompt
-	e.emit(Event{Kind: EventTLSDowngrade, TLSDowngrade: &emitPrompt})
-	e.emitTelemetry()
-
-	defer func() {
-		e.mu.Lock()
-		e.pendingTLS = nil
-		e.tlsCh = nil
-		e.leaveHumanWaitLocked(prevPhase)
-		e.mu.Unlock()
-		e.emit(Event{Kind: EventTLSDowngradeCleared})
-		e.emitTelemetry()
-	}()
-
-	select {
-	case rep := <-ch:
-		needsTLS12 := tlsErr.Observed.Version != 0 && tlsErr.Observed.Version < 0x0304
-		approved := rep.Approve && (!needsTLS12 || rep.AllowTLS12)
-		detailRaw, _ := json.Marshal(map[string]any{
-			"observed":    tlsErr.Observed,
-			"reason":      tlsErr.Reason,
-			"approved":    approved,
-			"allow_tls12": needsTLS12 && rep.AllowTLS12,
-		})
-		_, _ = e.cfg.Store.AppendAudit(turnID, stepID, session.AuditRecord{
-			Kind:    session.AuditTLS,
-			Summary: fmt.Sprintf("approved=%v observed=%s/%s", approved, tlsErr.Observed.VersionName, tlsErr.Observed.CurveName),
-			Detail:  detailRaw,
-		})
-		if !approved {
-			return false
-		}
-		e.mu.Lock()
-		e.tlsPolicy.AllowNonPQC = true
-		if needsTLS12 && rep.AllowTLS12 {
-			e.tlsPolicy.AllowTLS12 = true
-		}
-		pol := e.tlsPolicy
-		e.mu.Unlock()
-		e.cfg.Client.SetTLSDowngradePolicy(pol)
-		return true
-	case <-ctx.Done():
-		return false
-	}
-}
-
-func (e *Engine) runCompactionWithTLS(ctx context.Context, opts compaction.Options) (compaction.Outcome, error) {
+// runCompaction compacts the context, publishing its progress and time.
+func (e *Engine) runCompaction(ctx context.Context, opts compaction.Options) (compaction.Outcome, error) {
 	defer e.clearCompactionProgress()
-	for {
-		t0 := time.Now()
-		out, err := compaction.RunAutoOrManual(ctx, e.cfg.Client, e.cfg.Store, opts)
-		e.addMainTime(time.Since(t0))
-		if err != nil {
-			var tlsErr *provider.TLSDowngradeError
-			if errors.As(err, &tlsErr) {
-				if e.awaitTLSApproval(ctx, tlsErr) {
-					continue
-				}
-			}
-			return compaction.Outcome{}, err
-		}
-		return out, nil
-	}
+	t0 := time.Now()
+	defer func() { e.addMainTime(time.Since(t0)) }()
+	return compaction.RunAutoOrManual(ctx, e.cfg.Client, e.cfg.Store, opts)
 }
 
 // --- Internal state & timing helpers ---
@@ -2953,7 +2836,7 @@ func computeWindowTPS(samples []tpsSample) float64 {
 
 func (e *Engine) snapshotTelemetryLocked() Telemetry {
 	tel := e.telemetry
-	if st := e.cfg.Client.LastTLSStatus(); (st.Version != 0 || st.VersionName != "") && !e.tlsManualSet {
+	if st := e.cfg.Client.LastTLSStatus(); st != (provider.TLSStatus{}) && !e.tlsManualSet {
 		tel.TLSStatus = st
 	}
 	tel.WallClockTime = e.wallAccum
@@ -3385,48 +3268,31 @@ func (e *Engine) RecordLateUsage(u provider.Usage) {
 }
 
 // measureActiveContext probes the exact input size of the next main-model
-// request and records it in telemetry. ok is false if the probe failed for a
-// non-fatal reason (the caller then falls back to compacting on the upper
-// bound). A non-nil fatalErr ends the turn (context cancellation or a
-// rejected TLS downgrade).
-func (e *Engine) measureActiveContext(ctx context.Context) (tokens int, ok bool, fatalErr error) {
-	for {
-		e.setPhase("measuring context")
-		t0 := time.Now()
-		u, err := e.cfg.Client.ProbeInputTokens(ctx, provider.Request{
-			Model:       e.cfg.MainModel,
-			Effort:      e.cfg.MainEffort,
-			Input:       e.cfg.Store.ActiveContext(e.systemPrompt),
-			Tools:       e.tools,
-			ServerTools: e.serverTools,
-		})
-		e.addMainTime(time.Since(t0))
-		if u != (provider.Usage{}) {
-			e.recordMainUsage(u)
-		}
-		if err != nil {
-			var tlsErr *provider.TLSDowngradeError
-			if errors.As(err, &tlsErr) {
-				if e.awaitTLSApproval(ctx, tlsErr) {
-					continue
-				}
-				return 0, false, tlsErr
-			}
-			if ctx.Err() != nil {
-				return 0, false, ctx.Err()
-			}
-			return 0, false, nil
-		}
-		if u.InputTokens <= 0 {
-			return 0, false, nil
-		}
-		e.mu.Lock()
-		e.telemetry.CurrentInputTokens = u.InputTokens
-		e.telemetry.InputTokensUpperBound = false
-		e.mu.Unlock()
-		e.emitTelemetry()
-		return u.InputTokens, true, nil
+// request and records it in telemetry. ok is false if the probe failed (the
+// caller then falls back to compacting on the upper bound).
+func (e *Engine) measureActiveContext(ctx context.Context) (tokens int, ok bool) {
+	e.setPhase("measuring context")
+	t0 := time.Now()
+	u, err := e.cfg.Client.ProbeInputTokens(ctx, provider.Request{
+		Model:       e.cfg.MainModel,
+		Effort:      e.cfg.MainEffort,
+		Input:       e.cfg.Store.ActiveContext(e.systemPrompt),
+		Tools:       e.tools,
+		ServerTools: e.serverTools,
+	})
+	e.addMainTime(time.Since(t0))
+	if u != (provider.Usage{}) {
+		e.recordMainUsage(u)
 	}
+	if err != nil || u.InputTokens <= 0 {
+		return 0, false
+	}
+	e.mu.Lock()
+	e.telemetry.CurrentInputTokens = u.InputTokens
+	e.telemetry.InputTokensUpperBound = false
+	e.mu.Unlock()
+	e.emitTelemetry()
+	return u.InputTokens, true
 }
 
 // knownInputTokensLocked returns the measured context size for compaction to
@@ -3590,10 +3456,6 @@ func cloneEventForSubscriber(ev Event) Event {
 		d := hitl.CloneDecisionCard(*ev.Decision)
 		cp.Decision = &d
 	}
-	if ev.TLSDowngrade != nil {
-		tlsP := *ev.TLSDowngrade
-		cp.TLSDowngrade = &tlsP
-	}
 	return cp
 }
 
@@ -3629,57 +3491,4 @@ func oneLine(s string, max int) string {
 		return s
 	}
 	return string(r[:max]) + "..."
-}
-
-// DetectImage reports whether raw is a PNG, JPEG, GIF, or WebP image whose
-// header decodes, and returns its MIME type and dimensions. The content
-// decides, never the file name; SVG and other formats are not images here.
-func DetectImage(raw []byte) (mime string, cfg image.Config, ok bool) {
-	cfg, format, err := image.DecodeConfig(bytes.NewReader(raw))
-	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
-		return "", image.Config{}, false
-	}
-	switch format {
-	case "png":
-		mime = "image/png"
-	case "jpeg":
-		mime = "image/jpeg"
-	case "gif":
-		mime = "image/gif"
-	case "webp":
-		mime = "image/webp"
-	default:
-		return "", image.Config{}, false
-	}
-	return mime, cfg, true
-}
-
-// isPDFContent reports whether raw starts like a PDF file.
-func isPDFContent(raw []byte) bool {
-	return bytes.HasPrefix(raw, []byte("%PDF-"))
-}
-
-// ComposerAttachmentPart converts a file the user attached in the composer
-// into a message part. A PNG, JPEG, GIF, or WebP image is sent as an image.
-// Any other file (including PDFs) is sent only as a text reference to its
-// path, without its bytes, so the agent opens it with its own tools.
-func ComposerAttachmentPart(path string, raw []byte) session.ContentPart {
-	path = strings.TrimSpace(path)
-	if mime, _, ok := DetectImage(raw); ok {
-		name := "image"
-		if path != "" {
-			name = filepath.Base(path)
-		}
-		return session.ContentPart{
-			Kind:       session.PartImage,
-			MIMEType:   mime,
-			DataBase64: base64.StdEncoding.EncodeToString(raw),
-			Filename:   name,
-		}
-	}
-	if path == "" {
-		return session.ContentPart{Kind: session.PartText, Text: "[User attached a file, but its path was not available]"}
-	}
-	// Filename only labels the attachment in the UI; the model sees the text.
-	return session.ContentPart{Kind: session.PartText, Text: fmt.Sprintf("[User attached file: %s]", path), Filename: filepath.Base(path)}
 }

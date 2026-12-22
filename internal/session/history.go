@@ -371,11 +371,29 @@ type HistoryResult struct {
 	TotalBytes    int            `json:"total_bytes,omitempty"`
 }
 
+// EncodeJSON is json.Marshal for text that the model reads: it leaves <, >,
+// and & as they are instead of escaping them for HTML (as \u003c, and so on),
+// which would garble code.
+func EncodeJSON(v any) ([]byte, error) {
+	return encodeJSON(v, "")
+}
+
+func encodeJSON(v any, indent string) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", indent)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+}
+
 // RenderHistoryResult returns the exact text the session_history tool hands to
 // the model. QueryHistory sizes every result against this rendering, so
 // len(RenderHistoryResult(res)) <= max_bytes whenever that is achievable.
 func RenderHistoryResult(res HistoryResult) string {
-	raw, err := json.MarshalIndent(res, "", "  ")
+	raw, err := encodeJSON(res, "  ")
 	if err != nil {
 		return fmt.Sprintf("{\"error\": %q}", "render session_history result: "+err.Error())
 	}
@@ -807,7 +825,7 @@ func querySpillRegex(reader *bufio.Reader, q HistoryQuery, re *regexp.Regexp, ma
 			return
 		}
 		entry := HistoryEntry{LineNumber: lineNo, Text: string(line)}
-		enc, _ := json.Marshal(entry)
+		enc, _ := EncodeJSON(entry)
 		if len(entries) >= limit || (len(entries) > 0 && usedBytes+len(enc) > maxBytes) {
 			full = true
 			return
@@ -1067,7 +1085,7 @@ func jsonEncodedLen(s string) int {
 	if s == "" {
 		return 0
 	}
-	enc, _ := json.Marshal(s)
+	enc, _ := EncodeJSON(s)
 	return len(enc)
 }
 
@@ -1095,7 +1113,7 @@ func paginateEntries(view HistoryView, all []HistoryEntry, offset, limit, maxByt
 	var out []HistoryEntry
 	usedBytes := 0
 	for i := offset; i < total && len(out) < limit; i++ {
-		enc, _ := json.Marshal(all[i])
+		enc, _ := EncodeJSON(all[i])
 		if len(out) > 0 && usedBytes+len(enc) > maxBytes {
 			break
 		}
