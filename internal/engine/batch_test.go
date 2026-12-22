@@ -8,7 +8,6 @@ import (
 
 	"github.com/esu-rs/ace/internal/hitl"
 	"github.com/esu-rs/ace/internal/provider"
-	"github.com/esu-rs/ace/internal/reviewer"
 	"github.com/esu-rs/ace/internal/session"
 )
 
@@ -48,7 +47,7 @@ func TestReviewerTranscriptDropsAgentTextFirst(t *testing.T) {
 	humans, agents := 0, 0
 	for _, e := range got {
 		switch {
-		case e.Via == reviewer.ViaOmission:
+		case e.Via == session.ViaHarnessNote:
 		case e.Role == session.RoleUser:
 			humans++
 		default:
@@ -58,7 +57,7 @@ func TestReviewerTranscriptDropsAgentTextFirst(t *testing.T) {
 	if humans != 200 {
 		t.Fatalf("kept %d of 200 human messages", humans)
 	}
-	if got[1].Via != reviewer.ViaOmission || !strings.Contains(got[1].Text, fmt.Sprintf("%d of the agent's messages and 0 of the human's", 600-agents)) {
+	if got[1].Via != session.ViaHarnessNote || !strings.Contains(got[1].Text, fmt.Sprintf("%d of the agent's messages and 0 of the human's", 600-agents)) {
 		t.Fatalf("expected a note counting the %d missing agent messages, got %+v", 600-agents, got[1])
 	}
 }

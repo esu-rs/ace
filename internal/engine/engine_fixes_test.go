@@ -27,6 +27,12 @@ type scriptedStep struct {
 	items           []session.Item
 	reasoningDeltas []string
 	err             error // sent as EventFailed instead of items
+
+	// A response that never finishes: after items, it streams a thought and
+	// cutText, and then fails with cutErr or, with hang, waits for a cancel.
+	cutText string
+	cutErr  error
+	hang    bool
 }
 
 // scriptedProvider is a provider mock with per-step errors, reasoning
@@ -117,6 +123,23 @@ func (m *scriptedProvider) StreamResponse(ctx context.Context, req provider.Requ
 			ch <- provider.StreamEvent{Type: provider.EventTextDelta, Delta: cp.TextContent()}
 		}
 		ch <- provider.StreamEvent{Type: provider.EventItemDone, Item: &cp}
+	}
+	if st.hang || st.cutErr != nil {
+		ch <- provider.StreamEvent{Type: provider.EventReasoningDelta, Delta: "unfinished thought"}
+		if st.cutText != "" {
+			ch <- provider.StreamEvent{Type: provider.EventTextDelta, Delta: st.cutText}
+		}
+		if st.cutErr != nil {
+			ch <- provider.StreamEvent{Type: provider.EventFailed, Err: st.cutErr}
+			close(ch)
+			return ch, nil
+		}
+		go func() {
+			<-ctx.Done()
+			ch <- provider.StreamEvent{Type: provider.EventFailed, Err: ctx.Err()}
+			close(ch)
+		}()
+		return ch, nil
 	}
 	ch <- provider.StreamEvent{Type: provider.EventCompleted, Usage: &provider.Usage{InputTokens: 1500, OutputTokens: 50}}
 	close(ch)

@@ -952,6 +952,7 @@ func (e *Engine) runTurn(ctx context.Context, turnID int) {
 		if stepErr != nil {
 			if ctx.Err() != nil {
 				canceled = true
+				e.savePartialResponse(turnID, step, notRunCanceled)
 				return
 			}
 			if provider.IsContextLengthError(stepErr) && !contextRetried {
@@ -972,40 +973,19 @@ func (e *Engine) runTurn(ctx context.Context, turnID int) {
 				stepErr = fmt.Errorf("%w. An image in the context may be the cause; if so, press Compact, which takes out what the provider rejects, and send your message again", stepErr)
 			}
 			hadErr = true
+			if e.savePartialResponse(turnID, step, "Not run: an error cut off the response before ace could run this call.") {
+				e.appendHarnessNote(turnID, fmt.Sprintf("An error cut off your response here (%s). Whatever you had not finished is missing.", oneLine(stepErr.Error(), 300)))
+			}
 			e.recordError(turnID, e.activeStepID(), stepErr)
 			return
 		}
 		contextRetried = false
 
-		// Persist the response's items. If a write fails after any tool call
-		// was persisted, pair each persisted call with an error result so the
-		// log never holds an unanswered call.
-		var calls []pendingCall
-		var responseText []string
-		for idx, it := range step.items {
-			rec, err := e.cfg.Store.AppendItem(turnID, e.activeStepID(), it)
-			if err != nil {
-				if len(calls) > 0 {
-					e.appendSyntheticToolErrors(turnID, calls, "Not run: the session log could not be written.")
-				}
-				hadErr = true
-				e.recordError(turnID, e.activeStepID(), fmt.Errorf("save model output to the session log: %w", err))
-				return
-			}
-			switch it.Kind {
-			case session.KindMessage:
-				if it.Role == session.RoleAssistant {
-					if t := strings.TrimSpace(it.TextContent()); t != "" {
-						responseText = append(responseText, t)
-					}
-				}
-			case session.KindToolCall:
-				calls = append(calls, pendingCall{item: it, seq: rec.Seq})
-			case session.KindServerTool:
-				if ref, ok := step.serverCards[idx]; ok {
-					e.assignServerToolCallSeq(ref, rec.Seq)
-				}
-			}
+		calls, responseText, err := e.saveResponse(turnID, step)
+		if err != nil {
+			hadErr = true
+			e.recordError(turnID, e.activeStepID(), err)
+			return
 		}
 
 		if len(calls) == 0 {
@@ -1098,6 +1078,57 @@ func (e *Engine) runTurn(ctx context.Context, turnID int) {
 	}
 }
 
+// saveResponse writes a response's items to the session log. It returns its
+// tool calls, each of which then needs a paired result, and the text of its
+// messages. If a write fails, the calls already written get an error result,
+// so the log never holds an unanswered call.
+func (e *Engine) saveResponse(turnID int, step modelStep) (calls []pendingCall, text []string, err error) {
+	for idx, it := range step.items {
+		rec, err := e.cfg.Store.AppendItem(turnID, e.activeStepID(), it)
+		if err != nil {
+			e.appendSyntheticToolErrors(turnID, calls, "Not run: the session log could not be written.")
+			return nil, nil, fmt.Errorf("save model output to the session log: %w", err)
+		}
+		switch it.Kind {
+		case session.KindMessage:
+			if it.Role == session.RoleAssistant {
+				if t := strings.TrimSpace(it.TextContent()); t != "" {
+					text = append(text, t)
+				}
+			}
+		case session.KindToolCall:
+			calls = append(calls, pendingCall{item: it, seq: rec.Seq})
+		case session.KindServerTool:
+			if ref, ok := step.serverCards[idx]; ok {
+				e.assignServerToolCallSeq(ref, rec.Seq)
+			}
+		}
+	}
+	return calls, text, nil
+}
+
+// savePartialResponse keeps what a response had produced when it was stopped
+// or failed: the text shown so far and every finished item. Its tool calls
+// never run, so each gets the result notRun. It reports whether there was
+// anything but reasoning, which is of no use without what it led to.
+func (e *Engine) savePartialResponse(turnID int, step modelStep, notRun string) bool {
+	calls, text, err := e.saveResponse(turnID, step)
+	if err != nil {
+		e.recordError(turnID, e.activeStepID(), err)
+		return false
+	}
+	e.appendSyntheticToolErrors(turnID, calls, notRun)
+	return len(calls) > 0 || len(text) > 0 || len(step.serverCards) > 0
+}
+
+// appendHarnessNote tells the model something that neither it nor the user
+// said.
+func (e *Engine) appendHarnessNote(turnID int, text string) {
+	if _, err := e.cfg.Store.AppendItem(turnID, e.activeStepID(), session.NewHarnessNote(text)); err != nil {
+		e.recordError(turnID, e.activeStepID(), fmt.Errorf("save a note for the model to the session log: %w", err))
+	}
+}
+
 // contextHasImage reports whether the active context holds an image.
 func (e *Engine) contextHasImage() bool {
 	isImage := func(p session.ContentPart) bool { return p.Kind == session.PartImage }
@@ -1152,7 +1183,7 @@ type serverCardRef struct {
 	order int
 }
 
-// modelStep is one finished model response.
+// modelStep is one model response.
 type modelStep struct {
 	items []session.Item
 	// serverCards maps the index of each KindServerTool item in items to its
@@ -1170,6 +1201,10 @@ func (e *Engine) turnHasFinishedSummary(turnID int) bool {
 	return fin != nil && fin.FinishedSummary != ""
 }
 
+// streamModelStep streams one model response, showing it as it arrives. If the
+// response is stopped or fails partway, it returns, along with the error, what
+// is worth keeping of it: the finished items and the text shown so far, but
+// not unfinished reasoning or calls.
 func (e *Engine) streamModelStep(ctx context.Context, turnID int) (modelStep, error) {
 	e.setPhase("thinking")
 	req := provider.Request{
@@ -1233,6 +1268,9 @@ func (e *Engine) streamModelStep(ctx context.Context, turnID int) (modelStep, er
 		textBuf        strings.Builder
 		pendingReasons []reasonRef
 		reasonBuf      strings.Builder
+		// unfinishedText is the text streamed so far of a message whose
+		// finished item has not arrived.
+		unfinishedText strings.Builder
 	)
 	activeReasonLocked := func() (reasonRef, bool) {
 		if len(pendingReasons) == 0 {
@@ -1276,6 +1314,7 @@ func (e *Engine) streamModelStep(ctx context.Context, turnID int) (modelStep, er
 
 		case provider.EventTextDelta:
 			markGenerating(len(ev.Delta))
+			unfinishedText.WriteString(ev.Delta)
 			e.mu.Lock()
 			endReasoningLocked()
 			if st := e.board.ActiveStep(); st != nil {
@@ -1326,6 +1365,7 @@ func (e *Engine) streamModelStep(ctx context.Context, turnID int) (modelStep, er
 					serverCardByItem[itemIdx] = ref
 				}
 			case session.KindMessage:
+				unfinishedText.Reset()
 				e.mu.Lock()
 				endReasoningLocked()
 				if textIndex < 0 {
@@ -1476,10 +1516,15 @@ func (e *Engine) streamModelStep(ctx context.Context, turnID int) (modelStep, er
 	} else {
 		e.settleServerToolCards("error")
 	}
-	if streamErr != nil {
-		return modelStep{}, streamErr
+	step := modelStep{items: items, serverCards: serverCardByItem, cutOff: cutOff}
+	if streamErr != nil && strings.TrimSpace(unfinishedText.String()) != "" {
+		step.items = append(step.items, session.Item{
+			Kind:  session.KindMessage,
+			Role:  session.RoleAssistant,
+			Parts: []session.ContentPart{{Kind: session.PartText, Text: unfinishedText.String()}},
+		})
 	}
-	return modelStep{items: items, serverCards: serverCardByItem, cutOff: cutOff}, nil
+	return step, streamErr
 }
 
 // executeToolCall runs one tool call and reports how the batch should
@@ -2062,7 +2107,7 @@ func boundReviewerTranscript(top []session.TopLevelEntry) []session.TopLevelEntr
 			if goal <= 0 {
 				break
 			}
-			if i == 0 || i == opening || i == newest || entry.Role != role {
+			if i == 0 || i == opening || i == newest || entry.Role != role || entry.Via == session.ViaHarnessNote {
 				continue
 			}
 			leaveOut[i] = true
@@ -2082,7 +2127,7 @@ func boundReviewerTranscript(top []session.TopLevelEntry) []session.TopLevelEntr
 		if i == 0 {
 			out = append(out, session.TopLevelEntry{
 				Role: session.RoleUser,
-				Via:  reviewer.ViaOmission,
+				Via:  session.ViaHarnessNote,
 				Text: fmt.Sprintf("To fit the review budget, %d of the agent's messages and %d of the human's messages were left out of the conversation that follows, oldest first.", omitted[session.RoleAssistant], omitted[session.RoleUser]),
 			})
 		}
@@ -2942,6 +2987,7 @@ func (e *Engine) finishTurnState(ctx context.Context, op opKind, canceled bool, 
 			Kind:    session.AuditCancel,
 			Summary: "Turn canceled by user",
 		})
+		e.appendHarnessNote(turnID, "The user stopped you here. Whatever you had not finished, such as a sentence or a command, was cut short.")
 		e.appendNotice(turnID, "Turn canceled by user.")
 		e.emit(Event{Kind: EventTurnCanceled, TurnID: turnID, StepID: stepID})
 	}
@@ -3068,8 +3114,11 @@ func (e *Engine) drainSteering(turnID int) bool {
 	return persisted > 0
 }
 
+// notRunCanceled is the result of a call that a Cancel kept from running.
+const notRunCanceled = "Not run: the user canceled the turn."
+
 func (e *Engine) appendCanceledRemaining(turnID int, remaining []pendingCall) {
-	e.appendSyntheticToolErrors(turnID, remaining, "Not run: the user canceled the turn.")
+	e.appendSyntheticToolErrors(turnID, remaining, notRunCanceled)
 }
 
 // appendSyntheticToolErrors pairs each call with an error result explaining

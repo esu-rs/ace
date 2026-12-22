@@ -61,6 +61,8 @@ type Item struct {
 	Role  Role          `json:"role,omitempty"`
 	Parts []ContentPart `json:"parts,omitempty"`
 	Phase string        `json:"phase,omitempty"` // optional "commentary" | "final_answer"
+	// HarnessNote marks a message that ace wrote itself (see NewHarnessNote).
+	HarnessNote bool `json:"harness_note,omitempty"`
 
 	// Reasoning fields (KindReasoning); RawItem also holds KindServerTool items.
 	ReasoningID      string          `json:"reasoning_id,omitempty"`
@@ -91,6 +93,21 @@ type Item struct {
 	// questions, approval-denial feedback). TopLevelTranscript surfaces it as
 	// human intent for the reviewer. It is never sent to the provider.
 	HumanText string `json:"human_text,omitempty"`
+}
+
+// HarnessNotePrefix opens the text of every message that ace wrote itself, so
+// that no model takes it for the user's words.
+const HarnessNotePrefix = "[Harness note] "
+
+// NewHarnessNote returns a message from ace itself to the model. It has the
+// user role because the wire format has no better one.
+func NewHarnessNote(text string) Item {
+	return Item{
+		Kind:        KindMessage,
+		Role:        RoleUser,
+		Parts:       []ContentPart{{Kind: PartText, Text: HarnessNotePrefix + text}},
+		HarnessNote: true,
+	}
 }
 
 // TextContent returns concatenated text parts of a message item.

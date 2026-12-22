@@ -91,6 +91,10 @@ func (s *Store) ActiveSequencedItems() []SequencedItem {
 	return out
 }
 
+// ViaHarnessNote is the Via value of an entry that ace wrote itself. Its Text
+// has no HarnessNotePrefix.
+const ViaHarnessNote = "harness_note"
+
 // TopLevelEntry represents one entry in the top-level user <-> agent transcript
 // (excluding tool traffic and internal reasoning).
 type TopLevelEntry struct {
@@ -101,7 +105,8 @@ type TopLevelEntry struct {
 	Phase  string `json:"phase,omitempty"`
 	// Via names the harness control the human used (for example
 	// "decision_prompt") when the entry is direct human input that was
-	// recorded as a tool result rather than typed as a chat message.
+	// recorded as a tool result rather than typed as a chat message. It is
+	// ViaHarnessNote for an entry that is not the human's at all.
 	Via             string `json:"via,omitempty"`
 	Text            string `json:"text"`
 	AttachmentCount int    `json:"attachment_count,omitempty"`
@@ -110,7 +115,7 @@ type TopLevelEntry struct {
 // TopLevelTranscript extracts, from the lossless canonical log, all user ->
 // agent and agent -> user messages (including intermediate narration) plus
 // direct human input given through harness controls (tool results that carry
-// HumanText), in log order.
+// HumanText) and ace's own notes, in log order.
 func (s *Store) TopLevelTranscript() []TopLevelEntry {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -136,12 +141,18 @@ func topLevelEntryFor(rec Record) (TopLevelEntry, bool) {
 		if strings.TrimSpace(text) == "" && att == 0 {
 			return TopLevelEntry{}, false
 		}
+		via := ""
+		if it.HarnessNote {
+			via = ViaHarnessNote
+			text = strings.TrimPrefix(text, HarnessNotePrefix)
+		}
 		return TopLevelEntry{
 			Seq:             rec.Seq,
 			TurnID:          rec.TurnID,
 			StepID:          rec.StepID,
 			Role:            it.Role,
 			Phase:           it.Phase,
+			Via:             via,
 			Text:            text,
 			AttachmentCount: att,
 		}, true
@@ -491,7 +502,7 @@ func (s *Store) queryMessages(q HistoryQuery, userOnly bool, re *regexp.Regexp, 
 			continue
 		}
 		if userOnly {
-			if top.Role != RoleUser {
+			if top.Role != RoleUser || top.Via == ViaHarnessNote {
 				continue
 			}
 		} else if q.Role != "" && top.Role != q.Role {
@@ -501,7 +512,7 @@ func (s *Store) queryMessages(q HistoryQuery, userOnly bool, re *regexp.Regexp, 
 			continue
 		}
 		kind := KindMessage
-		if top.Via != "" {
+		if top.Via != "" && top.Via != ViaHarnessNote {
 			kind = KindToolResult
 		}
 		matched = append(matched, HistoryEntry{
