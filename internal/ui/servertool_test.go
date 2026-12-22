@@ -105,9 +105,9 @@ func TestBottomBarMarksAnUpperBoundContextSize(t *testing.T) {
 		}
 		a.layoutRoot(gtx)
 		router.Frame(gtx.Ops)
-		want := "Ctx 24.5k / 400k"
+		want := "ctx 24.5k / 400k"
 		if upper {
-			want = "Ctx ≤24.5k / 400k"
+			want = "ctx ≤24.5k / 400k"
 		}
 		if _, ok := labelContaining(renderedLabels(&router), want); !ok {
 			t.Errorf("upper bound %v: expected %q in the bottom bar, labels=%q", upper, want, renderedLabels(&router))
@@ -119,12 +119,12 @@ func TestWidgetStateForContentNoLongerShownIsSwept(t *testing.T) {
 	env := newTestEnv(t, noopClient{})
 	a := env.app
 	gone := a.copyClick("gone")
-	goneSel := a.selectable("gone")
+	goneSel := a.source("gone")
 
 	// Shown again just before the next sweep.
 	a.widgetFrame = 2*widgetSweepInterval - 1
 	keep := a.copyClick("keep")
-	keepSel := a.selectable("keep")
+	keepSel := a.source("keep")
 
 	var h frameHarness
 	h.frame(a) // this frame sweeps
@@ -134,13 +134,13 @@ func TestWidgetStateForContentNoLongerShownIsSwept(t *testing.T) {
 	if _, ok := a.copyClicks["gone"]; ok {
 		t.Fatal("a copy button not laid out for a full interval must be dropped")
 	}
-	if _, ok := a.selectables["gone"]; ok {
-		t.Fatal("a selectable not laid out for a full interval must be dropped")
+	if _, ok := a.sources["gone"]; ok {
+		t.Fatal("a source view not laid out for a full interval must be dropped")
 	}
-	if a.copyClicks["keep"] != keep || a.selectables["keep"] != keepSel {
+	if a.copyClicks["keep"] != keep || a.sources["keep"] != keepSel {
 		t.Fatal("recently shown widgets must keep their state")
 	}
-	if a.copyClick("gone") == gone || a.selectable("gone") == goneSel {
+	if a.copyClick("gone") == gone || a.source("gone") == goneSel {
 		t.Fatal("a dropped widget must be recreated fresh when shown again")
 	}
 }

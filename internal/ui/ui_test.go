@@ -946,27 +946,27 @@ func TestSmoothAutoFollowUpwardScrollDetachAndScrollToBottomButton(t *testing.T)
 
 	// Frame 1 starts at top (BeforeEnd == true while pinned to bottom).
 	stepFrame()
-	if !appUI.middlePinnedBottom {
-		t.Fatal("expected middlePinnedBottom=true initially")
+	if !appUI.middle.attached {
+		t.Fatal("expected middle.attached=true initially")
 	}
-	if !appUI.middleList.Position.BeforeEnd {
+	if !appUI.middle.list.Position.BeforeEnd {
 		t.Fatal("expected 36 blocks to overflow 860px viewport on frame 1")
 	}
 
 	// Advance frames and verify smooth multi-frame glide converges cleanly to !BeforeEnd.
 	framesToBottom := 0
-	for i := 0; i < 80 && appUI.middleList.Position.BeforeEnd; i++ {
+	for i := 0; i < 80 && appUI.middle.list.Position.BeforeEnd; i++ {
 		stepFrame()
 		framesToBottom++
 	}
-	if appUI.middleList.Position.BeforeEnd {
-		t.Fatalf("expected smooth auto-follow to reach bottom within 80 frames, pos=%+v", appUI.middleList.Position)
+	if appUI.middle.list.Position.BeforeEnd {
+		t.Fatalf("expected smooth auto-follow to reach bottom within 80 frames, pos=%+v", appUI.middle.list.Position)
 	}
 	if framesToBottom < 2 {
 		t.Fatalf("expected multi-frame smooth glide rather than single-frame snap, took %d frames", framesToBottom)
 	}
 
-	posBefore := appUI.middleList.Position
+	posBefore := appUI.middle.list.Position
 
 	// Queue an intentional upward wheel scroll inside the Middle pane (X=600, Y=350).
 	router.Queue(pointer.Event{
@@ -976,57 +976,57 @@ func TestSmoothAutoFollowUpwardScrollDetachAndScrollToBottomButton(t *testing.T)
 		Scroll:   f32.Pt(0, -320),
 	})
 	stepFrame()
-	if appUI.middlePinnedBottom {
-		t.Fatal("expected upward wheel scroll to detach middlePinnedBottom immediately")
+	if appUI.middle.attached {
+		t.Fatal("expected upward wheel scroll to detach the Middle pane immediately")
 	}
-	for i := 0; i < 60 && appUI.middleWheelRemPx != 0; i++ {
+	for i := 0; i < 60 && appUI.middle.wheelRemPx != 0; i++ {
 		stepFrame()
 	}
-	if !appUI.middleList.Position.BeforeEnd {
-		t.Fatalf("expected upward wheel scroll to move viewport above bottom, pos=%+v", appUI.middleList.Position)
+	if !appUI.middle.list.Position.BeforeEnd {
+		t.Fatalf("expected upward wheel scroll to move viewport above bottom, pos=%+v", appUI.middle.list.Position)
 	}
 	// The glide covers the whole scroll, though it crosses into earlier
 	// blocks. Every block it scrolled past was laid out, so its height is
 	// known.
-	posAfter := appUI.middleList.Position
+	posAfter := appUI.middle.list.Position
 	moved := posBefore.Offset - posAfter.Offset
 	for i := posAfter.First; i < posBefore.First; i++ {
-		moved += appUI.middleHeights[i]
+		moved += appUI.middle.heights[i]
 	}
 	if moved != 320 {
 		t.Fatalf("expected the upward scroll to move 320px, moved %dpx (from %+v to %+v)", moved, posBefore, posAfter)
 	}
 
 	// Appending new blocks while detached must NOT yank the user's scroll position to bottom.
-	detachedFirst := appUI.middleList.Position.First
-	detachedOffset := appUI.middleList.Position.Offset
+	detachedFirst := appUI.middle.list.Position.First
+	detachedOffset := appUI.middle.list.Position.Offset
 	for i := 0; i < 5; i++ {
 		st.AppendNarration(hitl.NarrationEntry{Kind: "narration", Text: "New streamed block while user reads history."})
 	}
 	for i := 0; i < 6; i++ {
 		stepFrame()
 	}
-	if appUI.middlePinnedBottom || !appUI.middleList.Position.BeforeEnd {
+	if appUI.middle.attached || !appUI.middle.list.Position.BeforeEnd {
 		t.Fatal("expected detached scroll state preserved when new blocks arrive")
 	}
-	if appUI.middleList.Position.First != detachedFirst || appUI.middleList.Position.Offset != detachedOffset {
+	if appUI.middle.list.Position.First != detachedFirst || appUI.middle.list.Position.Offset != detachedOffset {
 		t.Fatalf("expected detached scroll offset unchanged (%d,%d), got (%d,%d)",
-			detachedFirst, detachedOffset, appUI.middleList.Position.First, appUI.middleList.Position.Offset)
+			detachedFirst, detachedOffset, appUI.middle.list.Position.First, appUI.middle.list.Position.Offset)
 	}
 
 	// Click the floating SE down-arrow button to re-attach and glide back to bottom.
 	// Middle pane spans X in [0.22*1380, 0.76*1380] = [304, 1048], Middle list sits above composer;
-	// trigger scrollBottomBtn via Click() and verify re-attachment + smooth convergence to bottom.
-	appUI.scrollBottomBtn.Click()
+	// trigger its button via Click() and verify re-attachment + smooth convergence to bottom.
+	appUI.middle.toEndBtn.Click()
 	for i := 0; i < 80; i++ {
 		stepFrame()
-		if appUI.middlePinnedBottom && !appUI.middleList.Position.BeforeEnd {
+		if appUI.middle.attached && !appUI.middle.list.Position.BeforeEnd {
 			break
 		}
 	}
-	if !appUI.middlePinnedBottom || appUI.middleList.Position.BeforeEnd {
+	if !appUI.middle.attached || appUI.middle.list.Position.BeforeEnd {
 		t.Fatalf("expected down-arrow button click to re-attach and reach bottom, pinned=%v pos=%+v",
-			appUI.middlePinnedBottom, appUI.middleList.Position)
+			appUI.middle.attached, appUI.middle.list.Position)
 	}
 }
 
@@ -1240,11 +1240,11 @@ func TestBottomBarRollingTPSAndFileDropURIValidation(t *testing.T) {
 		router.Frame(gtx.Ops)
 		stats := ""
 		for _, l := range renderedLabels(&router) {
-			if strings.Contains(l, "Ctx 24.5k / 400k") {
+			if strings.Contains(l, "ctx 24.5k / 400k") {
 				stats = l
 			}
 		}
-		if !strings.HasPrefix(stats, tc.want+"  •  Ctx 24.5k / 400k") {
+		if !strings.HasPrefix(stats, tc.want+"  •  ctx 24.5k / 400k") {
 			t.Fatalf("tps=%v: expected bottom bar stats to start with %q, got %q", tc.tps, tc.want, stats)
 		}
 	}

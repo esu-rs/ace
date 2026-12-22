@@ -25,9 +25,9 @@ import (
 func newVisualTestApp() *App {
 	return &App{
 		th:            newAceTheme(),
-		mdCache:       map[string]cachedMarkdown{},
+		mdCache:       map[string]*cachedMarkdown{},
 		copyClicks:    map[string]*widget.Clickable{},
-		selectables:   map[string]*widget.Selectable{},
+		sources:       map[string]*sourceText{},
 		panelRuntimes: map[string]*panelRuntime{},
 	}
 }

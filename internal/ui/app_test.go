@@ -925,16 +925,26 @@ func TestEscapeInvisibleRunes(t *testing.T) {
 	}
 
 	p := engine.ApprovalPrompt{CallID: "c1", ToolName: "shell", Command: "cat notes\u202Etxt.sh", CWD: "/work/\u2067dir"}
-	want := "cwd: /work/‹U+2067›dir\ncat notes‹U+202E›txt.sh"
-	if got := approvalTargetText(p); got != want {
-		t.Fatalf("approvalTargetText = %q, want %q", got, want)
+	if got, want := displayUntrusted(approvalTarget(p)), "cat notes‹U+202E›txt.sh"; got != want {
+		t.Fatalf("the command awaiting approval shows as %q, want %q", got, want)
 	}
 	if p.Command != "cat notes\u202Etxt.sh" {
 		t.Fatal("escaping must never modify the command being approved")
 	}
 	attach := engine.ApprovalPrompt{ToolName: "view_attachment", Command: "ignored", FilePath: "shots/\u202Egnp.exe"}
-	if got := approvalTargetText(attach); got != "shots/‹U+202E›gnp.exe" {
+	if got := displayUntrusted(approvalTarget(attach)); got != "shots/‹U+202E›gnp.exe" {
 		t.Fatalf("expected the attachment path escaped, got %q", got)
+	}
+
+	// The card shows the working directory and command escaped, too.
+	a := newTestEnv(t, noopClient{}).app
+	var h frameHarness
+	h.render(func(gtx layout.Context) layout.Dimensions { return a.layoutApprovalCard(gtx, &p) }, nil)
+	if labels := h.labels(); !containsLabel(labels, "in /work/‹U+2067›dir") {
+		t.Fatalf("expected the working directory shown escaped, labels=%q", labels)
+	}
+	if got := a.source("approval").text; got != "cat notes‹U+202E›txt.sh" {
+		t.Fatalf("expected the card to show the command escaped, got %q", got)
 	}
 }
 
@@ -1598,7 +1608,7 @@ func TestSpillPreviewClearsStalePageState(t *testing.T) {
 	// Re-opening page 1 must show preview (not stale page 2 text) while loading.
 	a.requestSpillPage(sv, card, spillFirst)
 	h.render(func(gtx layout.Context) layout.Dimensions { return a.layoutToolCard(gtx, key, card) }, nil)
-	if got := a.selectable("tool:" + key.String()).Text(); got != "SHORT_PREVIEW" {
+	if got := a.source("tool:" + key.String()).raw; got != "SHORT_PREVIEW" {
 		t.Fatalf("expected preview text to stay visible while page 1 loads, got %q", got)
 	}
 	if containsLabel(h.labels(), "Prev") || containsLabel(h.labels(), "Next") {
@@ -1629,10 +1639,10 @@ func TestLeftPaneStepClickResetsScrollImmediatelyOnSameFrame(t *testing.T) {
 	h.frame(a) // initial frame on live step s2
 
 	// Simulate user scrolled down on s2 with momentum and pinned bottom.
-	a.middleList.Position = layout.Position{First: 3, Offset: 120}
-	a.rightList.Position = layout.Position{First: 2, Offset: 80}
-	a.middleWheelRemPx = 45
-	a.middlePinnedBottom = true
+	a.middle.list.Position = layout.Position{First: 3, Offset: 120}
+	a.right.list.Position = layout.Position{First: 2, Offset: 80}
+	a.middle.wheelRemPx = 45
+	a.middle.attached = true
 
 	// Click historical step s1 in Left pane and render a SINGLE frame.
 	a.stepClick("1:s1").Click()
@@ -1641,11 +1651,11 @@ func TestLeftPaneStepClickResetsScrollImmediatelyOnSameFrame(t *testing.T) {
 	if a.selectedStepID != "s1" || a.followLive {
 		t.Fatalf("expected step s1 selected (followLive=false), got %q follow=%v", a.selectedStepID, a.followLive)
 	}
-	if a.middleList.Position.First != 0 || a.middleList.Position.Offset != 0 || a.rightList.Position.First != 0 || a.rightList.Position.Offset != 0 {
-		t.Fatalf("scroll state was not reset on the click frame: mid=%+v right=%+v", a.middleList.Position, a.rightList.Position)
+	if a.middle.list.Position.First != 0 || a.middle.list.Position.Offset != 0 || a.right.list.Position.First != 0 || a.right.list.Position.Offset != 0 {
+		t.Fatalf("scroll state was not reset on the click frame: mid=%+v right=%+v", a.middle.list.Position, a.right.list.Position)
 	}
-	if a.middleWheelRemPx != 0 || a.middlePinnedBottom {
-		t.Fatalf("wheel momentum or bottom pin survived step switch: rem=%v pinned=%v", a.middleWheelRemPx, a.middlePinnedBottom)
+	if a.middle.wheelRemPx != 0 || a.middle.attached {
+		t.Fatalf("wheel momentum or bottom pin survived step switch: rem=%v pinned=%v", a.middle.wheelRemPx, a.middle.attached)
 	}
 }
 

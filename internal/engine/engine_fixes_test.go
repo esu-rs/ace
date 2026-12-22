@@ -14,6 +14,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/esu-rs/ace/internal/compaction"
 	"github.com/esu-rs/ace/internal/hitl"
 	"github.com/esu-rs/ace/internal/provider"
 	"github.com/esu-rs/ace/internal/session"
@@ -416,6 +417,140 @@ func TestApprovalNoteReachesModel(t *testing.T) {
 	}
 }
 
+// The card keeps the user's note apart from the output, also after a restart.
+func TestApprovalNoteOnCardIsSeparateFromOutput(t *testing.T) {
+	boardArgs := map[string]any{
+		"tasks":          []any{map[string]any{"id": "work", "title": "Work", "status": "active"}},
+		"active_step_id": "work",
+	}
+	mp := &scriptedProvider{
+		verdicts: []string{`{"verdict":"ask_human","reason":"writes files","suggested_fix":""}`},
+		steps: []scriptedStep{
+			{items: []session.Item{call("b", "update_board", boardArgs)}},
+			{items: []session.Item{call("s1", "shell", map[string]any{"command": "echo approved"})}},
+			{items: []session.Item{say("ok")}},
+		},
+	}
+	eng, store, workDir := newScriptedEngine(t, mp)
+	events := eng.Subscribe()
+	go func() {
+		for ev := range events {
+			if ev.Kind == EventApprovalRequested {
+				eng.ResolveApproval(ev.Approval.CallID, true, "only this once")
+			}
+		}
+	}()
+	runTurnAndWait(t, eng, "run")
+	reopened, _, err := session.Open(store.Dir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	restarted, err := New(Config{WorkspaceDir: workDir, HarnessDir: filepath.Dir(filepath.Dir(store.Dir())), MainModel: "m", Client: &scriptedProvider{}, Store: reopened})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, e := range map[string]*Engine{"live": eng, "restarted": restarted} {
+		board, _, _, _, _ := e.Snapshot()
+		st := board.Step(1, "work")
+		if st == nil || len(st.Tools) != 1 {
+			t.Fatalf("%s: expected one card, got %+v", name, st)
+		}
+		if c := st.Tools[0]; c.ApprovalNote != "only this once" || !strings.HasPrefix(c.Output, "exit_code: 0") || c.TimedOut {
+			t.Errorf("%s: note %q, output %q, timed out %v", name, c.ApprovalNote, c.Output, c.TimedOut)
+		}
+	}
+}
+
+// A denial and the feedback typed with it reach the model and the reviewer.
+func TestApprovalDenialReachesModelAndReviewer(t *testing.T) {
+	mp := &scriptedProvider{
+		verdicts: []string{`{"verdict":"ask_human","reason":"writes files","suggested_fix":""}`},
+		steps: []scriptedStep{
+			{items: []session.Item{call("s1", "shell", map[string]any{"command": "echo denied-command"})}},
+			{items: []session.Item{say("ok")}},
+		},
+	}
+	eng, store, _ := newScriptedEngine(t, mp)
+	events := eng.Subscribe()
+	go func() {
+		for ev := range events {
+			if ev.Kind == EventApprovalRequested {
+				eng.ResolveApproval(ev.Approval.CallID, false, "Stop retrying")
+			}
+		}
+	}()
+	runTurnAndWait(t, eng, "run")
+	s1 := resultsByCallID(store)["s1"]
+	if !s1.IsError || !strings.Contains(s1.OutputText, "The user denied this call") || !strings.Contains(s1.OutputText, "Stop retrying") ||
+		!strings.Contains(s1.HumanText, "Denied") || !strings.Contains(s1.HumanText, "Stop retrying") {
+		t.Fatalf("expected the denial and feedback in the result, got %+v", s1)
+	}
+	for _, entry := range store.TopLevelTranscript() {
+		if entry.Via == "approval_prompt" && strings.Contains(entry.Text, "Stop retrying") {
+			return
+		}
+	}
+	t.Fatal("expected the denial in the reviewer's top-level transcript")
+}
+
+// The state of a compaction is published while it runs and cleared as soon as
+// it ends, so that a decision prompt later in the turn never shows it.
+func TestCompactionProgressEndsWithTheCompaction(t *testing.T) {
+	mp := &scriptedProvider{steps: []scriptedStep{
+		{items: []session.Item{say("Looking."), call("s1", "shell", map[string]any{"command": "echo hi"})}},
+		{items: []session.Item{
+			call("c1", "compact_context", map[string]any{"preset": "tier1_prune_tools"}),
+			call("d1", "decision_prompt", map[string]any{"title": "Pick", "context": "ctx", "questions": []any{
+				map[string]any{"id": "q", "prompt": "Which?", "kind": "text"},
+			}}),
+		}},
+		{items: []session.Item{say("ok")}},
+	}}
+	eng, store, _ := newScriptedEngine(t, mp)
+	events := eng.Subscribe()
+	stages := make(chan compaction.Stage, 64)
+	stuck := make(chan bool, 1)
+	go func() {
+		for ev := range events {
+			if ev.Telemetry != nil && ev.Telemetry.CompactionProgress != nil {
+				select {
+				case stages <- ev.Telemetry.CompactionProgress.Stage:
+				default:
+				}
+			}
+			if ev.Kind == EventDecisionRequested {
+				stuck <- eng.Telemetry().CompactionProgress != nil
+				eng.SubmitDecision(ev.Decision.CallID, map[string]any{"q": "a"}, "")
+			}
+		}
+	}()
+	runTurnAndWait(t, eng, "run")
+	if r := resultsByCallID(store)["c1"]; r.IsError {
+		t.Fatalf("compact_context failed: %s", r.OutputText)
+	}
+	select {
+	case s := <-stuck:
+		if s {
+			t.Fatal("the decision prompt still shows a compaction in progress")
+		}
+	default:
+		t.Fatal("the decision prompt never opened")
+	}
+	if len(stages) == 0 {
+		t.Fatal("the compaction reported no progress")
+	}
+
+	if err := eng.RequestManualCompact(""); err != nil {
+		t.Fatal(err)
+	}
+	if !eng.WaitIdle(10 * time.Second) {
+		t.Fatal("manual compaction did not finish")
+	}
+	if p := eng.Telemetry().CompactionProgress; p != nil {
+		t.Fatalf("progress outlived the manual compaction: %+v", p)
+	}
+}
+
 // The Finished summary falls back to the final response's text only.
 func TestFinishedSummaryIgnoresEarlierCommentary(t *testing.T) {
 	mp := &scriptedProvider{steps: []scriptedStep{
@@ -623,6 +758,9 @@ func TestCanceledManualCompactionRunsQueuedInput(t *testing.T) {
 	if err := eng.SubmitUserInput("new request", nil); err != nil {
 		t.Fatal(err)
 	}
+	if tel := eng.Telemetry(); !tel.Busy || !tel.ManualCompaction || tel.SteeringQueued != 1 {
+		t.Fatalf("expected a manual compaction with one message waiting, got %+v", tel)
+	}
 	eng.Cancel()
 
 	sawCanceledTurn, finished := false, false
@@ -631,6 +769,10 @@ func TestCanceledManualCompactionRunsQueuedInput(t *testing.T) {
 		select {
 		case ev := <-events:
 			switch ev.Kind {
+			case EventTurnStarted:
+				if eng.Telemetry().ManualCompaction {
+					t.Fatal("the turn that follows a manual compaction is still reported as one")
+				}
 			case EventTurnCanceled:
 				sawCanceledTurn = true
 			case EventTurnFinished:

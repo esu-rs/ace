@@ -43,6 +43,10 @@ type Palette struct {
 	DangerBg   color.NRGBA
 	Violet     color.NRGBA
 	VioletBg   color.NRGBA
+	Teal       color.NRGBA
+	TealBg     color.NRGBA
+	GoodEdge   color.NRGBA
+	LineNumber color.NRGBA
 }
 
 var uiPalette = Palette{
@@ -65,13 +69,29 @@ var uiPalette = Palette{
 	DangerBg:   color.NRGBA{R: 250, G: 227, B: 225, A: 255}, // #FAE3E1 — soft rose wash
 	Violet:     color.NRGBA{R: 99, G: 52, B: 168, A: 255},   // #6334A8 — deep plum-violet ink
 	VioletBg:   color.NRGBA{R: 237, G: 229, B: 248, A: 255}, // #EDE5F8 — soft lavender wash
+	Teal:       color.NRGBA{R: 14, G: 100, B: 116, A: 255},  // #0E6474 — deep lagoon ink
+	TealBg:     color.NRGBA{R: 219, G: 239, B: 242, A: 255}, // #DBEFF2 — soft lagoon wash
+	GoodEdge:   color.NRGBA{R: 12, G: 60, B: 39, A: 255},    // #0C3C27 — dark green outline for GoodBg on Surface
+	LineNumber: color.NRGBA{R: 132, G: 126, B: 110, A: 255}, // #847E6E — resting line numbers beside code
 }
+
+// Text sizes. Content is set in these; labels and other metadata (pills,
+// buttons, and the bottom bar) stay smaller.
+const (
+	bodyTextSize      = unit.Sp(16.75) // narration, summaries, and requests
+	reasoningTextSize = unit.Sp(15.5)
+	secondaryTextSize = unit.Sp(15) // task titles, thoughts, and tool card details
+	noteTextSize      = unit.Sp(14.5)
+	codeTextSize      = unit.Sp(14.25) // commands and tool output
+	minCodeTextSize   = unit.Sp(13.5)
+	composerTextSize  = unit.Sp(16.5)
+)
 
 func newAceTheme() *material.Theme {
 	th := material.NewTheme()
 	th.Shaper = text.NewShaper(text.WithCollection(fonts.Collection()))
 	th.Face = fonts.SansTypeface
-	th.TextSize = unit.Sp(18)
+	th.TextSize = unit.Sp(19)
 	th.Palette = material.Palette{
 		Bg:         uiPalette.Bg,
 		Fg:         uiPalette.Text,
@@ -89,6 +109,8 @@ func toneColors(tone string) (fg, bg color.NRGBA) {
 		return uiPalette.Warn, uiPalette.WarnBg
 	case "danger", "error", "reject", "denied", "risk":
 		return uiPalette.Danger, uiPalette.DangerBg
+	case "finding":
+		return uiPalette.Teal, uiPalette.TealBg
 	case "violet", "idea", "reasoning":
 		return uiPalette.Violet, uiPalette.VioletBg
 	case "info", "lead", "active", "running":
@@ -147,16 +169,38 @@ func fillRoundedCard(gtx layout.Context, bg, border color.NRGBA, radius unit.Dp,
 	)
 }
 
+// drawShadowBelow draws the shadow that a box of the given size casts on what
+// lies below it.
+func drawShadowBelow(gtx layout.Context, size image.Point) {
+	h := gtx.Dp(unit.Dp(9))
+	defer op.Offset(image.Pt(0, size.Y)).Push(gtx.Ops).Pop()
+	defer clip.Rect{Max: image.Pt(size.X, h)}.Push(gtx.Ops).Pop()
+	shade := uiPalette.Text
+	shade.A = 70
+	faded := shade
+	faded.A = 0
+	paint.LinearGradientOp{Stop2: f32.Pt(0, float32(h)), Color1: shade, Color2: faded}.Add(gtx.Ops)
+	paint.PaintOp{}.Add(gtx.Ops)
+}
+
 func drawPill(gtx layout.Context, th *material.Theme, label string, fg, bg color.NRGBA) layout.Dimensions {
+	return drawOutlinedPill(gtx, th, label, fg, bg, color.NRGBA{})
+}
+
+// drawOutlinedPill is drawPill with a thin outline, for a pill whose fill is
+// close to the color behind it. A transparent edge draws none.
+func drawOutlinedPill(gtx layout.Context, th *material.Theme, label string, fg, bg, edge color.NRGBA) layout.Dimensions {
 	gtx.Constraints.Min = image.Point{}
 	return layout.Stack{}.Layout(gtx,
 		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
 			if gtx.Constraints.Min.X <= 0 || gtx.Constraints.Min.Y <= 0 {
 				return layout.Dimensions{Size: gtx.Constraints.Min}
 			}
-			r := gtx.Dp(unit.Dp(5))
-			rect := image.Rect(0, 0, gtx.Constraints.Min.X, gtx.Constraints.Min.Y)
-			paint.FillShape(gtx.Ops, bg, clip.UniformRRect(rect, r).Op(gtx.Ops))
+			rr := clip.UniformRRect(image.Rectangle{Max: gtx.Constraints.Min}, gtx.Dp(unit.Dp(5)))
+			paint.FillShape(gtx.Ops, bg, rr.Op(gtx.Ops))
+			if edge.A > 0 {
+				paint.FillShape(gtx.Ops, edge, clip.Stroke{Path: rr.Path(gtx.Ops), Width: float32(max(gtx.Dp(1), 1))}.Op())
+			}
 			return layout.Dimensions{Size: gtx.Constraints.Min}
 		}),
 		layout.Stacked(func(gtx layout.Context) layout.Dimensions {
@@ -240,30 +284,6 @@ func copyToClipboard(gtx layout.Context, text string) {
 	})
 }
 
-// layoutSelectableLabel lays out lbl, whose State must be set, as
-// LabelStyle.Layout does, except that it does not copy the selectable's whole
-// text out on every frame to detect a change: Selectable.SetText compares the
-// text with the one it last set instead, which keeps frames cheap while long
-// tool outputs and code blocks are on screen.
-func layoutSelectableLabel(gtx layout.Context, lbl material.LabelStyle) layout.Dimensions {
-	s := lbl.State
-	s.SetText(lbl.Text)
-	s.Alignment = lbl.Alignment
-	s.MaxLines = lbl.MaxLines
-	s.Truncator = lbl.Truncator
-	s.WrapPolicy = lbl.WrapPolicy
-	s.LineHeight = lbl.LineHeight
-	s.LineHeightScale = lbl.LineHeightScale
-	return s.Layout(gtx, lbl.Shaper, lbl.Font, lbl.TextSize, colorMaterial(gtx, lbl.Color), colorMaterial(gtx, lbl.SelectionColor))
-}
-
-// colorMaterial records a paint material of color c.
-func colorMaterial(gtx layout.Context, c color.NRGBA) op.CallOp {
-	m := op.Record(gtx.Ops)
-	paint.ColorOp{Color: c}.Add(gtx.Ops)
-	return m.Stop()
-}
-
 func drawDividerH(gtx layout.Context) layout.Dimensions {
 	size := image.Pt(gtx.Constraints.Max.X, 1)
 	fillRect(gtx, size, uiPalette.Border)
@@ -304,15 +324,12 @@ func drawChevron(gtx layout.Context, expanded bool, col color.NRGBA) layout.Dime
 	return layout.Dimensions{Size: image.Pt(size, size)}
 }
 
-// drawScrollToBottomButton renders a floating circular downward-arrow button
-// shown when the Middle pane is detached above the bottom of the step list.
-func drawScrollToBottomButton(gtx layout.Context, btn *widget.Clickable) layout.Dimensions {
+// drawScrollToBottomButton renders a floating circular downward-arrow button,
+// size across, shown while a pane is detached above the end of its content.
+func drawScrollToBottomButton(gtx layout.Context, btn *widget.Clickable, size unit.Dp) layout.Dimensions {
 	gtx.Constraints.Min = image.Point{}
 	return btn.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-		d := gtx.Dp(unit.Dp(38))
-		if d < 28 {
-			d = 28
-		}
+		d := max(gtx.Dp(size), 20)
 		bg := uiPalette.Accent
 		if btn.Hovered() {
 			bg = hoverShade(bg)

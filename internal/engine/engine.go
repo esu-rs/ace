@@ -233,11 +233,6 @@ type Engine struct {
 	wallSegmentOn bool
 	wallSegmentAt time.Time
 
-	// autoRejects counts the reviewer rejects sent back to the model since
-	// the turn began or the human last answered an approval prompt (see
-	// reviewer.MaxAutoRejects).
-	autoRejects int
-
 	// Rolling 1,000-token main-model generation throughput (TPS) tracker.
 	tpsWindow      []tpsSample
 	inFlightActive bool
@@ -444,7 +439,7 @@ func restoreBoardFromStore(store *session.Store) (*hitl.Board, int) {
 					continue
 				}
 				if tc.Output == "" {
-					tc.Output = res.OutputText
+					tc.Output = strings.TrimPrefix(res.OutputText, approvalNotePrefix(tc.ToolName, tc.ApprovalNote))
 				}
 				if tc.ToolName == "view_attachment" && len(tc.ImageBytes) == 0 {
 					for _, att := range res.Attachments {
@@ -632,7 +627,6 @@ func (e *Engine) launchReservedTurn(ctx context.Context, cancel context.CancelFu
 
 	e.mu.Lock()
 	e.turnCounter = turnID
-	e.autoRejects = 0
 	e.lastClarify = nil
 	e.telemetry.Busy = true
 	e.telemetry.Phase = "thinking"
@@ -735,6 +729,7 @@ func (e *Engine) RequestManualCompact(focusHint string) error {
 	e.idleDone = make(chan struct{})
 	e.telemetry.Busy = true
 	e.telemetry.Phase = "compacting"
+	e.telemetry.ManualCompaction = true
 	turnID := e.turnCounter
 	stepID := e.board.ActiveStepID
 	curTokens := e.knownInputTokensLocked()
@@ -763,6 +758,7 @@ func (e *Engine) RequestManualCompact(focusHint string) error {
 			TurnID:       turnID,
 			StepID:       stepID,
 			OnUsage:      e.recordMainUsage,
+			OnProgress:   e.recordCompactionProgress,
 		})
 		if err != nil {
 			if ctx.Err() != nil {
@@ -1132,6 +1128,7 @@ func (e *Engine) compactInTurn(ctx context.Context, turnID int, curIn int, label
 		TurnID:       turnID,
 		StepID:       e.activeStepID(),
 		OnUsage:      e.recordMainUsage,
+		OnProgress:   e.recordCompactionProgress,
 	})
 	if err != nil {
 		return err
@@ -1707,7 +1704,10 @@ func (e *Engine) runReviewedShell(ctx context.Context, turnID int, call pendingC
 	}
 
 	e.setPhase("running shell")
-	e.updateToolCard(tc.CallID, func(c *hitl.ToolCard) { c.Status = "running" })
+	e.updateToolCard(tc.CallID, func(c *hitl.ToolCard) {
+		c.Status = "running"
+		c.Executed = true
+	})
 
 	res := e.cfg.Runner.Run(ctx, shell.Request{
 		CallID:  tc.CallID,
@@ -1730,23 +1730,22 @@ func (e *Engine) runReviewedShell(ctx context.Context, turnID int, call pendingC
 	} else if res.ExitCode != 0 || res.TimedOut {
 		status = "error"
 	}
-	output := res.FormattedText
-	if gate.approvalNote != "" {
-		output = "Note from the user, who approved this command: " + gate.approvalNote + "\n\n" + output
-	}
 	e.updateToolCard(tc.CallID, func(c *hitl.ToolCard) {
 		c.Status = status
 		c.ExitCode = res.ExitCode
+		c.TimedOut = res.TimedOut
+		c.DurationMillis = res.Duration.Milliseconds()
 		c.Truncated = res.Truncated
 		c.HasSpill = res.SpillPath != ""
-		c.Output = output
+		c.ApprovalNote = gate.approvalNote
+		c.Output = res.FormattedText
 	})
 
 	item := session.Item{
 		Kind:       session.KindToolResult,
 		CallID:     tc.CallID,
 		ToolName:   "shell",
-		OutputText: output,
+		OutputText: approvalNotePrefix("shell", gate.approvalNote) + res.FormattedText,
 		IsError:    res.ExitCode != 0 || res.TimedOut || res.Canceled,
 		Truncated:  res.Truncated,
 		SpillPath:  res.SpillPath,
@@ -1758,6 +1757,20 @@ func (e *Engine) runReviewedShell(ctx context.Context, turnID int, call pendingC
 		return item, toolCanceled
 	}
 	return item, toolDone
+}
+
+// approvalNotePrefix returns the text that puts the note the user wrote when
+// approving a call to tool in front of the call's result, for the model. It is
+// empty without a note.
+func approvalNotePrefix(tool, note string) string {
+	if note == "" {
+		return ""
+	}
+	approved := "this command"
+	if tool == "view_attachment" {
+		approved = "viewing this file"
+	}
+	return "Note from the user, who approved " + approved + ": " + note + "\n\n"
 }
 
 func (e *Engine) isHarnessProtectedPath(paths ...string) bool {
@@ -1959,13 +1972,11 @@ func (e *Engine) runReviewedViewAttachment(ctx context.Context, turnID int, call
 		Filename:   name,
 		Detail:     detail,
 	}
-	outText := fmt.Sprintf("Loaded image %s (%s, %dx%d pixels, %d bytes).", name, mime, imgCfg.Width, imgCfg.Height, len(raw))
-	if gate.approvalNote != "" {
-		outText = "Note from the user, who approved viewing this file: " + gate.approvalNote + "\n\n" + outText
-	}
+	loaded := fmt.Sprintf("Loaded image %s (%s, %dx%d pixels, %d bytes).", name, mime, imgCfg.Width, imgCfg.Height, len(raw))
 	e.updateToolCard(tc.CallID, func(c *hitl.ToolCard) {
 		c.Status = "done"
-		c.Output = outText
+		c.ApprovalNote = gate.approvalNote
+		c.Output = loaded
 		c.ImageMIME = mime
 		c.ImageBytes = raw
 		c.ImageFilename = name
@@ -1974,7 +1985,7 @@ func (e *Engine) runReviewedViewAttachment(ctx context.Context, turnID int, call
 		Kind:        session.KindToolResult,
 		CallID:      tc.CallID,
 		ToolName:    "view_attachment",
-		OutputText:  outText,
+		OutputText:  approvalNotePrefix("view_attachment", gate.approvalNote) + loaded,
 		Attachments: []session.ContentPart{part},
 		TotalBytes:  len(raw),
 		HumanText:   gate.humanText,
@@ -2128,42 +2139,22 @@ func (e *Engine) gateWithReviewer(ctx context.Context, turnID int, prop reviewer
 		break
 	}
 
-	// The MaxAutoRejects-th reject since the turn began or the human last
-	// answered an approval prompt goes to the human instead of back to the
-	// model. Allowed calls don't reset the count, so a reviewer that keeps
-	// rejecting reaches the human even when allowed calls come in between.
-	effectiveVerdict := dec.Verdict
-	if dec.Verdict == reviewer.VerdictReject {
-		e.mu.Lock()
-		e.autoRejects++
-		n := e.autoRejects
-		e.mu.Unlock()
-		if n >= reviewer.MaxAutoRejects {
-			effectiveVerdict = reviewer.VerdictAskHuman
-			dec.Reason = fmt.Sprintf("Escalated to you because the reviewer has rejected %d calls since this turn began or you last answered an approval prompt. Reviewer's reason: %s", n, dec.Reason)
-		}
-	}
-
-	// Audit the effective verdict, so an escalated verdict matches what was
-	// enforced and shown to the human.
-	loggedDec := dec
-	loggedDec.Verdict = effectiveVerdict
-	detailRaw, _ := json.Marshal(loggedDec)
+	detailRaw, _ := json.Marshal(dec)
 	_, _ = e.cfg.Store.AppendAudit(turnID, e.activeStepID(), session.AuditRecord{
 		Kind:    session.AuditReviewer,
 		CallID:  prop.CallID,
-		Summary: fmt.Sprintf("%s: %s", effectiveVerdict, dec.Reason),
+		Summary: fmt.Sprintf("%s: %s", dec.Verdict, dec.Reason),
 		Detail:  detailRaw,
 	})
 
 	e.updateToolCard(prop.CallID, func(c *hitl.ToolCard) {
-		c.ReviewerVerdict = string(effectiveVerdict)
+		c.ReviewerVerdict = string(dec.Verdict)
 		c.ReviewerReason = dec.Reason
 		c.ReviewerSuggestedFix = dec.SuggestedFix
 		c.FailClosed = dec.FailClosed
 	})
 
-	switch effectiveVerdict {
+	switch dec.Verdict {
 	case reviewer.VerdictAllow:
 		return gateResult{allowed: true}
 
@@ -2200,10 +2191,6 @@ func (e *Engine) gateWithReviewer(ctx context.Context, turnID int, prop reviewer
 		if !ok {
 			return gateResult{canceled: true}
 		}
-		// Any human judgment (allow or deny) resets the reject count.
-		e.mu.Lock()
-		e.autoRejects = 0
-		e.mu.Unlock()
 
 		auditDetail, _ := json.Marshal(map[string]any{"allow": reply.Allow, "feedback": reply.Feedback})
 		_, _ = e.cfg.Store.AppendAudit(turnID, e.activeStepID(), session.AuditRecord{
@@ -2273,6 +2260,7 @@ func (e *Engine) runAgentCompact(ctx context.Context, turnID int, tc session.Ite
 	e.mu.Unlock()
 
 	e.setPhase("compacting")
+	defer e.clearCompactionProgress()
 	var (
 		committed   bool
 		afterTokens int
@@ -2291,6 +2279,7 @@ func (e *Engine) runAgentCompact(ctx context.Context, turnID int, tc session.Ite
 			TurnID:       turnID,
 			StepID:       e.activeStepID(),
 			OnUsage:      e.recordMainUsage,
+			OnProgress:   e.recordCompactionProgress,
 		}, plan)
 		e.addMainTime(time.Since(t0))
 
@@ -2738,6 +2727,8 @@ func (e *Engine) enterHumanWaitLocked(phase string) string {
 	e.pauseWallLocked()
 	e.telemetry.WaitingForHuman = true
 	e.telemetry.Phase = phase
+	// A compaction that needs the human stops here and starts over afterward.
+	e.telemetry.CompactionProgress = nil
 	return prev
 }
 
@@ -2875,6 +2866,7 @@ func (e *Engine) awaitTLSApproval(ctx context.Context, tlsErr *provider.TLSDowng
 }
 
 func (e *Engine) runCompactionWithTLS(ctx context.Context, opts compaction.Options) (compaction.Outcome, error) {
+	defer e.clearCompactionProgress()
 	for {
 		t0 := time.Now()
 		out, err := compaction.RunAutoOrManual(ctx, e.cfg.Client, e.cfg.Store, opts)
@@ -2997,6 +2989,7 @@ func (e *Engine) finishTurnState(ctx context.Context, op opKind, canceled bool, 
 	lateCancel := !canceled && ctx.Err() != nil
 	e.mu.Lock()
 	e.pauseWallLocked()
+	e.telemetry.ManualCompaction = false
 	turnID := e.turnCounter
 	stepID := e.board.ActiveStepID
 	launchQueued := op == opManualCompact || (!canceled && !lateCancel && !hadErr)
@@ -3205,6 +3198,22 @@ func (e *Engine) addMainTime(d time.Duration) {
 func (e *Engine) setPhase(phase string) {
 	e.mu.Lock()
 	e.telemetry.Phase = phase
+	e.mu.Unlock()
+	e.emitTelemetry()
+}
+
+// recordCompactionProgress publishes the state of the running compaction.
+func (e *Engine) recordCompactionProgress(progress compaction.Progress) {
+	e.mu.Lock()
+	e.telemetry.CompactionProgress = &progress
+	e.mu.Unlock()
+	e.emitTelemetry()
+}
+
+// clearCompactionProgress reports that no compaction is running.
+func (e *Engine) clearCompactionProgress() {
+	e.mu.Lock()
+	e.telemetry.CompactionProgress = nil
 	e.mu.Unlock()
 	e.emitTelemetry()
 }

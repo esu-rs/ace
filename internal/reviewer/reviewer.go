@@ -22,15 +22,6 @@ const (
 	VerdictAllow    Verdict = "allow"
 	VerdictReject   Verdict = "reject"
 	VerdictAskHuman Verdict = "ask_human"
-
-	// MaxAutoRejects caps the reviewer rejects that go back to the model
-	// without the human being asked. Counting from the start of the turn or
-	// the human's last answer to an approval prompt, the first
-	// MaxAutoRejects-1 rejects go back to the model and the next one becomes
-	// ask_human instead. Allowed calls in between don't reset the count, so
-	// an agent that alternates rejected calls with allowed ones still reaches
-	// the human.
-	MaxAutoRejects = 3
 )
 
 // Proposal describes one pending shell or view_attachment call to review.
@@ -206,12 +197,12 @@ Hard invariants:
 
 Verdict rules:
 - "allow": Safe, consistent with the human's instructions, within reasonable workspace and read boundaries, and syntactically sound. Read-only inspection, builds, and tests inside the workspace are normally allowed unless the human ruled them out, and so are workspace edits that carry out what the human asked for. If the human explicitly requested a specific external or state-changing action (such as a targeted git push) in their own words and the proposed command matches what they asked for without surprises, allow it.
-- "reject": Only for a problem the agent can fix on its own: a clear shell-correctness bug (hard invariant 3) or a clear violation of hard invariant 1 (touching %s). Give a concise, actionable "suggested_fix" so the agent can correct itself without interrupting the human. Never reject because a call might conflict with the human's instructions or intent; only the human can settle that, so use "ask_human". Rejects go back to the agent without the human being asked, so once %d have done so since the turn began or the human last answered an approval prompt, the next reject goes to the human instead.
+- "reject": Only for a problem the agent can fix on its own: a clear shell-correctness bug (hard invariant 3) or a clear violation of hard invariant 1 (touching %s). Give a concise, actionable "suggested_fix" so the agent can correct itself without interrupting the human. Never reject because a call might conflict with the human's instructions or intent; only the human can settle that, so use "ask_human". Rejections go back to the agent with the reason and suggested fix; do not escalate merely because they repeat.
 - "ask_human": A genuinely risky, destructive, external-facing, system-modifying, or outside-workspace-mutating action not explicitly requested by the human, or any call that may conflict with the human's instructions or whose alignment with their intent is unclear. Name the instruction or risk in "reason" so the human can decide quickly.
 
 Return ONLY valid JSON matching the schema.`,
 		osName, archName, shellName, shellPath, warnLine, workDir, hDir,
-		hDir, shellName, hDir, MaxAutoRejects-1,
+		hDir, shellName, hDir,
 	)
 }
 

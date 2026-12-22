@@ -347,7 +347,7 @@ func (p *noCompletedCompactionProvider) LastTLSStatus() provider.TLSStatus {
 }
 
 func TestCallStructuredCompactionRejectsMissingEventCompleted(t *testing.T) {
-	_, _, err := callStructuredCompaction(context.Background(), &noCompletedCompactionProvider{delta: "truncated"}, "m", "low", nil, nil, nil, nil)
+	_, _, err := callStructuredCompaction(context.Background(), &noCompletedCompactionProvider{delta: "truncated"}, "m", "low", nil, nil, nil, nil, func(int, string) {})
 	if err == nil || !strings.Contains(err.Error(), "response.completed") {
 		t.Fatalf("expected error when stream closes without EventCompleted, got %v", err)
 	}

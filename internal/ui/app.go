@@ -17,7 +17,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -249,40 +248,33 @@ type App struct {
 	linkErr              string
 	lastErr              string
 
-	// Live-follow vs. time-travel snapshot navigation & Middle-pane smooth auto-scroll.
+	// Live-follow vs. time-travel snapshot navigation.
 	followLive         bool
 	selectedTurnID     int
 	selectedStepID     string
 	lastRenderedTurnID int
 	lastRenderedStepID string
 	collapsedTurns     map[int]bool
-	middlePinnedBottom bool
-	middleWheelTag     struct{}
-	middleWheelRemPx   float64
-	lastMiddleScrollAt time.Time
-	scrollBottomBtn    widget.Clickable
-	// middleHeights caches the measured height of each Middle-pane block, by
-	// index, at list width middleHeightsW (0 means not measured yet); the
-	// Middle scrollbar maps scroll positions in pixels through it.
-	middleHeights  []int
-	middleHeightsW int
-	middleBar      middleScrollbar
-	// middleMeasureOps receives the discarded drawing of measureMiddleBlocks.
-	middleMeasureOps op.Ops
+
+	// left, middle, and right hold the scroll state of the three panes.
+	left, middle, right scrollPane
+	// view is the visible part of the pane item being laid out, or nil when
+	// everything must be drawn (see itemView).
+	view *itemView
 	// stickyBtn is the header kept at the top of the Middle pane for the
 	// expanded block whose own header is scrolled out of view; clicking it
 	// runs stickyCollapse, which collapses block stickyIndex.
 	stickyBtn      widget.Clickable
 	stickyCollapse func()
 	stickyIndex    int
+	// compaction is the state of the card shown while a compaction runs.
+	compaction compactionView
 
 	// Interactive widget state caches (UI thread only).
-	leftList        widget.List
-	middleList      layout.List
-	rightList       widget.List
 	attachChipsList widget.List
 	composer        widget.Editor
-	submitting      bool // a submitComposer send is in flight
+	composerPad     gesture.Click // the padding around the composer's text
+	submitting      bool          // a submitComposer send is in flight
 	attachBtn       widget.Clickable
 	attachDelClicks map[uint64]*widget.Clickable
 	sendBtn         widget.Clickable
@@ -300,12 +292,13 @@ type App struct {
 	reasonClick     map[narrationKey]*widget.Clickable
 	requestViews    map[int]*requestView
 	copyClicks      map[string]*widget.Clickable
-	selectables     map[string]*widget.Selectable
-	mdCache         map[string]cachedMarkdown
+	sources         map[string]*sourceText
+	toolArgs        map[toolCardKey]toolArguments
+	mdCache         map[string]*cachedMarkdown
 	composerDropTag struct{}
 
 	// widgetLastUse records the frame (counted by widgetFrame) in which each
-	// copyClicks and selectables entry was last laid out; see sweepWidgetState.
+	// copyClicks and sources entry was last laid out; see sweepWidgetState.
 	widgetFrame   uint64
 	widgetLastUse map[widgetUseKey]uint64
 
@@ -352,50 +345,50 @@ func NewApp(eng *engine.Engine) *App {
 	// only for local Markdown images.
 	harnessDir := eng.HarnessDir()
 	return &App{
-		eng:                eng,
-		th:                 newAceTheme(),
-		workspaceDir:       tel.WorkspaceDir,
-		harnessDir:         harnessDir,
-		submitUserInput:    eng.SubmitUserInput,
-		openExternal:       openURL,
-		redraw:             func() {},
-		board:              b,
-		telemetry:          tel,
-		pendingApproval:    appP,
-		pendingDecision:    decP,
-		pendingTLS:         tlsP,
-		followLive:         true,
-		middlePinnedBottom: true,
-		collapsedTurns:     make(map[int]bool),
-		leftList:           widget.List{List: layout.List{Axis: layout.Vertical}},
-		middleList:         layout.List{Axis: layout.Vertical},
-		rightList:          widget.List{List: layout.List{Axis: layout.Vertical}},
-		attachChipsList:    widget.List{List: layout.List{Axis: layout.Horizontal}},
-		composer:           widget.Editor{Submit: true},
-		attachDelClicks:    make(map[uint64]*widget.Clickable),
-		stepClicks:         make(map[string]*widget.Clickable),
-		turnClicks:         make(map[int]*widget.Clickable),
-		toolExpanded:       make(map[toolCardKey]bool),
-		toolToggleClick:    make(map[toolCardKey]*widget.Clickable),
-		toolSpillViews:     make(map[toolCardKey]*spillViewState),
-		reasonToggled:      make(map[narrationKey]reasonToggle),
-		reasonClick:        make(map[narrationKey]*widget.Clickable),
-		requestViews:       make(map[int]*requestView),
-		copyClicks:         make(map[string]*widget.Clickable),
-		selectables:        make(map[string]*widget.Selectable),
-		mdCache:            make(map[string]cachedMarkdown),
-		previews:           newPreviewCache(previewCacheBudget),
-		decodeSlots:        make(chan struct{}, maxConcurrentDecodes),
-		localImages:        make(map[string]*localImageRef),
-		decisionAnswers:    make(map[string]any),
-		decisionClicks:     make(map[decisionOptionKey]*widget.Clickable),
-		decisionSliders:    make(map[string]*widget.Float),
-		decisionEditors:    make(map[string]*widget.Editor),
-		quizExpanded:       make(map[int]bool),
-		quizToggleBtn:      make(map[int]*widget.Clickable),
-		quizPicked:         make(map[quizQuestionKey]string),
-		quizOptClicks:      make(map[quizOptionKey]*widget.Clickable),
-		panelRuntimes:      make(map[string]*panelRuntime),
+		eng:             eng,
+		th:              newAceTheme(),
+		workspaceDir:    tel.WorkspaceDir,
+		harnessDir:      harnessDir,
+		submitUserInput: eng.SubmitUserInput,
+		openExternal:    openURL,
+		redraw:          func() {},
+		board:           b,
+		telemetry:       tel,
+		pendingApproval: appP,
+		pendingDecision: decP,
+		pendingTLS:      tlsP,
+		followLive:      true,
+		left:            newScrollPane(),
+		middle:          newScrollPane(),
+		right:           newScrollPane(),
+		collapsedTurns:  make(map[int]bool),
+		attachChipsList: widget.List{List: layout.List{Axis: layout.Horizontal}},
+		composer:        widget.Editor{Submit: true},
+		attachDelClicks: make(map[uint64]*widget.Clickable),
+		stepClicks:      make(map[string]*widget.Clickable),
+		turnClicks:      make(map[int]*widget.Clickable),
+		toolExpanded:    make(map[toolCardKey]bool),
+		toolToggleClick: make(map[toolCardKey]*widget.Clickable),
+		toolSpillViews:  make(map[toolCardKey]*spillViewState),
+		reasonToggled:   make(map[narrationKey]reasonToggle),
+		reasonClick:     make(map[narrationKey]*widget.Clickable),
+		requestViews:    make(map[int]*requestView),
+		copyClicks:      make(map[string]*widget.Clickable),
+		sources:         make(map[string]*sourceText),
+		toolArgs:        make(map[toolCardKey]toolArguments),
+		mdCache:         make(map[string]*cachedMarkdown),
+		previews:        newPreviewCache(previewCacheBudget),
+		decodeSlots:     make(chan struct{}, maxConcurrentDecodes),
+		localImages:     make(map[string]*localImageRef),
+		decisionAnswers: make(map[string]any),
+		decisionClicks:  make(map[decisionOptionKey]*widget.Clickable),
+		decisionSliders: make(map[string]*widget.Float),
+		decisionEditors: make(map[string]*widget.Editor),
+		quizExpanded:    make(map[int]bool),
+		quizToggleBtn:   make(map[int]*widget.Clickable),
+		quizPicked:      make(map[quizQuestionKey]string),
+		quizOptClicks:   make(map[quizOptionKey]*widget.Clickable),
+		panelRuntimes:   make(map[string]*panelRuntime),
 	}
 }
 
@@ -460,7 +453,7 @@ func (a *App) Run(w *app.Window) error {
 	icon := newWindowIcon(w)
 
 	w.Option(
-		app.Title("ace — Human-in-the-Loop Coding Harness"),
+		app.Title("ace"),
 		app.Size(unit.Dp(1380), unit.Dp(860)),
 	)
 
@@ -596,8 +589,7 @@ func (a *App) layoutRoot(gtx layout.Context) layout.Dimensions {
 	// three panes update consistently on the exact same frame.
 	if a.jumpLiveBtn.Clicked(gtx) && board != nil {
 		a.selectStep(board.ActiveTurnID, board.ActiveStepID, true)
-		a.middlePinnedBottom = true
-		a.middleWheelRemPx = 0
+		a.middle.attach()
 		gtx.Execute(op.InvalidateCmd{})
 	}
 
@@ -607,8 +599,7 @@ func (a *App) layoutRoot(gtx layout.Context) layout.Dimensions {
 		// If a previously clicked placeholder/pending step was replaced in ApplyUpdate,
 		// snap cleanly back to the active live step rather than showing a blank state.
 		a.selectStep(board.ActiveTurnID, board.ActiveStepID, true)
-		a.middlePinnedBottom = true
-		a.middleWheelRemPx = 0
+		a.middle.attach()
 	} else {
 		a.selectStep(a.selectedTurnID, a.selectedStepID, a.followLive)
 	}
@@ -757,19 +748,19 @@ func (a *App) layoutRoot(gtx layout.Context) layout.Dimensions {
 // selectStep switches the selected turn/step and resets Middle/Right scroll
 // state immediately so panes laid out later in the same frame render cleanly.
 func (a *App) selectStep(turnID int, stepID string, followLive bool) {
+	stayedLive := a.followLive && followLive
 	a.followLive = followLive
 	a.selectedTurnID = turnID
 	a.selectedStepID = stepID
 	if a.selectedTurnID != a.lastRenderedTurnID || a.selectedStepID != a.lastRenderedStepID {
 		if a.lastRenderedStepID != "" {
-			a.middleList.Position = layout.Position{}
-			a.rightList.Position = layout.Position{}
-			a.middleWheelRemPx = 0
-			a.lastMiddleScrollAt = time.Time{}
-			a.middlePinnedBottom = followLive
-			a.middleHeights = a.middleHeights[:0]
-			a.middleBar.dragging = false
+			a.middle.reset(followLive)
 			a.stickyCollapse = nil
+			// The live thoughts carry over from one live step to the next, so
+			// the Right pane stays where it is.
+			if !stayedLive {
+				a.right.reset(followLive)
+			}
 		}
 		a.lastRenderedTurnID = a.selectedTurnID
 		a.lastRenderedStepID = a.selectedStepID
@@ -798,7 +789,7 @@ func (a *App) layoutLeftPane(gtx layout.Context, board *hitl.Board) layout.Dimen
 						lbl.Color = uiPalette.TextMuted
 						return layout.Inset{Left: unit.Dp(12), Right: unit.Dp(12)}.Layout(gtx, lbl.Layout)
 					}
-					return material.List(a.th, &a.leftList).Layout(gtx, len(board.Turns), func(gtx layout.Context, idx int) layout.Dimensions {
+					return a.left.layout(gtx, len(board.Turns), sidePaneOptions(false), a.paneItem(func(gtx layout.Context, idx int) layout.Dimensions {
 						tb := board.Turns[idx]
 						bot := unit.Dp(6)
 						if idx == len(board.Turns)-1 {
@@ -807,7 +798,7 @@ func (a *App) layoutLeftPane(gtx layout.Context, board *hitl.Board) layout.Dimen
 						return layout.Inset{Left: unit.Dp(12), Right: unit.Dp(12), Bottom: bot}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 							return a.layoutTurnGroup(gtx, board, tb)
 						})
-					})
+					}))
 				}),
 			)
 		}),
@@ -876,7 +867,7 @@ func (a *App) layoutTurnGroup(gtx layout.Context, board *hitl.Board, tb *hitl.Tu
 								}),
 								layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 									lbl := material.Body2(a.th, t.Title)
-									lbl.TextSize = unit.Sp(14)
+									lbl.TextSize = secondaryTextSize
 									lbl.Color = uiPalette.Text
 									if t.Status == hitl.TaskPending && !isSelected {
 										lbl.Color = uiPalette.TextMuted
@@ -888,7 +879,7 @@ func (a *App) layoutTurnGroup(gtx layout.Context, board *hitl.Board, tb *hitl.Tu
 									if !isLive {
 										return layout.Dimensions{}
 									}
-									return drawPill(gtx, a.th, "LIVE", uiPalette.Good, uiPalette.GoodBg)
+									return drawOutlinedPill(gtx, a.th, "LIVE", uiPalette.Good, uiPalette.GoodBg, uiPalette.GoodEdge)
 								}),
 							)
 						})
@@ -1082,8 +1073,7 @@ func (a *App) layoutMiddlePane(
 				a.lastScrolledPromptKey = ""
 			} else if activePromptKey != a.lastScrolledPromptKey && len(blocks) > 0 {
 				a.lastScrolledPromptKey = activePromptKey
-				a.middlePinnedBottom = true
-				a.middleWheelRemPx = 0
+				a.middle.attach()
 				gtx.Execute(op.InvalidateCmd{})
 			}
 
@@ -1110,8 +1100,13 @@ func (a *App) layoutMiddlePane(
 					})
 				})
 			}
+			if progress := tel.CompactionProgress; progress != nil && !viewingSnapshot {
+				add(func(gtx layout.Context) layout.Dimensions {
+					return a.layoutCompactionCard(gtx, progress)
+				})
+			}
 
-			return a.layoutSmoothMiddleList(gtx, blocks, viewingSnapshot)
+			return a.layoutMiddleBlocks(gtx, blocks, viewingSnapshot)
 		}),
 		layout.Rigid(drawDividerH),
 
@@ -1163,7 +1158,12 @@ func (a *App) layoutUserRequest(gtx layout.Context, turnID int, req string) layo
 	if cpClk.Clicked(gtx) {
 		copyToClipboard(gtx, req)
 	}
-	sel := a.selectable(key)
+	src := a.source(key)
+	st := sourceStyle{font: font.Font{Typeface: a.th.Face}, size: bodyTextSize, color: uiPalette.Text, display: displayCode}
+	if !rv.expanded {
+		st.maxRows = requestPreviewLines
+	}
+	cut := false
 	return fillRoundedCard(gtx, uiPalette.AccentSoft, uiPalette.Border, unit.Dp(8), unit.Dp(12), func(gtx layout.Context) layout.Dimensions {
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
@@ -1173,24 +1173,16 @@ func (a *App) layoutUserRequest(gtx layout.Context, turnID int, req string) layo
 				return layout.Inset{Bottom: unit.Dp(4)}.Layout(gtx, lbl.Layout)
 			}),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				// Tabs are expanded for display (Gio draws a tab as a single
-				// space); Copy still copies the original text.
-				lbl := material.Body1(a.th, expandTabs(req, mdTabWidth))
-				lbl.State = sel
-				lbl.TextSize = unit.Sp(15.75)
-				lbl.Color = uiPalette.Text
-				if !rv.expanded {
-					lbl.MaxLines = requestPreviewLines
-				}
-				return layoutSelectableLabel(gtx, lbl)
+				var dims layout.Dimensions
+				dims, cut = a.layoutSourceText(gtx, src, req, st)
+				return dims
 			}),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				return layout.Inset{Top: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							// Laid out after the text, so Truncated reports
-							// this frame's layout.
-							if !rv.expanded && !sel.Truncated() {
+							// Laid out after the text, which sets cut.
+							if !rv.expanded && !cut {
 								return layout.Dimensions{}
 							}
 							label := "Show full request"
@@ -1211,280 +1203,63 @@ func (a *App) layoutUserRequest(gtx layout.Context, turnID int, req string) layo
 	})
 }
 
-const (
-	// middleBarMinor is the width of the Middle scrollbar's indicator and
-	// middleBarPad the padding around it, as in material.Scrollbar.
-	middleBarMinor = unit.Dp(6)
-	middleBarPad   = unit.Dp(2)
-	// middleAttachSlop is how close to the end of the Middle pane a downward
-	// scroll must come to re-attach auto-follow. Streamed content can grow
-	// the pane between frames, so requiring the exact end would let a busy
-	// stream keep the user from ever reaching it.
-	middleAttachSlop = unit.Dp(48)
-	// maxScrollFrameDt bounds the time step, in seconds, of one frame of
-	// Middle-pane scroll animation. The bound is loose so that the animation
-	// keeps pace with the clock through slow frames instead of stalling and
-	// then catching up.
-	maxScrollFrameDt = 0.25
-)
-
-// layoutSmoothMiddleList renders the Middle pane's block stream with:
-//   - a container-edge scrollbar (horizontal padding inside list items,
-//     matching 18dp bottom margin on the bottommost block) that maps the
-//     scroll position in pixels (see middleScrollbar);
-//   - 60/120+ FPS exponential smooth wheel scrolling (positioned below child
-//     widgets in the Z-stack so flowchart pan/zoom still receives wheel events);
-//   - smooth auto-follow when attached to the bottom, immediate detach on
-//     upward scroll/drag, re-attachment when a downward scroll reaches the end,
-//     and a floating down-arrow button to glide back to bottom;
-//   - the header of an expanded block scrolled past the top kept in view, so
-//     the block can be collapsed from anywhere within it.
-func (a *App) layoutSmoothMiddleList(gtx layout.Context, blocks []middleBlock, viewingSnapshot bool) layout.Dimensions {
+// layoutMiddleBlocks lays out the Middle pane's block stream (see scrollPane).
+// The header of an expanded block scrolled past the top stays in view, so the
+// block can be collapsed from anywhere within it.
+func (a *App) layoutMiddleBlocks(gtx layout.Context, blocks []middleBlock, viewingSnapshot bool) layout.Dimensions {
 	n := len(blocks)
-	listW := max(0, gtx.Constraints.Max.X-gtx.Dp(middleBarMinor+2*middleBarPad))
-	viewH := gtx.Constraints.Max.Y
-	a.syncMiddleHeights(n, listW)
-
-	if a.scrollBottomBtn.Clicked(gtx) {
-		a.middlePinnedBottom = true
-		a.middleWheelRemPx = 0
-		pos := a.middleList.Position
-		if keepWindow := pos.Count + 4; n > keepWindow && pos.First < n-keepWindow {
-			a.middleList.Position.First = n - keepWindow
-			a.middleList.Position.Offset = 0
-		}
-		if !viewingSnapshot {
-			a.followLive = true
-		}
-		gtx.Execute(op.InvalidateCmd{})
-	}
 	if a.stickyBtn.Clicked(gtx) && a.stickyCollapse != nil {
 		a.stickyCollapse()
 		// Show the collapsed block's header where the sticky header was;
 		// attached to the bottom, the pane stays at the bottom instead.
-		if !a.middlePinnedBottom && a.stickyIndex < n {
-			a.middleList.Position.First = a.stickyIndex
-			a.middleList.Position.Offset = 0
+		if !a.middle.attached && a.stickyIndex < n {
+			a.middle.list.Position.First = a.stickyIndex
+			a.middle.list.Position.Offset = 0
 		}
-		a.middleWheelRemPx = 0
+		a.middle.wheelRemPx = 0
 		gtx.Execute(op.InvalidateCmd{})
 	}
 	a.stickyCollapse = nil
 
-	// Drain wheel/trackpad scroll events from the smooth scroller layer.
-	for {
-		ev, ok := gtx.Event(pointer.Filter{
-			Target:  &a.middleWheelTag,
-			Kinds:   pointer.Scroll,
-			ScrollY: pointer.ScrollRange{Min: -10_000, Max: 10_000},
-		})
-		if !ok {
-			break
-		}
-		pe, ok := ev.(pointer.Event)
-		if !ok || pe.Kind != pointer.Scroll || pe.Scroll.Y == 0 {
-			continue
-		}
-		if pe.Scroll.Y < 0 {
-			// Intentional upward scroll detaches auto-follow immediately.
-			a.middlePinnedBottom = false
-			if a.middleWheelRemPx > 0 {
-				a.middleWheelRemPx = 0
+	opts := paneOptions{
+		frozen:      viewingSnapshot,
+		button:      unit.Dp(38),
+		buttonInset: layout.Inset{Right: unit.Dp(24), Bottom: unit.Dp(18)},
+		onToEnd: func() {
+			if !viewingSnapshot {
+				a.followLive = true
 			}
-		} else if a.middleWheelRemPx < 0 {
-			a.middleWheelRemPx = 0
-		}
-		a.middleWheelRemPx += float64(pe.Scroll.Y)
+		},
+		overlay: func(gtx layout.Context, listW int) { a.layoutMiddleSticky(gtx, blocks, listW) },
 	}
+	return a.middle.layout(gtx, n, opts, a.paneItem(func(gtx layout.Context, idx int) layout.Dimensions {
+		return middleItemInset(idx, n).Layout(gtx, blocks[idx].layout)
+	}))
+}
 
-	// A scrollbar press or drag positions the list directly.
-	if frac, ok := a.middleBar.update(gtx, a.middleBarGeometry(gtx, n, viewH)); ok {
-		a.middleWheelRemPx = 0
-		if frac < 1 {
-			a.middlePinnedBottom = false
-		}
-		a.scrollMiddleTo(gtx, frac, n, viewH)
+// sidePaneOptions are the scroll options of the Left and Right panes.
+func sidePaneOptions(frozen bool) paneOptions {
+	return paneOptions{
+		frozen:      frozen,
+		button:      unit.Dp(30),
+		buttonInset: layout.Inset{Right: unit.Dp(18), Bottom: unit.Dp(12)},
 	}
-	scrollingDown := a.middleWheelRemPx > 0
+}
 
-	now := gtx.Now
-	if now.IsZero() {
-		now = time.Now()
+// paneItem adapts w to a scrollPane, keeping a.view current while each item
+// is laid out.
+func (a *App) paneItem(w func(gtx layout.Context, idx int) layout.Dimensions) paneItem {
+	return func(gtx layout.Context, idx int, view *itemView) layout.Dimensions {
+		defer a.withView(view)()
+		return w(gtx, idx)
 	}
-	animating := false
-	stepDt := func() float64 {
-		animating = true
-		dt := 1.0 / 60.0
-		if !a.lastMiddleScrollAt.IsZero() {
-			if d := now.Sub(a.lastMiddleScrollAt).Seconds(); d > 0 {
-				dt = min(d, maxScrollFrameDt)
-			}
-		}
-		a.lastMiddleScrollAt = now
-		return dt
-	}
+}
 
-	if math.Abs(a.middleWheelRemPx) >= 0.5 {
-		alpha := 1.0 - math.Exp(-24.0*stepDt())
-		step := a.middleWheelRemPx * alpha
-		if math.Abs(a.middleWheelRemPx) < 2.0 {
-			step = a.middleWheelRemPx
-		}
-		intStep := int(math.Round(step))
-		if intStep == 0 {
-			if a.middleWheelRemPx > 0 {
-				intStep = 1
-			} else {
-				intStep = -1
-			}
-		}
-		pos := a.middleList.Position
-		if intStep > 0 && pos.Count > 0 && pos.First+pos.Count >= n {
-			maxDown := -pos.OffsetLast
-			if maxDown <= 0 {
-				intStep = 0
-				a.middleWheelRemPx = 0
-			} else if intStep > maxDown {
-				intStep = maxDown
-				a.middleWheelRemPx = 0
-			}
-		}
-		a.middleList.Position.Offset += intStep
-		a.middleWheelRemPx -= float64(intStep)
-
-		pos = a.middleList.Position
-		if pos.First == 0 && pos.Offset <= 0 && a.middleWheelRemPx < 0 {
-			a.middleList.Position.Offset = 0
-			a.middleWheelRemPx = 0
-		}
-		if !pos.BeforeEnd && a.middleWheelRemPx > 0 {
-			a.middleWheelRemPx = 0
-		}
-		if math.Abs(a.middleWheelRemPx) >= 0.5 {
-			gtx.Execute(op.InvalidateCmd{})
-		} else {
-			a.middleWheelRemPx = 0
-			animating = false
-		}
-	} else {
-		a.middleWheelRemPx = 0
-		if a.middlePinnedBottom && !a.middleBar.dragging && a.middleList.Position.BeforeEnd && n > 0 {
-			pos := a.middleList.Position
-			if keepWindow := pos.Count + 6; pos.Count > 0 && n > keepWindow && pos.First < n-keepWindow {
-				a.middleList.Position.First = n - (pos.Count + 4)
-				a.middleList.Position.Offset = 0
-				pos = a.middleList.Position
-			}
-			remPx := max(0, -pos.OffsetLast)
-			avg := a.middleAvgHeight(gtx, n)
-			for i := pos.First + pos.Count; i < n; i++ {
-				remPx += a.middleHeight(i, avg)
-			}
-			if remPx > 0 {
-				alpha := 1.0 - math.Exp(-18.0*stepDt())
-				step := int(math.Ceil(float64(remPx) * alpha))
-				minStep := gtx.Dp(unit.Dp(2))
-				if minStep < 2 {
-					minStep = 2
-				}
-				if step < minStep {
-					step = minStep
-				}
-				if step > remPx {
-					step = remPx
-				}
-				a.middleList.Position.Offset += step
-				gtx.Execute(op.InvalidateCmd{})
-			}
-		}
-	}
-	if !animating {
-		a.lastMiddleScrollAt = time.Time{}
-	}
-
-	preFirst := a.middleList.Position.First
-	preOffset := a.middleList.Position.Offset
-
-	return layout.Stack{}.Layout(gtx,
-		layout.Stacked(func(gtx layout.Context) layout.Dimensions {
-			size := gtx.Constraints.Max
-			lgtx := gtx
-			lgtx.Constraints.Max.X = listW
-			lgtx.Constraints.Min.X = min(lgtx.Constraints.Min.X, listW)
-			a.middleList.Layout(lgtx, n, func(gtx layout.Context, idx int) layout.Dimensions {
-				m := op.Record(gtx.Ops)
-				itemDims := middleItemInset(idx, n).Layout(gtx, blocks[idx].layout)
-				itemCall := m.Stop()
-
-				if itemDims.Size.X > 0 && itemDims.Size.Y > 0 {
-					area := clip.Rect{Max: itemDims.Size}.Push(gtx.Ops)
-					pass := pointer.PassOp{}.Push(gtx.Ops)
-					event.Op(gtx.Ops, &a.middleWheelTag)
-					pass.Pop()
-					area.Pop()
-				}
-				itemCall.Add(gtx.Ops)
-				a.middleHeights[idx] = itemDims.Size.Y
-				return itemDims
-			})
-
-			after := a.middleList.Position
-			if after.OffsetLast > 0 && (after.First > 0 || after.Offset > 0) {
-				if after.First == 0 && after.Offset < after.OffsetLast {
-					a.middleList.Position.Offset = 0
-				} else {
-					a.middleList.Position.Offset -= after.OffsetLast
-				}
-				gtx.Execute(op.InvalidateCmd{})
-			}
-			// Measure every block when the scrollbar asks to, and while the
-			// pointer is on the bar whenever a block has no height yet (it
-			// is new, or the step or width changed). This runs after the
-			// list, so the blocks have handled this frame's input, and the
-			// bar below is drawn with the measured heights.
-			if a.middleBar.measure || (a.middleBar.overBar && slices.Contains(a.middleHeights, 0)) {
-				a.middleBar.measure = false
-				a.measureMiddleBlocks(lgtx, blocks)
-			}
-			movedUp := after.First < preFirst || (after.First == preFirst && after.Offset < preOffset)
-			// The end counts as reached within middleAttachSlop of it when
-			// scrolling down, since the stream may have grown the content
-			// since the scroll step was computed.
-			nearEnd := !after.BeforeEnd || (after.First+after.Count >= n && -after.OffsetLast <= gtx.Dp(middleAttachSlop))
-			switch {
-			case a.middleBar.dragging:
-			case movedUp && after.BeforeEnd:
-				a.middlePinnedBottom = false
-				// Upward wheel momentum continues: moving into an earlier
-				// block renumbers First, which is not a reason to stop.
-				if a.middleWheelRemPx > 0 {
-					a.middleWheelRemPx = 0
-				}
-			case viewingSnapshot:
-			case !after.BeforeEnd && a.middleWheelRemPx >= 0, scrollingDown && nearEnd:
-				a.middlePinnedBottom = true
-			}
-			if a.middlePinnedBottom && !a.middleBar.dragging && after.BeforeEnd {
-				gtx.Execute(op.InvalidateCmd{})
-			}
-			return layout.Dimensions{Size: size}
-		}),
-		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
-			a.layoutMiddleBar(gtx, a.middleBarGeometry(gtx, n, viewH), listW)
-			a.layoutMiddleSticky(gtx, blocks, listW)
-			return layout.Dimensions{}
-		}),
-		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
-			if a.middlePinnedBottom || !a.middleList.Position.BeforeEnd {
-				return layout.Dimensions{}
-			}
-			return layout.SE.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-				return layout.Inset{Right: unit.Dp(24), Bottom: unit.Dp(18)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-					return drawScrollToBottomButton(gtx, &a.scrollBottomBtn)
-				})
-			})
-		}),
-	)
+// withView sets a.view and returns a function that restores it.
+func (a *App) withView(view *itemView) (restore func()) {
+	prev := a.view
+	a.view = view
+	return func() { a.view = prev }
 }
 
 // middleItemPads returns the vertical padding around block idx of the n
@@ -1507,268 +1282,6 @@ func middleItemInset(idx, n int) layout.Inset {
 	return layout.Inset{Top: top, Bottom: bottom, Left: unit.Dp(18), Right: unit.Dp(18)}
 }
 
-// measureMiddleBlocks records the height of every Middle-pane block that the
-// list did not just lay out, by laying it out once more with input disabled
-// and discarding what it draws. gtx is the list's context. With every height
-// measured, the scrollbar maps positions exactly instead of through estimates
-// that change as blocks come into view, which would move the content
-// unevenly, and even backwards, under a steady drag. Since this lays out the
-// whole step, it runs only while the scrollbar is in use (see
-// layoutSmoothMiddleList), not on every frame.
-func (a *App) measureMiddleBlocks(gtx layout.Context, blocks []middleBlock) {
-	pos := a.middleList.Position
-	mgtx := gtx
-	mgtx.Ops = &a.middleMeasureOps
-	mgtx.Source = gtx.Source.Disabled()
-	// The main-axis constraints layout.List gives its children.
-	mgtx.Constraints.Min.Y = 0
-	mgtx.Constraints.Max.Y = 1e6
-	for i, b := range blocks {
-		if i >= len(a.middleHeights) {
-			break
-		}
-		if i >= pos.First && i < pos.First+pos.Count {
-			continue
-		}
-		a.middleMeasureOps.Reset()
-		a.middleHeights[i] = middleItemInset(i, len(blocks)).Layout(mgtx, b.layout).Size.Y
-	}
-	a.middleMeasureOps.Reset()
-}
-
-// syncMiddleHeights sizes the block height cache for n blocks laid out at
-// width, dropping every measurement when the width changed.
-func (a *App) syncMiddleHeights(n, width int) {
-	if width != a.middleHeightsW {
-		a.middleHeightsW = width
-		clear(a.middleHeights)
-	}
-	if len(a.middleHeights) > n {
-		a.middleHeights = a.middleHeights[:n]
-	}
-	if k := n - len(a.middleHeights); k > 0 {
-		a.middleHeights = append(a.middleHeights, make([]int, k)...)
-	}
-}
-
-// middleAvgHeight returns the average measured height of the first n
-// Middle-pane blocks, or a typical block height when none is measured.
-func (a *App) middleAvgHeight(gtx layout.Context, n int) int {
-	sum, known := 0, 0
-	for _, h := range a.middleHeights[:min(n, len(a.middleHeights))] {
-		if h > 0 {
-			sum += h
-			known++
-		}
-	}
-	if known == 0 {
-		return gtx.Dp(unit.Dp(72))
-	}
-	return sum / known
-}
-
-// middleHeight returns block i's measured height, or avg if it has none.
-func (a *App) middleHeight(i, avg int) int {
-	if i < len(a.middleHeights) && a.middleHeights[i] > 0 {
-		return a.middleHeights[i]
-	}
-	return avg
-}
-
-// middleExtent estimates the height of all n Middle-pane blocks and how far
-// the pane is scrolled down into them, in pixels. Unmeasured blocks count at
-// the average measured height.
-func (a *App) middleExtent(gtx layout.Context, n int) (total, top int) {
-	avg := a.middleAvgHeight(gtx, n)
-	first := min(a.middleList.Position.First, n)
-	for i := range n {
-		h := a.middleHeight(i, avg)
-		if i < first {
-			top += h
-		}
-		total += h
-	}
-	return total, top + a.middleList.Position.Offset
-}
-
-// scrollMiddleTo scrolls the Middle list so that the fraction frac of the
-// content's scrollable height lies above the pane; 1 scrolls to the end.
-func (a *App) scrollMiddleTo(gtx layout.Context, frac float32, n, viewH int) {
-	if n == 0 {
-		return
-	}
-	total, _ := a.middleExtent(gtx, n)
-	top := int(math.Round(float64(frac) * float64(max(total-viewH, 0))))
-	if frac >= 1 {
-		// Past the last block: the list stops at its end, which the
-		// estimate may place too high.
-		top = total
-	}
-	avg := a.middleAvgHeight(gtx, n)
-	i := 0
-	for ; i < n-1; i++ {
-		h := a.middleHeight(i, avg)
-		if top < h {
-			break
-		}
-		top -= h
-	}
-	a.middleList.Position.First = i
-	a.middleList.Position.Offset = top
-}
-
-// middleScrollbar is the Middle pane's scrollbar. The pane's blocks range
-// from one line to thousands of pixels tall, so the scrollbar maps the scroll
-// position in pixels, through the measured block heights, rather than in rows
-// as material.Scrollbar does; and it positions the list from where the
-// pointer is rather than by how far it moved, so a dragged indicator stays
-// under the pointer. When the pointer reaches the bar or presses it, every
-// block is measured (see measureMiddleBlocks), so a drag maps exactly.
-type middleScrollbar struct {
-	drag     gesture.Drag
-	hover    gesture.Hover // over the indicator
-	hovered  bool
-	dragging bool
-	grab     float32 // pointer offset from the indicator's top, in pixels
-	frac     float32 // scroll fraction the press or drag asks for
-	// thumb is the indicator's length when the drag began; it is kept while
-	// dragging, since the heights it comes from can still change (a block
-	// that is streaming, or every block when a press measures them).
-	thumb int
-	// barHover tracks the pointer over the whole bar; overBar is its state.
-	barHover gesture.Hover
-	overBar  bool
-	// measure asks layoutSmoothMiddleList to measure every block this frame.
-	measure bool
-}
-
-// barGeometry is the layout of the Middle scrollbar, in pixels.
-type barGeometry struct {
-	scrollable bool
-	pad        int     // padding at each end of the track
-	track      int     // length of the track between the paddings
-	thumb      int     // length of the indicator
-	frac       float32 // scroll fraction: 0 at the top, 1 at the end
-}
-
-// middleBarGeometry lays out the Middle scrollbar along a viewH-pixel pane
-// showing n blocks at the list's current position.
-func (a *App) middleBarGeometry(gtx layout.Context, n, viewH int) barGeometry {
-	pad := gtx.Dp(middleBarPad)
-	g := barGeometry{pad: pad, track: viewH - 2*pad}
-	pos := a.middleList.Position
-	atTop := pos.First == 0 && pos.Offset <= 0
-	if n == 0 || g.track <= 0 || (atTop && !pos.BeforeEnd) {
-		// Everything fits.
-		return g
-	}
-	g.scrollable = true
-	total, top := a.middleExtent(gtx, n)
-	total = max(total, viewH+1)
-	switch {
-	case a.middleBar.dragging:
-		g.frac = a.middleBar.frac
-	case !pos.BeforeEnd:
-		g.frac = 1
-	case atTop:
-		g.frac = 0
-	default:
-		g.frac = min(max(float32(top)/float32(total-viewH), 0), 1)
-	}
-	thumb := int(float32(g.track) * float32(viewH) / float32(total))
-	if a.middleBar.dragging {
-		thumb = a.middleBar.thumb
-	}
-	g.thumb = min(max(thumb, gtx.Dp(a.th.FingerSize)), g.track)
-	return g
-}
-
-// update handles input on the scrollbar laid out last frame with geometry g.
-// It reports the scroll fraction that a press or drag asks for, if any. A
-// press on the track off the indicator centers the indicator there.
-func (sb *middleScrollbar) update(gtx layout.Context, g barGeometry) (float32, bool) {
-	sb.hovered = sb.hover.Update(gtx.Source)
-	over := sb.barHover.Update(gtx.Source)
-	if over && !sb.overBar {
-		// Measure as the pointer arrives, so that a press then starts from
-		// exact geometry.
-		sb.measure = true
-	}
-	sb.overBar = over
-	moved := false
-	for {
-		ev, ok := sb.drag.Update(gtx.Metric, gtx.Source, gesture.Vertical)
-		if !ok {
-			break
-		}
-		y := ev.Position.Y - float32(g.pad)
-		switch ev.Kind {
-		case pointer.Press:
-			if !g.scrollable {
-				continue
-			}
-			// A touch press arrives without hovering first; measuring again
-			// also catches blocks that changed size off screen.
-			sb.measure = true
-			sb.dragging = true
-			sb.thumb = g.thumb
-			sb.grab = y - g.frac*float32(g.track-g.thumb)
-			if sb.grab < 0 || sb.grab > float32(g.thumb) {
-				sb.grab = float32(g.thumb) / 2
-			}
-		case pointer.Drag:
-			if !sb.dragging {
-				continue
-			}
-		default: // pointer.Release or pointer.Cancel
-			sb.dragging = false
-			continue
-		}
-		travel := float32(g.track - g.thumb)
-		if travel <= 0 {
-			continue
-		}
-		sb.frac = min(max((y-sb.grab)/travel, 0), 1)
-		moved = true
-	}
-	return sb.frac, moved
-}
-
-// layoutMiddleBar draws the Middle scrollbar with geometry g in the pane's
-// columns from x to its right edge, and registers its input areas.
-func (a *App) layoutMiddleBar(gtx layout.Context, g barGeometry, x int) {
-	if !g.scrollable {
-		return
-	}
-	sb := &a.middleBar
-	size := image.Pt(gtx.Constraints.Max.X-x, gtx.Constraints.Max.Y)
-	defer op.Offset(image.Pt(x, 0)).Push(gtx.Ops).Pop()
-
-	area := clip.Rect{Max: size}.Push(gtx.Ops)
-	sb.drag.Add(gtx.Ops)
-	// The wheel scrolls the pane over its scrollbar too.
-	pass := pointer.PassOp{}.Push(gtx.Ops)
-	event.Op(gtx.Ops, &a.middleWheelTag)
-	sb.barHover.Add(gtx.Ops)
-	pass.Pop()
-	area.Pop()
-
-	minor := gtx.Dp(middleBarPad)
-	top := g.pad + int(math.Round(float64(g.frac)*float64(g.track-g.thumb)))
-	thumb := image.Rect(minor, top, size.X-minor, top+g.thumb)
-	col := a.th.Palette.Fg
-	col.A = 150
-	if sb.hovered || sb.dragging {
-		col.A = 200
-	}
-	paint.FillShape(gtx.Ops, col, clip.UniformRRect(thumb, thumb.Dx()/2).Op(gtx.Ops))
-	hover := clip.Rect(thumb).Push(gtx.Ops)
-	pass = pointer.PassOp{}.Push(gtx.Ops)
-	sb.hover.Add(gtx.Ops)
-	pass.Pop()
-	hover.Pop()
-}
-
 // middleBlock is one block of the Middle pane's stream.
 type middleBlock struct {
 	layout layout.Widget
@@ -1789,9 +1302,9 @@ type stickyHeader struct {
 // of the Middle pane while the block's own header is scrolled out of it, as a
 // click target that collapses the block. listW is the width of the list.
 func (a *App) layoutMiddleSticky(gtx layout.Context, blocks []middleBlock, listW int) {
-	pos := a.middleList.Position
+	pos := a.middle.list.Position
 	i := pos.First
-	if i < 0 || i >= len(blocks) || i >= len(a.middleHeights) || blocks[i].sticky == nil {
+	if i < 0 || i >= len(blocks) || i >= len(a.middle.heights) || blocks[i].sticky == nil {
 		return
 	}
 	sh, ok := blocks[i].sticky()
@@ -1800,7 +1313,7 @@ func (a *App) layoutMiddleSticky(gtx layout.Context, blocks []middleBlock, listW
 	}
 	topPad, botPad := middleItemPads(i, len(blocks))
 	// visible is how much of the block's card is still in view.
-	visible := a.middleHeights[i] - gtx.Dp(botPad) - pos.Offset
+	visible := a.middle.heights[i] - gtx.Dp(botPad) - pos.Offset
 	if pos.Offset <= gtx.Dp(topPad) || visible <= 0 {
 		return
 	}
@@ -1812,7 +1325,8 @@ func (a *App) layoutMiddleSticky(gtx layout.Context, blocks []middleBlock, listW
 	}
 	m := op.Record(gtx.Ops)
 	dims := a.stickyBtn.Layout(cgtx, func(gtx layout.Context) layout.Dimensions {
-		return fillRoundedCard(gtx, sh.bg, sh.border, unit.Dp(6), unit.Dp(8), sh.row)
+		// Square corners: the block scrolls past right behind them.
+		return fillRoundedCard(gtx, sh.bg, sh.border, 0, unit.Dp(8), sh.row)
 	})
 	call := m.Stop()
 
@@ -1822,10 +1336,13 @@ func (a *App) layoutMiddleSticky(gtx layout.Context, blocks []middleBlock, listW
 	// The header leaves with the end of its block rather than covering the
 	// block after it.
 	defer op.Offset(image.Pt(inset, min(0, visible-dims.Size.Y))).Push(gtx.Ops).Pop()
+	if visible > dims.Size.Y {
+		drawShadowBelow(gtx, dims.Size)
+	}
 	call.Add(gtx.Ops)
 	area := clip.Rect{Max: dims.Size}.Push(gtx.Ops)
 	pass := pointer.PassOp{}.Push(gtx.Ops)
-	event.Op(gtx.Ops, &a.middleWheelTag)
+	event.Op(gtx.Ops, &a.middle.wheelTag)
 	pass.Pop()
 	area.Pop()
 	a.stickyCollapse = sh.collapse
@@ -2069,13 +1586,16 @@ func reasoningTail(s string) string {
 
 // layoutTail lays out w at its natural height, up to maxH pixels. Taller
 // content shows only its last maxH pixels, fading into bg at the top edge.
-func layoutTail(gtx layout.Context, maxH int, bg color.NRGBA, w layout.Widget) layout.Dimensions {
+func (a *App) layoutTail(gtx layout.Context, maxH int, bg color.NRGBA, w layout.Widget) layout.Dimensions {
 	cgtx := gtx
 	cgtx.Constraints.Min.Y = 0
 	cgtx.Constraints.Max.Y = 1 << 24
+	// w may be drawn shifted up, so it can't tell which part is in view.
+	restore := a.withView(nil)
 	m := op.Record(gtx.Ops)
 	dims := w(cgtx)
 	call := m.Stop()
+	restore()
 	if dims.Size.Y <= maxH {
 		call.Add(gtx.Ops)
 		return dims
@@ -2126,14 +1646,14 @@ func (a *App) layoutNarrationBlock(gtx layout.Context, nk narrationKey, n hitl.N
 				return layout.Flex{Axis: layout.Vertical}.Layout(gtx, header)
 			}
 			th := a.mdTheme(mdThemeOpts{
-				BaseSize:  unit.Sp(14.5),
+				BaseSize:  reasoningTextSize,
 				TextColor: uiPalette.TextMuted,
 				MutedCol:  uiPalette.TextMuted,
 				CodeBg:    uiPalette.Card,
 			})
 			body := func(gtx layout.Context) layout.Dimensions {
 				if mode == reasonLive {
-					return layoutTail(gtx, gtx.Dp(liveReasoningMaxHeight), uiPalette.VioletBg, func(gtx layout.Context) layout.Dimensions {
+					return a.layoutTail(gtx, gtx.Dp(liveReasoningMaxHeight), uiPalette.VioletBg, func(gtx layout.Context) layout.Dimensions {
 						return a.layoutMarkdown(gtx, "reason-live:"+key, reasoningTail(n.Text), th)
 					})
 				}
@@ -2213,57 +1733,83 @@ func (a *App) layoutToolCard(gtx layout.Context, key toolCardKey, tc hitl.ToolCa
 		expanded = !expanded
 		a.toolExpanded[key] = expanded
 	}
-	viaExa := serverToolViaExa(tc)
 
 	return fillRoundedCard(gtx, uiPalette.Card, uiPalette.Border, unit.Dp(6), unit.Dp(8), func(gtx layout.Context) layout.Dimensions {
-		var rows []layout.FlexChild
-		rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+		rows := []layout.FlexChild{layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 			return clk.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 				return a.toolCardHeader(gtx, tc, expanded)
 			})
-		}))
-
+		})}
 		if expanded {
-			var preview *cachedPreview
-			if tc.ToolName == "view_attachment" && len(tc.ImageBytes) > 0 {
-				preview = a.toolImagePreview(key, tc.ImageBytes)
-			}
-			if preview != nil {
-				rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					return layout.Inset{Top: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-						return fillRoundedCard(gtx, uiPalette.Bg, uiPalette.Border, unit.Dp(6), unit.Dp(8), func(gtx layout.Context) layout.Dimensions {
-							return a.layoutToolImagePreview(gtx, tc, preview)
-						})
-					})
-				}))
-			}
-			if tc.ReviewerReason != "" {
-				rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					return layout.Inset{Top: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-						lbl := material.Caption(a.th, "Reviewer: "+tc.ReviewerReason)
-						lbl.Color = uiPalette.TextMuted
-						return lbl.Layout(gtx)
-					})
-				}))
-			}
-			if viaExa {
-				rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					return layout.Inset{Top: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-						lbl := material.Caption(a.th, exaPrivacyNote)
-						lbl.Color = uiPalette.TextMuted
-						return lbl.Layout(gtx)
-					})
-				}))
-			}
-			// The text output is replaced by the image preview while it decodes
-			// or displays, and shown again if the preview fails.
-			showTextOutput := (tc.Output != "" || tc.HasSpill) && (preview == nil || preview.state == previewFailed)
-			if showTextOutput {
-				rows = append(rows, a.toolOutputRow(gtx, key, tc))
-			}
+			rows = append(rows, a.toolCardSections(gtx, key, tc)...)
 		}
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx, rows...)
 	})
+}
+
+// toolCardSections returns the parts of an expanded tool card below its
+// header.
+func (a *App) toolCardSections(gtx layout.Context, key toolCardKey, tc hitl.ToolCard) []layout.FlexChild {
+	var rows []layout.FlexChild
+	var preview *cachedPreview
+	if tc.ToolName == "view_attachment" && len(tc.ImageBytes) > 0 {
+		preview = a.toolImagePreview(key, tc.ImageBytes)
+	}
+	if preview != nil {
+		rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			return layout.Inset{Top: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				return fillRoundedCard(gtx, uiPalette.Bg, uiPalette.Border, unit.Dp(6), unit.Dp(8), func(gtx layout.Context) layout.Dimensions {
+					return a.layoutToolImagePreview(gtx, tc, preview)
+				})
+			})
+		}))
+	}
+	if serverToolViaExa(tc) {
+		rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			return layout.Inset{Top: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				return a.caption(gtx, exaPrivacyNote)
+			})
+		}))
+	}
+	if tc.Arguments != "" {
+		rows = append(rows, a.toolArgumentsSection(gtx, key, tc))
+	}
+	if tc.ReviewerReason != "" || tc.ReviewerSuggestedFix != "" {
+		rows = append(rows, a.toolReviewerSection(key, tc))
+	}
+	if tc.ApprovalNote != "" {
+		rows = append(rows, a.toolSection("YOUR NOTE", nil, func(gtx layout.Context) layout.Dimensions {
+			lbl := material.Body2(a.th, tc.ApprovalNote)
+			lbl.TextSize = secondaryTextSize
+			lbl.Color = uiPalette.Text
+			return lbl.Layout(gtx)
+		}))
+	}
+	output := tc.Output
+	if shellRan(tc) {
+		var extra []string
+		extra, output = splitShellOutput(tc.Output)
+		info := shellOutputInfo(tc, extra)
+		rows = append(rows, a.toolSection("OUTPUT INFO", nil, func(gtx layout.Context) layout.Dimensions {
+			lbl := material.Body2(a.th, info)
+			lbl.TextSize = secondaryTextSize
+			lbl.Color = uiPalette.Text
+			return lbl.Layout(gtx)
+		}))
+	}
+	// The text output is replaced by the image preview while it decodes or
+	// displays, and shown again if the preview fails.
+	if preview == nil || preview.state == previewFailed {
+		switch {
+		case strings.TrimSpace(output) != "" || tc.HasSpill:
+			rows = append(rows, a.toolOutputSection(gtx, key, tc, output))
+		case shellRan(tc):
+			rows = append(rows, a.toolSection("RAW OUTPUT", nil, func(gtx layout.Context) layout.Dimensions {
+				return a.caption(gtx, "The command printed nothing.")
+			}))
+		}
+	}
+	return rows
 }
 
 // toolCardHeader lays out the header row of a tool card: its disclosure
@@ -2392,10 +1938,12 @@ func (a *App) layoutToolImagePreview(gtx layout.Context, tc hitl.ToolCard, p *ca
 	)
 }
 
-// toolOutputRow renders a tool card's text output with spilled-log paging.
-// Page reads run in the background; while one is in flight the current text
-// stays visible, paging clicks are ignored, and the footer shows its progress.
-func (a *App) toolOutputRow(gtx layout.Context, key toolCardKey, tc hitl.ToolCard) layout.FlexChild {
+// toolOutputSection shows a tool card's text output with spilled-log paging.
+// output is what it shows of tc's own output when no page of the spilled log
+// is open. Page reads run in the background; while one is in flight the
+// current text stays visible, paging clicks are ignored, and the footer shows
+// its progress.
+func (a *App) toolOutputSection(gtx layout.Context, key toolCardKey, tc hitl.ToolCard, output string) layout.FlexChild {
 	sv := a.spillView(key)
 	if tc.HasSpill {
 		if !sv.loading {
@@ -2414,47 +1962,45 @@ func (a *App) toolOutputRow(gtx layout.Context, key toolCardKey, tc hitl.ToolCar
 		}
 	}
 
-	displayText := tc.Output
+	displayText := output
+	firstLine := 1
 	if sv.active {
 		switch {
 		case sv.err != "":
 			displayText = "Error loading spilled log: " + sv.err
 		case len(sv.pageStarts) > 0:
-			displayText = sv.text
+			// A page of the log keeps the log's own line numbers.
+			displayText, firstLine = sv.text, sv.startLine
 		}
 	}
 
-	cpClk := a.copyClick("tool:" + key.String())
+	id := "tool:" + key.String()
+	cpClk := a.copyClick(id)
 	if cpClk.Clicked(gtx) {
 		copyToClipboard(gtx, displayText)
 	}
-	return layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-		return layout.Inset{Top: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-			return fillRoundedCard(gtx, uiPalette.Bg, uiPalette.Border, unit.Dp(4), unit.Dp(6), func(gtx layout.Context) layout.Dimensions {
-				return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						// Tabs are expanded for display (Gio draws a tab as a
-						// single space); Copy still copies the original text.
-						lbl := material.Caption(a.th, expandTabs(displayText, mdTabWidth))
-						lbl.State = a.selectable("tool:" + key.String())
-						lbl.Font.Typeface = fonts.MonoTypeface
-						lbl.TextSize = unit.Sp(13)
-						lbl.Color = uiPalette.Text
-						return layoutSelectableLabel(gtx, lbl)
-					}),
-					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return layout.Inset{Top: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-							return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, a.spillFooter(sv, tc, cpClk)...)
-						})
-					}),
-				)
-			})
-		})
+	return a.toolSection("RAW OUTPUT", cpClk, func(gtx layout.Context) layout.Dimensions {
+		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				st := codeStyle(codeTextSize)
+				st.firstLine = firstLine
+				return a.layoutSource(gtx, id, displayText, st)
+			}),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				if !tc.HasSpill {
+					return layout.Dimensions{}
+				}
+				return layout.Inset{Top: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, a.spillFooter(sv)...)
+				})
+			}),
+		)
 	})
 }
 
-// spillFooter builds the paging controls and Copy button under a tool output.
-func (a *App) spillFooter(sv *spillViewState, tc hitl.ToolCard, cpClk *widget.Clickable) []layout.FlexChild {
+// spillFooter builds the paging controls under the output of a call whose
+// full log was spilled.
+func (a *App) spillFooter(sv *spillViewState) []layout.FlexChild {
 	var footer []layout.FlexChild
 	button := func(btn *widget.Clickable, label string, fg, bg color.NRGBA) {
 		footer = append(footer,
@@ -2464,42 +2010,35 @@ func (a *App) spillFooter(sv *spillViewState, tc hitl.ToolCard, cpClk *widget.Cl
 			layout.Rigid(layout.Spacer{Width: unit.Dp(4)}.Layout),
 		)
 	}
-	if tc.HasSpill {
-		if !sv.active {
-			// Pages are also capped by bytes, so long lines yield fewer lines.
-			button(&sv.loadBtn, fmt.Sprintf("Page full log (up to %d lines/page)", spillPageLines), uiPalette.Accent, uiPalette.AccentSoft)
-		} else {
-			info := ""
-			switch {
-			case sv.loading:
-				info = "Loading spilled log…"
-			case sv.err == "" && len(sv.pageStarts) > 0:
-				info = fmt.Sprintf("Spill lines %d–%d of %d (%s B)", sv.startLine, sv.endLine, sv.totalLines, formatDecimalK(sv.totalBytes))
-			}
-			if info != "" {
-				footer = append(footer, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					lbl := material.Caption(a.th, info)
-					lbl.Color = uiPalette.TextMuted
-					return layout.Inset{Right: unit.Dp(8)}.Layout(gtx, lbl.Layout)
-				}))
-			}
-			if !sv.loading {
-				if len(sv.pageStarts) > 1 {
-					button(&sv.prevBtn, "Prev", uiPalette.Text, uiPalette.Card)
-				}
-				if sv.hasMore && len(sv.pageStarts) > 0 {
-					button(&sv.nextBtn, "Next", uiPalette.Text, uiPalette.Card)
-				}
-			}
-			button(&sv.previewBtn, "Preview", uiPalette.TextMuted, uiPalette.Card)
+	if !sv.active {
+		// Pages are also capped by bytes, so long lines yield fewer lines.
+		button(&sv.loadBtn, fmt.Sprintf("Page full log (up to %d lines/page)", spillPageLines), uiPalette.Accent, uiPalette.AccentSoft)
+		return footer
+	}
+	info := ""
+	switch {
+	case sv.loading:
+		info = "Loading spilled log…"
+	case sv.err == "" && len(sv.pageStarts) > 0:
+		info = fmt.Sprintf("Spill lines %d–%d of %d (%s B)", sv.startLine, sv.endLine, sv.totalLines, formatDecimalK(sv.totalBytes))
+	}
+	if info != "" {
+		footer = append(footer, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			return layout.Inset{Right: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				return a.caption(gtx, info)
+			})
+		}))
+	}
+	if !sv.loading {
+		if len(sv.pageStarts) > 1 {
+			button(&sv.prevBtn, "Prev", uiPalette.Text, uiPalette.Card)
+		}
+		if sv.hasMore && len(sv.pageStarts) > 0 {
+			button(&sv.nextBtn, "Next", uiPalette.Text, uiPalette.Card)
 		}
 	}
-	return append(footer,
-		layout.Flexed(1, func(gtx layout.Context) layout.Dimensions { return layout.Dimensions{} }),
-		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			return drawActionButton(gtx, a.th, cpClk, "Copy", uiPalette.TextMuted, uiPalette.Card)
-		}),
-	)
+	button(&sv.previewBtn, "Preview", uiPalette.TextMuted, uiPalette.Card)
+	return footer
 }
 
 func (a *App) layoutTLSDowngradeCard(gtx layout.Context, p engine.TLSDowngradePrompt) layout.Dimensions {
@@ -2576,10 +2115,21 @@ func (a *App) layoutApprovalCard(gtx layout.Context, p *engine.ApprovalPrompt) l
 			}),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				return fillRoundedCard(gtx, uiPalette.Card, uiPalette.Border, unit.Dp(6), unit.Dp(8), func(gtx layout.Context) layout.Dimensions {
-					lbl := material.Caption(a.th, approvalTargetText(*p))
-					lbl.Font.Typeface = fonts.MonoTypeface
-					lbl.Color = uiPalette.Text
-					return lbl.Layout(gtx)
+					st := codeStyle(codeTextSize)
+					st.display = displayUntrusted
+					return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							if p.CWD == "" {
+								return layout.Dimensions{}
+							}
+							return layout.Inset{Bottom: unit.Dp(4)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+								return a.caption(gtx, "in "+escapeInvisibleRunes(p.CWD))
+							})
+						}),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return a.layoutSource(gtx, "approval", approvalTarget(*p), st)
+						}),
+					)
 				})
 			}),
 			layout.Rigid(layout.Spacer{Height: unit.Dp(8)}.Layout),
@@ -2607,21 +2157,15 @@ func (a *App) layoutApprovalCard(gtx layout.Context, p *engine.ApprovalPrompt) l
 	})
 }
 
-// approvalTargetText is the monospace body of an approval card: the command
-// (or attachment path) awaiting approval, preceded by its working directory.
-// Invisible and bidi characters are shown as visible escapes so the text
-// cannot display differently from the bytes that would run; the prompt that
-// is approved is never modified.
-func approvalTargetText(p engine.ApprovalPrompt) string {
-	target := p.Command
+// approvalTarget is the command (or attachment path) awaiting approval. The
+// card shows it with invisible and bidi characters as visible escapes (see
+// displayUntrusted), so that it cannot look different from the bytes that
+// would run; the prompt that is approved is never modified.
+func approvalTarget(p engine.ApprovalPrompt) string {
 	if p.ToolName == "view_attachment" {
-		target = p.FilePath
+		return p.FilePath
 	}
-	target = escapeInvisibleRunes(target)
-	if p.CWD != "" {
-		return fmt.Sprintf("cwd: %s\n%s", escapeInvisibleRunes(p.CWD), target)
-	}
-	return target
+	return p.Command
 }
 
 // Delimiters of visible escapes. IBM Plex lacks U+27E8/U+27E9, so the single
@@ -2725,7 +2269,7 @@ func (a *App) layoutDecisionCard(gtx layout.Context, d *hitl.DecisionCard) layou
 			rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				return layout.Inset{Top: unit.Dp(6), Bottom: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 					return a.layoutMarkdown(gtx, "decctx:"+decKey, escapeInvisibleRunes(d.Spec.Context), a.mdTheme(mdThemeOpts{
-						BaseSize:  unit.Sp(15.25),
+						BaseSize:  unit.Sp(16.25),
 						TextColor: uiPalette.Text,
 						MutedCol:  uiPalette.TextMuted,
 						CodeBg:    uiPalette.Card,
@@ -2763,7 +2307,7 @@ func (a *App) layoutDecisionCard(gtx layout.Context, d *hitl.DecisionCard) layou
 								qaParts = append(qaParts, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 									return layout.Inset{Top: unit.Dp(4)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 										return a.layoutMarkdown(gtx, fmt.Sprintf("decqa:%s:%d", decKey, qIdx), escapeInvisibleRunes(pair.Answer), a.mdTheme(mdThemeOpts{
-											BaseSize:  unit.Sp(14),
+											BaseSize:  unit.Sp(15),
 											TextColor: uiPalette.TextMuted,
 											MutedCol:  uiPalette.TextMuted,
 											CodeBg:    uiPalette.CardAlt,
@@ -3313,7 +2857,7 @@ func (a *App) layoutFinishedSummary(gtx layout.Context, turnID int, summary stri
 			}),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				return a.layoutMarkdown(gtx, fmt.Sprintf("fin:%d", turnID), summary, a.mdTheme(mdThemeOpts{
-					BaseSize:  unit.Sp(15.75),
+					BaseSize:  bodyTextSize,
 					TextColor: uiPalette.Text,
 					MutedCol:  uiPalette.TextMuted,
 					CodeBg:    uiPalette.Card,
@@ -3487,6 +3031,15 @@ func (a *App) layoutComposer(gtx layout.Context, tel engine.Telemetry) layout.Di
 		a.submitComposer()
 	}
 	for {
+		ev, ok := a.composerPad.Update(gtx.Source)
+		if !ok {
+			break
+		}
+		if ev.Kind == gesture.KindPress {
+			gtx.Execute(key.FocusCmd{Tag: &a.composer})
+		}
+	}
+	for {
 		ev, ok := a.composer.Update(gtx)
 		if !ok {
 			break
@@ -3532,13 +3085,16 @@ func (a *App) layoutComposer(gtx layout.Context, tel engine.Telemetry) layout.Di
 	hint := "Describe a task or ask ace... (Enter to send, Shift+Enter for newline)"
 	btnLabel := "Send"
 	btnBg := uiPalette.Accent
-	if tel.Busy {
-		hint = "Queue a mid-turn steering message... (Enter to send, Shift+Enter for newline)"
-		btnLabel = "Queue Steer"
-		if tel.SteeringQueued > 0 {
-			btnLabel = fmt.Sprintf("Queue (%d)", tel.SteeringQueued)
-		}
+	switch {
+	case tel.ManualCompaction:
+		hint = "Describe a task to start after the compaction... (Enter to send, Shift+Enter for newline)"
+	case tel.Busy:
+		hint = "Steer this turn... (Enter to send, Shift+Enter for newline)"
+		btnLabel = "Steer"
 		btnBg = uiPalette.Warn
+	}
+	if tel.SteeringQueued > 0 {
+		btnLabel = fmt.Sprintf("%s (%d)", btnLabel, tel.SteeringQueued)
 	}
 	attachLabel := "Attach"
 	if view.picking {
@@ -3582,22 +3138,13 @@ func (a *App) layoutComposer(gtx layout.Context, tel engine.Telemetry) layout.Di
 			}))
 		}
 		rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			return layout.Flex{Axis: layout.Horizontal, Alignment: layout.End}.Layout(gtx,
+			return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 					return drawActionButton(gtx, a.th, &a.attachBtn, attachLabel, uiPalette.Text, uiPalette.Card)
 				}),
 				layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
 				layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-					return fillRoundedCard(gtx, uiPalette.Card, uiPalette.Border, unit.Dp(8), unit.Dp(10), func(gtx layout.Context) layout.Dimensions {
-						c := gtx
-						c.Constraints.Max.Y = gtx.Dp(unit.Dp(128))
-						c.Constraints.Min.Y = gtx.Dp(unit.Dp(26))
-						ed := material.Editor(a.th, &a.composer, hint)
-						ed.TextSize = unit.Sp(15.5)
-						ed.Color = uiPalette.Text
-						ed.HintColor = uiPalette.TextMuted
-						return ed.Layout(c)
-					})
+					return a.layoutComposerBox(gtx, hint)
 				}),
 				layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
@@ -3615,6 +3162,31 @@ func (a *App) layoutComposer(gtx layout.Context, tel engine.Telemetry) layout.Di
 		pass.Pop()
 		area.Pop()
 	}
+	call.Add(gtx.Ops)
+	return dims
+}
+
+// layoutComposerBox lays out the composer's text box. The box has no minimum
+// height of its own: equal padding on every side is what centers the text and
+// the cursor in it.
+func (a *App) layoutComposerBox(gtx layout.Context, hint string) layout.Dimensions {
+	m := op.Record(gtx.Ops)
+	dims := fillRoundedCard(gtx, uiPalette.Card, uiPalette.Border, unit.Dp(8), unit.Dp(14), func(gtx layout.Context) layout.Dimensions {
+		gtx.Constraints.Min.Y = 0
+		gtx.Constraints.Max.Y = gtx.Dp(unit.Dp(128))
+		ed := material.Editor(a.th, &a.composer, hint)
+		ed.TextSize = composerTextSize
+		ed.Color = uiPalette.Text
+		ed.HintColor = uiPalette.TextMuted
+		return ed.Layout(gtx)
+	})
+	call := m.Stop()
+
+	// A click on the padding also focuses the text.
+	area := clip.Rect{Max: dims.Size}.Push(gtx.Ops)
+	a.composerPad.Add(gtx.Ops)
+	pointer.CursorText.Add(gtx.Ops)
+	area.Pop()
 	call.Add(gtx.Ops)
 	return dims
 }
@@ -4009,8 +3581,7 @@ func (a *App) finishSubmit(sentText string, sentIDs []uint64, err error) {
 		a.composer.SetText(strings.TrimLeft(cur[len(sentText):], " \t\r\n"))
 	}
 	a.followLive = true
-	a.middlePinnedBottom = true
-	a.middleWheelRemPx = 0
+	a.middle.attach()
 }
 
 // --- RIGHT PANE: Carried Thoughts (live on active step, time-travel snapshot on past steps) ---
@@ -4018,8 +3589,9 @@ func (a *App) finishSubmit(sentText string, sentIDs []uint64, err error) {
 func (a *App) layoutRightPane(gtx layout.Context, board *hitl.Board) layout.Dimensions {
 	var thoughts []hitl.CarriedThought
 	header := "CARRIED THOUGHTS"
+	isLive := false
 	if board != nil {
-		isLive := a.selectedTurnID == board.ActiveTurnID && a.selectedStepID == board.ActiveStepID
+		isLive = a.selectedTurnID == board.ActiveTurnID && a.selectedStepID == board.ActiveStepID
 		if isLive {
 			thoughts = board.LiveThoughts
 			header = "CARRIED THOUGHTS • LIVE"
@@ -4044,59 +3616,71 @@ func (a *App) layoutRightPane(gtx layout.Context, board *hitl.Board) layout.Dime
 				}),
 				layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 					if len(thoughts) == 0 {
-						lbl := material.Body2(a.th, "Questions, assumptions, leads, ideas, and risks tracked by the agent appear here.")
+						lbl := material.Body2(a.th, "Questions, assumptions, leads, ideas, risks, and findings tracked by the agent appear here.")
 						lbl.Color = uiPalette.TextMuted
 						return layout.Inset{Left: unit.Dp(12), Right: unit.Dp(12)}.Layout(gtx, lbl.Layout)
 					}
-					return material.List(a.th, &a.rightList).Layout(gtx, len(thoughts), func(gtx layout.Context, idx int) layout.Dimensions {
-						th := thoughts[idx]
-						fg, bg := toneColors(string(th.Kind))
+					return a.right.layout(gtx, len(thoughts), sidePaneOptions(!isLive), a.paneItem(func(gtx layout.Context, idx int) layout.Dimensions {
 						bot := unit.Dp(8)
 						if idx == len(thoughts)-1 {
 							bot = unit.Dp(14)
 						}
 						return layout.Inset{Left: unit.Dp(12), Right: unit.Dp(12), Bottom: bot}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-							return fillRoundedCard(gtx, uiPalette.Card, uiPalette.Border, unit.Dp(6), unit.Dp(8), func(gtx layout.Context) layout.Dimensions {
-								return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-										return layout.Flex{Axis: layout.Horizontal, Spacing: layout.SpaceBetween, Alignment: layout.Middle}.Layout(gtx,
-											layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-												return drawPill(gtx, a.th, strings.ToUpper(string(th.Kind)), fg, bg)
-											}),
-											layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-												sfg, sbg := toneColors(string(th.Status))
-												return drawPill(gtx, a.th, string(th.Status), sfg, sbg)
-											}),
-										)
-									}),
-									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-										lbl := material.Body2(a.th, th.Text)
-										lbl.TextSize = unit.Sp(14)
-										lbl.Color = uiPalette.Text
-										if th.Status != hitl.ThoughtOpen {
-											lbl.Color = uiPalette.TextMuted
-										}
-										return layout.Inset{Top: unit.Dp(5)}.Layout(gtx, lbl.Layout)
-									}),
-									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-										if th.Note == "" {
-											return layout.Dimensions{}
-										}
-										lbl := material.Caption(a.th, th.Note)
-										lbl.Color = uiPalette.TextMuted
-										return layout.Inset{Top: unit.Dp(3)}.Layout(gtx, lbl.Layout)
-									}),
-								)
-							})
+							return a.layoutThought(gtx, thoughts[idx])
 						})
-					})
+					}))
 				}),
 			)
 		}),
 	)
 }
 
-// --- BOTTOM FULL-WIDTH BAR: Models, Effort, Context, Cost, PQC Badge, Model Time, Wall Time ---
+// layoutThought renders one carried thought as a card in the full width
+// available.
+func (a *App) layoutThought(gtx layout.Context, th hitl.CarriedThought) layout.Dimensions {
+	const pad = unit.Dp(8)
+	gtx.Constraints.Min.X = gtx.Constraints.Max.X
+	return fillRoundedCard(gtx, uiPalette.Card, uiPalette.Border, unit.Dp(6), pad, func(gtx layout.Context) layout.Dimensions {
+		text := a.mdTheme(defaultMDTheme())
+		text.BaseSize = secondaryTextSize
+		if th.Status != hitl.ThoughtOpen {
+			text.TextColor = uiPalette.TextMuted
+		}
+		note := text
+		note.BaseSize = noteTextSize
+		note.TextColor = uiPalette.TextMuted
+		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						fg, bg := toneColors(string(th.Kind))
+						return drawPill(gtx, a.th, strings.ToUpper(string(th.Kind)), fg, bg)
+					}),
+					layout.Rigid(layout.Spacer{Width: pad}.Layout),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						fg, bg := toneColors(string(th.Status))
+						return drawPill(gtx, a.th, string(th.Status), fg, bg)
+					}),
+				)
+			}),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return layout.Inset{Top: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					return a.layoutMarkdown(gtx, "thought:"+th.ID, th.Text, text)
+				})
+			}),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				if strings.TrimSpace(th.Note) == "" {
+					return layout.Dimensions{}
+				}
+				return layout.Inset{Top: unit.Dp(5)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					return a.layoutMarkdown(gtx, "thought-note:"+th.ID, th.Note, note)
+				})
+			}),
+		)
+	})
+}
+
+// --- BOTTOM FULL-WIDTH BAR: Models, Effort, Context, Cost, PQC, Inference, Wall Time ---
 
 func (a *App) layoutBottomBar(gtx layout.Context, tel engine.Telemetry, hasHistory bool) layout.Dimensions {
 	if a.cancelBtn.Clicked(gtx) {
@@ -4106,11 +3690,11 @@ func (a *App) layoutBottomBar(gtx layout.Context, tel engine.Telemetry, hasHisto
 		_ = a.eng.RequestManualCompact("")
 	}
 
-	pqcLabel, pqcFg, pqcBg := "TLS 1.3+PQC (idle)", uiPalette.TextMuted, uiPalette.Card
+	pqcLabel, pqcFg, pqcBg, pqcEdge := "TLS 1.3+PQC (idle)", uiPalette.TextMuted, uiPalette.Card, color.NRGBA{}
 	if tel.TLSStatus.Version != 0 {
 		if tel.TLSStatus.PQCVerified {
 			pqcLabel = fmt.Sprintf("%s • %s", tel.TLSStatus.VersionName, tel.TLSStatus.CurveName)
-			pqcFg, pqcBg = uiPalette.Good, uiPalette.GoodBg
+			pqcFg, pqcBg, pqcEdge = uiPalette.Good, uiPalette.GoodBg, uiPalette.GoodEdge
 		} else if tel.TLSStatus.DowngradeApproved {
 			pqcLabel = fmt.Sprintf("NO PQC (%s • %s)", tel.TLSStatus.VersionName, tel.TLSStatus.CurveName)
 			pqcFg, pqcBg = uiPalette.Warn, uiPalette.WarnBg
@@ -4134,10 +3718,10 @@ func (a *App) layoutBottomBar(gtx layout.Context, tel engine.Telemetry, hasHisto
 	if tel.InputTokensUpperBound {
 		ctxBound = "≤"
 	}
-	ctxText := fmt.Sprintf("Ctx %s%s / %s", ctxBound, formatDecimalK(tel.CurrentInputTokens), formatThresholdK(ctxLimit))
+	ctxText := fmt.Sprintf("ctx %s%s / %s", ctxBound, formatDecimalK(tel.CurrentInputTokens), formatThresholdK(ctxLimit))
 	costText := fmt.Sprintf("$%.4f", tel.TotalCostUSD)
-	modelTime := fmt.Sprintf("Model %s (rev %s)", formatDur(tel.MainModelTime+tel.ReviewerModelTime), formatDur(tel.ReviewerModelTime))
-	wallTime := fmt.Sprintf("Wall %s", formatDur(tel.WallClockTime))
+	modelTime := fmt.Sprintf("main inf %s / rev inf %s", formatDur(tel.MainModelTime), formatDur(tel.ReviewerModelTime))
+	wallTime := fmt.Sprintf("wall %s", formatDur(tel.WallClockTime))
 	modelsText := fmt.Sprintf("%s [%s]  |  rev: %s [%s]", tel.MainModel, tel.MainEffort, tel.ReviewerModel, tel.ReviewerEffort)
 
 	return layout.Stack{}.Layout(gtx,
@@ -4149,11 +3733,11 @@ func (a *App) layoutBottomBar(gtx layout.Context, tel engine.Telemetry, hasHisto
 			return layout.Inset{Top: unit.Dp(8), Bottom: unit.Dp(8), Left: unit.Dp(14), Right: unit.Dp(14)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return drawPill(gtx, a.th, "ZDR", uiPalette.Good, uiPalette.GoodBg)
+						return drawOutlinedPill(gtx, a.th, "ZDR", uiPalette.Good, uiPalette.GoodBg, uiPalette.GoodEdge)
 					}),
 					layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return drawPill(gtx, a.th, pqcLabel, pqcFg, pqcBg)
+						return drawOutlinedPill(gtx, a.th, pqcLabel, pqcFg, pqcBg, pqcEdge)
 					}),
 					layout.Rigid(layout.Spacer{Width: unit.Dp(12)}.Layout),
 					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
@@ -4795,15 +4379,15 @@ func (sv *spillViewState) applyPage(gen uint64, nav spillNav, start spillPos, re
 // --- Widget state accessors & formatters ---
 
 // widgetSweepInterval is how often, in frames, sweepWidgetState runs, and how
-// many frames a copyClicks or selectables entry survives without being laid
+// many frames a copyClicks or sources entry survives without being laid
 // out.
 const widgetSweepInterval = 600
 
-// widgetUseKey identifies an entry of copyClicks (selectable false) or
-// selectables (selectable true).
+// widgetUseKey identifies an entry of copyClicks (source false) or sources
+// (source true).
 type widgetUseKey struct {
-	selectable bool
-	key        string
+	source bool
+	key    string
 }
 
 func (a *App) touchWidget(k widgetUseKey) {
@@ -4813,10 +4397,10 @@ func (a *App) touchWidget(k widgetUseKey) {
 	a.widgetLastUse[k] = a.widgetFrame
 }
 
-// sweepWidgetState drops the copy buttons and text selections of content
+// sweepWidgetState drops the copy buttons and source texts of content
 // that has not been laid out recently (scrolled far away, collapsed, or no
 // longer on the board), so a long session does not keep a widget, and the
-// text a Selectable holds, for everything it ever showed. Lists lay out only
+// text it holds, for everything it ever showed. Lists lay out only
 // visible rows, and a dropped entry is recreated empty when its content is
 // shown again.
 func (a *App) sweepWidgetState() {
@@ -4825,8 +4409,8 @@ func (a *App) sweepWidgetState() {
 			continue
 		}
 		delete(a.widgetLastUse, k)
-		if k.selectable {
-			delete(a.selectables, k.key)
+		if k.source {
+			delete(a.sources, k.key)
 		} else {
 			delete(a.copyClicks, k.key)
 		}
@@ -4854,9 +4438,9 @@ func (a *App) copyClick(key string) *widget.Clickable {
 	return getOrInit(a.copyClicks, key)
 }
 
-func (a *App) selectable(key string) *widget.Selectable {
-	a.touchWidget(widgetUseKey{selectable: true, key: key})
-	return getOrInit(a.selectables, key)
+func (a *App) source(key string) *sourceText {
+	a.touchWidget(widgetUseKey{source: true, key: key})
+	return getOrInit(a.sources, key)
 }
 
 func (a *App) decisionClick(k decisionOptionKey) *widget.Clickable {

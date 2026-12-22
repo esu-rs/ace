@@ -3,6 +3,7 @@ package engine
 import (
 	"time"
 
+	"github.com/esu-rs/ace/internal/compaction"
 	"github.com/esu-rs/ace/internal/hitl"
 	"github.com/esu-rs/ace/internal/provider"
 )
@@ -30,6 +31,14 @@ type Telemetry struct {
 	WaitingForHuman      bool               `json:"waiting_for_human"`
 	Phase                string             `json:"phase"`
 	SteeringQueued       int                `json:"steering_queued"`
+	// ManualCompaction reports that the engine is busy with a compaction the
+	// user asked for rather than with a turn. Input sent meanwhile starts a new
+	// turn once it ends.
+	ManualCompaction bool `json:"manual_compaction,omitempty"`
+	// CompactionProgress is the state of the running compaction, or nil when
+	// none is running. It is shared between copies of Telemetry, so it must
+	// not be modified.
+	CompactionProgress *compaction.Progress `json:"compaction_progress,omitempty"`
 	// ShellWarning is the shell detection warning (for example, a failed
 	// process-containment self-test), empty when there is none.
 	ShellWarning string `json:"shell_warning,omitempty"`
