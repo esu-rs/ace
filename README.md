@@ -1,5 +1,7 @@
 # ace
 
+https://github.com/user-attachments/assets/8359e32f-d4e6-42ed-9e33-aded58181b6c
+
 > [!WARNING]
 > `ace` is pre-alpha, experimental software. Use it with caution, and don't use it in production yet.
 
