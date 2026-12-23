@@ -1708,6 +1708,10 @@ func (a *App) layoutPlotNode(gtx layout.Context, env map[string]any, spec *hitl.
 	if w <= 0 || h <= 0 {
 		return layout.Dimensions{}
 	}
+	dpr := gtx.Metric.PxPerDp
+	if dpr <= 0 {
+		dpr = 1
+	}
 	padL := float32(gtx.Dp(unit.Dp(48)))
 	padR := float32(gtx.Dp(unit.Dp(16)))
 	padT := float32(gtx.Dp(unit.Dp(16)))
@@ -1767,7 +1771,7 @@ func (a *App) layoutPlotNode(gtx layout.Context, env map[string]any, spec *hitl.
 				gp.Begin(gtx.Ops)
 				gp.MoveTo(f32.Pt(padL, y))
 				gp.LineTo(f32.Pt(padL+plotW, y))
-				paint.FillShape(gtx.Ops, uiPalette.Border, clip.Stroke{Path: gp.End(), Width: 0.7}.Op())
+				paint.FillShape(gtx.Ops, uiPalette.Border, clip.Stroke{Path: gp.End(), Width: 0.7 * dpr}.Op())
 			}
 
 			zeroY := mapY(0)
@@ -1827,18 +1831,19 @@ func (a *App) layoutPlotNode(gtx layout.Context, env map[string]any, spec *hitl.
 						for _, pt := range seg[1:] {
 							lp.LineTo(f32.Pt(mapX(pt.X), mapY(pt.Y)))
 						}
-						paint.FillShape(gtx.Ops, rs.col, clip.Stroke{Path: lp.End(), Width: 2.2}.Op())
+						paint.FillShape(gtx.Ops, rs.col, clip.Stroke{Path: lp.End(), Width: 2.2 * dpr}.Op())
 					}
 				}
 			}
 
 			// Axis range labels.
-			drawSmallTextAt(gtx, a.th, hitl.FormatNumber(maxY), 4, int(padT)-4, uiPalette.TextMuted)
-			drawSmallTextAt(gtx, a.th, hitl.FormatNumber(minY), 4, int(padT+plotH)-8, uiPalette.TextMuted)
-			drawSmallTextAt(gtx, a.th, hitl.FormatNumber(dataMinX), int(padL), int(padT+plotH)+6, uiPalette.TextMuted)
-			drawSmallTextAt(gtx, a.th, hitl.FormatNumber(dataMaxX), int(padL+plotW)-32, int(padT+plotH)+6, uiPalette.TextMuted)
+			drawSmallTextAt(gtx, a.th, hitl.FormatNumber(maxY), gtx.Dp(4), int(padT)-gtx.Dp(4), uiPalette.TextMuted)
+			drawSmallTextAt(gtx, a.th, hitl.FormatNumber(minY), gtx.Dp(4), int(padT+plotH)-gtx.Dp(8), uiPalette.TextMuted)
+			xLabelY := int(padT+plotH) + gtx.Dp(6)
+			drawSmallTextAt(gtx, a.th, hitl.FormatNumber(dataMinX), int(padL), xLabelY, uiPalette.TextMuted)
+			drawSmallTextAt(gtx, a.th, hitl.FormatNumber(dataMaxX), int(padL+plotW)-gtx.Dp(32), xLabelY, uiPalette.TextMuted)
 			if spec.XLabel != "" {
-				drawSmallTextAt(gtx, a.th, hitl.InterpolateTemplate(spec.XLabel, env), int(padL+plotW/2)-24, int(padT+plotH)+6, uiPalette.TextMuted)
+				drawSmallTextAt(gtx, a.th, hitl.InterpolateTemplate(spec.XLabel, env), int(padL+plotW/2)-gtx.Dp(24), xLabelY, uiPalette.TextMuted)
 			}
 
 			plotClip.Pop()
@@ -2039,10 +2044,12 @@ func (a *App) layoutCanvasNode(gtx layout.Context, env map[string]any, spec *hit
 	return layout.Dimensions{Size: image.Pt(w, h)}
 }
 
+// drawSmallTextAt draws s in small text with its top left corner at (x, y),
+// which are pixels of gtx, not dp.
 func drawSmallTextAt(gtx layout.Context, th *material.Theme, s string, x, y int, col color.NRGBA) {
 	off := op.Offset(image.Pt(x, y)).Push(gtx.Ops)
 	c := gtx
-	c.Constraints = layout.Constraints{Max: image.Pt(260, 28)}
+	c.Constraints = layout.Constraints{Max: image.Pt(gtx.Dp(260), gtx.Dp(28))}
 	lbl := material.Caption(th, s)
 	lbl.Color = col
 	lbl.TextSize = unit.Sp(11.5)

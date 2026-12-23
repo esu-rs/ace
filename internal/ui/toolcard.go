@@ -99,9 +99,8 @@ func parseToolArguments(tool, raw string) toolArguments {
 }
 
 // shellRan reports whether tc is a shell call whose command has finished.
-// Cards saved by older versions of ace lack Executed.
 func shellRan(tc hitl.ToolCard) bool {
-	return tc.ToolName == "shell" && tc.Status != "running" && (tc.Executed || tc.DurationMillis > 0 || tc.ExitCode != 0)
+	return tc.ToolName == "shell" && tc.Executed && tc.Status != "running"
 }
 
 // shellOutputInfo describes how the shell call of tc ended. extra holds the
