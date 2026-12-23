@@ -18,6 +18,7 @@ import (
 	"gioui.org/op/clip"
 	"gioui.org/unit"
 	"gioui.org/widget"
+	"gioui.org/widget/material"
 
 	"github.com/esu-rs/ace/internal/hitl"
 	"github.com/esu-rs/ace/internal/ui/fonts"
@@ -730,6 +731,57 @@ func TestBarPlotLargeMagnitudeXAndNaNGuards(t *testing.T) {
 	}
 	if math.IsNaN(snapSliderValue(float32(math.NaN()), 0, 10, 1)) {
 		t.Fatal("snapSliderValue must not return NaN on NaN norm")
+	}
+}
+
+// The axis labels of a chart keep their place and size at every display scale,
+// with room for a whole line of text.
+func TestPlotLabelsFollowDisplayScale(t *testing.T) {
+	a := newVisualTestApp()
+	spec := &hitl.PlotSpec{
+		XLabel: "seconds",
+		Series: []hitl.PlotSeries{{Name: "s", Points: []hitl.PlotPoint{{X: 1, Y: 20}, {X: 9, Y: 300}}}},
+	}
+	names := []string{"300", "20", "1", "9", "seconds"}
+	// boxes returns the area each label is drawn in, and the height of its text.
+	boxes := func(scale float32) (map[string]image.Rectangle, int) {
+		var ops op.Ops
+		var r input.Router
+		gtx := layout.Context{Ops: &ops, Source: r.Source(), Metric: unit.Metric{PxPerDp: scale, PxPerSp: scale}, Constraints: layout.Constraints{Max: image.Pt(int(600*scale), int(1000*scale))}}
+		a.layoutPlotNode(gtx, nil, spec)
+		r.Frame(&ops)
+		out := map[string]image.Rectangle{}
+		for _, n := range r.AppendSemantics(nil) {
+			if slices.Contains(names, n.Desc.Label) {
+				out[n.Desc.Label] = n.Desc.Bounds
+			}
+		}
+		lbl := material.Caption(a.th, "300")
+		lbl.TextSize = unit.Sp(11.5)
+		return out, lbl.Layout(gtx).Size.Y
+	}
+	want, _ := boxes(1)
+	for _, scale := range []float32{1, 1.25, 1.5, 2, 3} {
+		got, textHeight := boxes(scale)
+		for _, name := range names {
+			g, w := got[name], want[name]
+			if g.Empty() {
+				t.Fatalf("scale %v: no label %q", scale, name)
+			}
+			if g.Dy() < textHeight {
+				t.Errorf("scale %v: label %q is cut off, its text is %d px high and its area %d px", scale, name, textHeight, g.Dy())
+			}
+			// Rounding to whole pixels moves an edge by a dp or so.
+			for _, d := range []float32{
+				float32(g.Min.X)/scale - float32(w.Min.X), float32(g.Min.Y)/scale - float32(w.Min.Y),
+				float32(g.Max.X)/scale - float32(w.Max.X), float32(g.Max.Y)/scale - float32(w.Max.Y),
+			} {
+				if absF32(d) > 2 {
+					t.Errorf("scale %v: label %q is at %v px, want %v dp", scale, name, g, w)
+					break
+				}
+			}
+		}
 	}
 }
 
